@@ -1,9 +1,70 @@
 .SUFFIXES: .c .asm .ll
 NAME = PDROMS3_LLVM
 CC = clang-22
-OPT ?= -O1
+OPT ?= -O3 -DSET_SPRITE_INLINE
+# Optional extra flags; direct-call regression fixtures use -fno-inline.
+EXTRA_CFLAGS ?=
+# Private SHOOT/ENEMY layout experiment; preserve current project selection.
+STRUCT_PADDING ?= true
+STRUCT_PADDING_MAX_SIZE ?= 16
+STRUCT_PADDING_MAX_BYTES ?= 7
+ifeq ($(STRUCT_PADDING),true)
+PADDING_CFLAGS = -DNGPC_STRUCT_PADDING=1 -DNGPC_STRUCT_PADDING_MAX_SIZE=$(STRUCT_PADDING_MAX_SIZE) -DNGPC_STRUCT_PADDING_MAX_BYTES=$(STRUCT_PADDING_MAX_BYTES)
+else ifneq ($(STRUCT_PADDING),false)
+$(error STRUCT_PADDING must be true or false)
+endif
+# Backend options: override individually with OPTION=true or OPTION=false.
+# Bank 3 and losing address-recurrence experiments remain off by default.
+USE_BANK3 ?= false
 TRUST_BIOS_WRAPPERS ?= true
-# Fixed labels and stack-based arguments in legacy assembly forbid inlining.
+COMPARISON_CONJUNCTIONS ?= true
+NARROW_INTEGER_EXPRESSIONS ?= true
+NARROW_RANGE_COMPARISONS ?= false
+PACKED_BYTE_EXPRESSIONS ?= true
+AVAILABLE_POINTER_RELOADS ?= true
+BYTE_HOME_PACKING ?= true
+POINTER_REGIONS ?= true
+LOOP_ADDRESS_RECURRENCES ?= false
+OLD_INDEX_BACKEDGES ?= false
+LIVE_DERIVED_POINTERS ?= false
+SMALL_BLOCK_COPIES ?= true
+WORD_BLOCK_COPIES ?= true
+AVAILABLE_STACK_RELOADS ?= true
+SYMBOL_BASE_STORES ?= true
+DERIVED_POINTER_LIFETIMES ?= true
+PACKED_BYTE_CLEANUP ?= true
+MERGE_LOOP_CONTEXT ?= true
+SHARE_OCCUPIED_BANKS ?= true
+COALESCE_PHI_BANKS ?= true
+ALLOCATE_PHI_BANKS ?= true
+LOOP_PHI_BANKS ?= true
+COALESCE_PHI_SPILLS ?= true
+COST_GATE_ADDRESS_RECURRENCES ?= true
+BACKEND_JAVA_FLAGS = -Dngpc.useBank3=$(USE_BANK3) \
+	-Dngpc.trustBiosWrappers=$(TRUST_BIOS_WRAPPERS) \
+	-Dngpc.comparisonConjunctions=$(COMPARISON_CONJUNCTIONS) \
+	-Dngpc.narrowIntegerExpressions=$(NARROW_INTEGER_EXPRESSIONS) \
+	-Dngpc.narrowRangeComparisons=$(NARROW_RANGE_COMPARISONS) \
+	-Dngpc.packedByteExpressions=$(PACKED_BYTE_EXPRESSIONS) \
+	-Dngpc.availablePointerReloads=$(AVAILABLE_POINTER_RELOADS) \
+	-Dngpc.byteHomePacking=$(BYTE_HOME_PACKING) \
+	-Dngpc.pointerRegions=$(POINTER_REGIONS) \
+	-Dngpc.loopAddressRecurrences=$(LOOP_ADDRESS_RECURRENCES) \
+	-Dngpc.oldIndexBackedges=$(OLD_INDEX_BACKEDGES) \
+	-Dngpc.liveDerivedPointers=$(LIVE_DERIVED_POINTERS) \
+	-Dngpc.smallBlockCopies=$(SMALL_BLOCK_COPIES) \
+	-Dngpc.wordBlockCopies=$(WORD_BLOCK_COPIES) \
+	-Dngpc.availableStackReloads=$(AVAILABLE_STACK_RELOADS) \
+	-Dngpc.symbolBaseStores=$(SYMBOL_BASE_STORES) \
+	-Dngpc.derivedPointerLifetimes=$(DERIVED_POINTER_LIFETIMES) \
+	-Dngpc.packedByteCleanup=$(PACKED_BYTE_CLEANUP) \
+	-Dngpc.mergeLoopContext=$(MERGE_LOOP_CONTEXT) \
+	-Dngpc.shareOccupiedBanks=$(SHARE_OCCUPIED_BANKS) \
+	-Dngpc.coalescePhiBanks=$(COALESCE_PHI_BANKS) \
+	-Dngpc.allocatePhiBanks=$(ALLOCATE_PHI_BANKS) \
+	-Dngpc.loopPhiBanks=$(LOOP_PHI_BANKS) \
+	-Dngpc.coalescePhiSpills=$(COALESCE_PHI_SPILLS) \
+	-Dngpc.costGateAddressRecurrences=$(COST_GATE_ADDRESS_RECURRENCES)
 
 all: $(NAME).ngp
 
@@ -11,16 +72,17 @@ LL = main.ll hicolor.ll mplayer.ll flash.ll music.ll img.ll library.ll earth0.ll
 HEADERS = $(shell find . -type f \( -name '*.h' -o -name '*.mh' \))
 
 $(NAME).asm $(NAME).inc &: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
-	java -Dngpc.trustBiosWrappers=$(TRUST_BIOS_WRAPPERS) -cp ../transpiler Ir2Tlcs900 $(LL) --auto-register-allocation -o $(NAME).asm --data-output $(NAME).inc
-	java -cp ../transpiler AsmOptimizer $(NAME).asm -v --pre-opt-output $(NAME).preopt.asm
+	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler Ir2Tlcs900 $(LL) --auto-register-allocation -o $(NAME).asm --data-output $(NAME).inc
+	java -cp ../transpiler StructPaddingConfig --enabled $(STRUCT_PADDING) --max-size $(STRUCT_PADDING_MAX_SIZE) --max-bytes $(STRUCT_PADDING_MAX_BYTES) --assembly $(NAME).asm
+	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler AsmOptimizer $(NAME).asm -v --pre-opt-output $(NAME).preopt.asm
 
-../transpiler/Ir2Tlcs900.class: ../transpiler/Ir2Tlcs900.java ../transpiler/AsmOptimizer.java ../transpiler/AsmPatterns.java ../transpiler/LoopRegisterAllocator.java ../transpiler/LoopRegisterAllocator.class
+../transpiler/Ir2Tlcs900.class: ../transpiler/Ir2Tlcs900.java ../transpiler/BankRegisterConfig.java ../transpiler/PhiSpillCoalescer.java ../transpiler/AsmOptimizer.java ../transpiler/AsmPatterns.java ../transpiler/LoopRegisterAllocator.java ../transpiler/LoopRegisterAllocator.class
 	cd ../transpiler && javac Ir2Tlcs900.java
 
 ../transpiler/LoopRegisterAllocator.class: ../transpiler/LoopRegisterAllocator.java ../transpiler/Ir2Tlcs900.java
 	cd ../transpiler && javac Ir2Tlcs900.java LoopRegisterAllocator.java
 
-../transpiler/AsmOptimizer.class: ../transpiler/AsmOptimizer.java ../transpiler/AsmPatterns.java
+../transpiler/AsmOptimizer.class: ../transpiler/AsmOptimizer.java ../transpiler/BankRegisterConfig.java ../transpiler/AsmPatterns.java ../transpiler/AsmOptimizerQAllocation.java ../transpiler/AsmOptimizerBytePacking.java ../transpiler/AsmOptimizerPointerRegions.java ../transpiler/AsmOptimizerBooleanBranches.java ../transpiler/AsmOptimizerAddressReuse.java
 	cd ../transpiler && javac AsmOptimizer.java AsmPatterns.java
 
 $(NAME).ngp: $(NAME).asm $(NAME).inc build.bat
@@ -32,16 +94,20 @@ $(NAME).ngp: $(NAME).asm $(NAME).inc build.bat
 	done
 	@rm -f .$(NAME).jump-warnings.log
 
-.c.ll:
-	$(CC) --target=arm-none-eabi -S $(OPT) -ffreestanding -fno-inline -Wall -Wno-main-return-type -emit-llvm -DCLANG $<
+.c.ll: 
+	$(CC) --target=arm-none-eabi -S $(OPT) $(EXTRA_CFLAGS) $(PADDING_CFLAGS) -ffreestanding -Wall -Wno-main-return-type -emit-llvm -DCLANG $<
 
 $(LL): makefile.llvm .llvm-flags $(HEADERS)
+$(NAME).asm $(NAME).inc: ../transpiler/StructPaddingConfig.class
+
+../transpiler/StructPaddingConfig.class: ../transpiler/StructPaddingConfig.java
+	cd ../transpiler && javac StructPaddingConfig.java
 
 .PHONY: llvm-force clean
 llvm-force:
 
 .llvm-flags: llvm-force
-	@printf '%s\n' '$(CC) $(OPT) trust-bios=$(TRUST_BIOS_WRAPPERS)' | cmp -s - $@ || printf '%s\n' '$(CC) $(OPT) trust-bios=$(TRUST_BIOS_WRAPPERS)' > $@
+	@printf '%s\n' '$(CC) $(OPT) $(EXTRA_CFLAGS) $(PADDING_CFLAGS) trust-bios=$(TRUST_BIOS_WRAPPERS) $(BACKEND_JAVA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(CC) $(OPT) $(EXTRA_CFLAGS) $(PADDING_CFLAGS) trust-bios=$(TRUST_BIOS_WRAPPERS) $(BACKEND_JAVA_FLAGS)' > $@
 
 .PHONY: test
 test: $(NAME).ngp
@@ -49,10 +115,22 @@ test: $(NAME).ngp
 	java -cp ../transpiler sim.tests.PdromsBuildTest $(NAME).ngp $(NAME).map
 	cd ../transpiler && javac sim/tests/Pdroms3EnemyColorTest.java
 	java -cp ../transpiler sim.tests.Pdroms3EnemyColorTest $(NAME).ngp $(NAME).map
+	cd ../transpiler && javac sim/tests/Pdroms3EnemyBorderTest.java
+	java -cp ../transpiler sim.tests.Pdroms3EnemyBorderTest $(NAME).ngp $(NAME).map
 	cd ../transpiler && javac sim/tests/Pdroms3ShootTest.java
 	java -cp ../transpiler sim.tests.Pdroms3ShootTest $(NAME).ngp $(NAME).map
 	cd ../transpiler && javac sim/tests/Pdroms3TrajectoryTest.java
 	java -cp ../transpiler sim.tests.Pdroms3TrajectoryTest $(NAME).ngp $(NAME).map
+	cd ../transpiler && javac sim/tests/Pdroms3BackwardScrollTest.java
+	java -cp ../transpiler sim.tests.Pdroms3BackwardScrollTest $(NAME).ngp $(NAME).map
+	cd ../transpiler && javac sim/tests/Pdroms3SpriteEmissionTest.java
+	java -cp ../transpiler sim.tests.Pdroms3SpriteEmissionTest $(NAME).ngp $(NAME).map
+
+# Complete direct-call checks use an isolated fixture with retained symbols.
+.PHONY: validate-sprite-emission
+validate-sprite-emission:
+	cd ../transpiler && javac JavaRomValidation.java
+	java -cp ../transpiler JavaRomValidation sprites
 
 clean:
 	rm -f $(LL) $(NAME).asm $(NAME).preopt.asm $(NAME).inc $(NAME).p $(NAME).ngp $(NAME).map .$(NAME).jump-warnings.log .llvm-flags
