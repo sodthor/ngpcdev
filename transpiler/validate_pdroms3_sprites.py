@@ -11,6 +11,7 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--opt', default='-O3')
+    parser.add_argument('--use-bank3', action='store_true', help='enable bank-3 allocation in the isolated build')
     args = parser.parse_args()
     backend = Path(__file__).resolve().parent
     project = backend.parent / 'pdroms3'
@@ -28,7 +29,8 @@ def main():
     log = output / 'validation.log'
     with log.open('w') as stream:
         process = subprocess.run(['make', '-C', str(fixture), '-f', 'makefile.llvm',
-            '-j1', 'test', 'OPT=' + args.opt, 'EXTRA_CFLAGS=-fno-inline'],
+            '-j1', 'test', 'OPT=' + args.opt, 'EXTRA_CFLAGS=-fno-inline',
+            'USE_BANK3=' + str(args.use_bank3).lower()],
             env=dict(os.environ, WINEDEBUG='-all'), stdout=stream,
             stderr=subprocess.STDOUT, timeout=1200)
     for line in log.read_text().splitlines():

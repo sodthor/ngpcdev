@@ -51,8 +51,9 @@ def main():
         shutil.copyfile(fixture / 'MODE7.asm', directory / 'MODE7.asm')
         shutil.copyfile(fixture / 'MODE7.inc', directory / 'MODE7.inc')
         if variant == 'specialized':
-            log = run('specialize', ['python3', backend / 'mode7_group_bounds.py',
-                directory / 'MODE7.asm', '--require-match'])
+            log = run('specialize', [*java, 'Mode7GroupBounds',
+                directory / 'MODE7.asm', '--require-match', '--fixture',
+                backend / 'fixtures/mode7_update_allocated.asm'])
             print(log.read_text().strip(), flush=True)
         for iteration in range(20):
             log = run(variant + '-assemble-' + str(iteration),
