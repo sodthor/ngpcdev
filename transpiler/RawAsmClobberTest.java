@@ -9,9 +9,12 @@ public final class RawAsmClobberTest {
         var effects = Ir2Tlcs900.FuncTranslator.summarizeRawClobbers(List.of(
             "ld xhl, (xsp+4)", "ld xde, 04000h", "ld bc, 3", "ldirw (xde+),(xhl+)", "ret"));
         if (!effects.equals(Set.of("xhl", "xde", "xbc"))) throw new AssertionError("block copy effects " + effects);
-        for (String barrier : List.of("call _opaque", "call xix", "jp xix", "jp _external", "ld xwa3, 1", "swi 1", "ldf 1", "exx", "unknown", "db 0"))
+        for (String barrier : List.of("call _opaque", "call xix", "jp xix", "jp _external", "swi 1", "ldf 1", "exx", "unknown", "db 0"))
             if (Ir2Tlcs900.FuncTranslator.summarizeRawClobbers(List.of(barrier)) != null)
                 throw new AssertionError("unsafe summary " + barrier);
+        var bank3 = Ir2Tlcs900.FuncTranslator.summarizeRawClobbers(List.of("ld xwa3, 1"));
+        if (BankRegisterConfig.enabled() ? !Set.of("xwa3").equals(bank3) : bank3 != null)
+            throw new AssertionError("bank-3 raw effect policy");
         var bank = Ir2Tlcs900.FuncTranslator.summarizeRawClobbers(List.of("ld rwa2, 1", "ld ix, 2", "ret"));
         if (!bank.equals(Set.of("xwa2", "xix"))) throw new AssertionError("bank aliases " + bank);
         for (boolean interrupt : new boolean[]{false, true}) {
@@ -38,6 +41,9 @@ public final class RawAsmClobberTest {
               ret void
             }
             """;
+        if (BankRegisterConfig.enabled()) module = module.replace(
+            "call void asm sideeffect \"ld xwa2, 1\", \"\"()",
+            "call void asm sideeffect \"ld xwa2, 1\", \"\"()\n  call void asm sideeffect \"ld xwa3, 012345678h\", \"\"()");
         String output = new Ir2Tlcs900.Translator(module, "raw_summary").translate();
         String handler = output.substring(output.indexOf("_testInterrupt:"), output.indexOf("_raw:"));
         if (handler.lines().filter(line -> line.trim().equals("push xwa2")).count() != 1

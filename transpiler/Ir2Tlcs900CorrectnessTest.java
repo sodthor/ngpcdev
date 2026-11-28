@@ -1321,6 +1321,67 @@ public final class Ir2Tlcs900CorrectnessTest {
             "ordinary helper translation differs from the default pipeline");
     }
 
+    private static void unsignedDivision() throws Exception {
+        int index = 0;
+        for (long dividend : new long[]{0, 65535, 65536, 0x80000000L, 0xFFFFFFFFL}) {
+            for (int divisor : new int[]{1, 2, 256, 32768, 65535, 65536}) {
+                for (boolean immediate : new boolean[]{false, true}) {
+                    String name = "unsigned_div_" + index++;
+                    String denominator = immediate ? Integer.toString(divisor) : "%d";
+                    String load = immediate ? "" : (divisor <= 65535
+                        ? "  %n = load volatile i16, ptr inttoptr (i32 16384 to ptr)\n  %d = zext i16 %n to i32\n"
+                        : "  %d = load volatile i32, ptr inttoptr (i32 16384 to ptr)\n");
+                    byte[] expected = SEED.clone();
+                    for (int k = 0; k < 4; k++) expected[k] = (byte)(divisor >>> (8 * k));
+                    String ir = "define i32 @probe() {\nentry:\n"
+                        + "  store i32 " + divisor + ", ptr inttoptr (i32 16384 to ptr)\n"
+                        + "  %a = load volatile i32, ptr inttoptr (i32 16388 to ptr)\n"
+                        + load + "  %q = udiv i32 %a, " + denominator + "\n  ret i32 %q\n}\n";
+                    // Runtime load prevents constant-folding; its initialized
+                    // dividend is also checked by the normal memory oracle.
+                    ir = ir.replace("  %a = load", "  store i32 " + dividend
+                        + ", ptr inttoptr (i32 16388 to ptr)\n  %a = load");
+                    for (int k = 0; k < 4; k++) expected[4 + k] = (byte)(dividend >>> (8 * k));
+                    checkModule(name, ir, 32, (int)(dividend / divisor), expected);
+                    String assembly = Files.readString(output.resolve(name + ".asm"));
+                    require(assembly.contains("\tdiv xwa, hl") == (divisor <= 65535), "unsigned divisor width gate");
+                    if (divisor <= 65535) require(assembly.contains("jr OV, .Ldiv_fb_")
+                        && assembly.contains("call _C9H_divlu"), "quotient overflow fallback");
+                }
+            }
+        }
+        // Clang's byte + 1 promotion: divisor is 256, not truncated to zero.
+        check("unsigned_div_byte_plus_one", """
+              %n = load volatile i8, ptr inttoptr (i32 16384 to ptr)
+              %wide = zext i8 %n to i32
+              %d = add nuw nsw i32 %wide, 1
+              %q = udiv i32 65536, %d
+              ret i32 %q
+            """, 32, 65536 / ((SEED[0] & 255) + 1), SEED);
+        String phiIr = """
+            define i32 @probe() {
+            entry:
+              %n = load volatile i8, ptr inttoptr (i32 16384 to ptr)
+              %a = zext i8 %n to i32
+              br label %join
+            join:
+              %b = phi i32 [ %a, %entry ], [ %c, %latch ]
+              %d = add nuw nsw i32 %b, 1
+              %q = udiv i32 65536, %d
+              ret i32 %q
+            latch:
+              %other = load volatile i8, ptr inttoptr (i32 16385 to ptr)
+              %c = zext i8 %other to i32
+              br label %join
+            }
+            """;
+        checkModule("unsigned_div_phi_byte", phiIr, 32, 65536 / ((SEED[0] & 255) + 1), SEED);
+        require(Files.readString(output.resolve("unsigned_div_phi_byte.asm")).contains("div xwa, hl"), "PHI divisor proof");
+        String cyclic = phiIr.replace("%c = zext i8 %other to i32", "%c = add i32 %b, 1");
+        checkModule("unsigned_div_phi_cycle", cyclic, 32, 65536 / ((SEED[0] & 255) + 1), SEED);
+        require(!Files.readString(output.resolve("unsigned_div_phi_cycle.asm")).contains("div xwa, hl"), "cyclic divisor stays unknown");
+    }
+
     private static void scratchForwarding() throws Exception {
         List<String> diamond = List.of("\tld xix, xwa", "\tbit 2, ix", "\tjrl Z, .Lcombine",
             "\tsla 16, xix", "\tadd xix, 0fffd0000h", ".Lcombine:", "\tor xde, xix",
@@ -1753,7 +1814,7 @@ public final class Ir2Tlcs900CorrectnessTest {
 
     private static void memory() throws Exception {
         for (String kind : new String[] {"memset", "memcpy", "memmove"}) {
-            for (int length : new int[] {0, 1, 4, 40}) {
+            for (int length : new int[] {0, 1, 4, 6, 7, 10, 15, 16, 32, 40}) {
                 for (boolean variable : new boolean[] {false, true}) {
                     int directions = kind.equals("memmove") ? 4 : 1;
                     for (int direction = 0; direction < directions; direction++) {
@@ -1780,6 +1841,15 @@ public final class Ir2Tlcs900CorrectnessTest {
                     }
                 }
             }
+        }
+        // Word transfers permit byte-aligned pointers on TLCS-900. Exercise
+        // both odd/even source and destination addresses with boundary bytes.
+        for(int source:new int[]{64,65})for(int destination:new int[]{0,1}) {
+            byte[] expected=SEED.clone();System.arraycopy(SEED,source,expected,destination,10);
+            check("unaligned_copy_"+source+"_"+destination,
+                "  call void @llvm.memcpy.p0.p0.i32(ptr inttoptr (i32 "+(DATA_BASE+destination)
+                +" to ptr), ptr inttoptr (i32 "+(DATA_BASE+source)+" to ptr), i32 10, i1 false)\n"
+                +"  ret i8 "+(expected[destination]&255),8,expected[destination]&255,expected);
         }
     }
 
@@ -2074,7 +2144,8 @@ public final class Ir2Tlcs900CorrectnessTest {
         translator.experimentalRegisterFunctions.add("worker");
         String assembly = translator.translate().replaceAll("(?m)^\\s*include\\s+.*$", "")
             .replace("; ---- code ----", "\torg 0200000h\n; ---- code ----");
-        require(assembly.contains("experimental loop frame"), "argument context actually allocated");
+        require(assembly.contains("experimental loop frame") || assembly.contains(".Lbb_worker_alloc_header:"),
+            "argument loop actually allocated, with a separate or mutualized context");
         Files.writeString(output.resolve("loop_context_args_alloc.asm"), assembly);
         fixtures.add(new Fixture("loop_context_args_alloc", 32, 17, expected));
         Files.write(output.resolve("loop_context_args_alloc_opt.asm"), AsmOptimizer.runPasses(assembly.lines().toList(), false));
@@ -2272,6 +2343,58 @@ public final class Ir2Tlcs900CorrectnessTest {
         }
     }
 
+    private static void switchPhiEdges() throws Exception {
+        for (int bits : new int[]{8,16,32}) for (int selector : new int[]{0,1,2,7,-1}) {
+            int expected=selector==1||selector==2?31:selector==-1?47:59;
+            checkModule("switch_phi_edges_"+bits+"_"+Integer.toUnsignedString(selector), """
+                define i32 @probe() {
+                entry:
+                  %selector = load volatile iBITS, ptr inttoptr (i32 16384 to ptr)
+                  switch iBITS %selector, label %fallback [
+                    iBITS 1, label %shared
+                    iBITS 2, label %shared
+                    iBITS -1, label %negative
+                  ]
+                shared:
+                  %a = phi i32 [ 31, %entry ], [ 31, %entry ]
+                  ret i32 %a
+                negative:
+                  %b = phi i32 [ 47, %entry ]
+                  ret i32 %b
+                fallback:
+                  %c = phi i32 [ 59, %entry ]
+                  ret i32 %c
+                }
+                """.replace("BITS",Integer.toString(bits))
+                    .replace("%selector = load volatile i"+bits+", ptr inttoptr (i32 16384 to ptr)",
+                        "store i"+bits+" "+selector+", ptr inttoptr (i32 16384 to ptr)\n%selector = load volatile i"+bits+", ptr inttoptr (i32 16384 to ptr)"),32,expected,null);
+        }
+    }
+
+    private static void rematerialization() throws Exception {
+        for (String op : List.of("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr")) {
+            for (int bits : new int[]{8,16,32}) {
+                long mask=(1L<<bits)-1,left=bits==8?128:bits==16?32768:2147483648L,right=3;
+                long value=switch(op) {
+                    case "add" -> left+right;case "sub" -> left-right;case "mul" -> left*right;
+                    case "and" -> left&right;case "or" -> left|right;case "xor" -> left^right;
+                    case "shl" -> left<<right;case "lshr" -> left>>>right;
+                    default -> ((left<<(64-bits))>>(64-bits))>>right;
+                };
+                check("remat_"+op+bits,"%v = "+op+" i"+bits+" "+left+", 3\nret i"+bits+" %v",bits,(int)(value&mask),null);
+            }
+        }
+        checkModule("remat_address", "@target = global [8 x i8] zeroinitializer\n"
+            + "define i16 @probe() {\nentry:\n%p = getelementptr i8, ptr @target, i32 4\n"
+            + "store i8 91, ptr %p\n%v = load i8, ptr %p\n%r = zext i8 %v to i16\nret i16 %r\n}\n",16,91,null);
+        for (String name : List.of("remat_address", "remat_address_opt")) {
+            Path asm = output.resolve(name + ".asm");
+            Files.writeString(asm, Files.readString(asm)
+                .replaceAll("(?m)^START_OF_RAM\\s+EVAL\\s+_MAINRAM\\s*$", "")
+                .replaceAll("(?m)^\\s*RAMBUF\\s+_target,\\s*8\\s*$", "_target equ 04000h"));
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         String[] packs = {"Classic Levels", "Classic II Levels", "Children's Pack",
                 "Confusion Pack", "Impossible Pack", "Panic Pack", "Twister Levels",
@@ -2290,14 +2413,20 @@ public final class Ir2Tlcs900CorrectnessTest {
             .equals(List.of(205, 94, 7, 92, 135, 33, 189, 6)), "Binary string backslash decoding");
         require(Ir2Tlcs900.decodeCString("\\5C\\\\\\00\\FF")
             .equals(List.of(92, 92, 0, 255)), "Adjacent binary string escapes");
-        if (args.length > 0 && args[0].equals("--strings-only")) {
+        if (args.length > 0 && args[0].equals("--gep-scratch-only")) {
             System.out.println("Ir2Tlcs900CorrectnessTest: PASS (binary string escapes and fixed-width rows)");
             return;
         }
         output = Files.createTempDirectory("ngpc-correctness-");
         for (int index = 0; index < SEED.length; index++) SEED[index] = (byte) (index + 1);
         System.out.println("Correctness test artifacts: " + output);
-        if (args.length > 0 && args[0].equals("--abs-only")) {
+        if (args.length > 0 && args[0].equals("--unsigned-div-only")) {
+            unsignedDivision();
+        } else if (args.length > 0 && args[0].equals("--switch-phi-only")) {
+            switchPhiEdges();
+        } else if (args.length > 0 && args[0].equals("--rematerialization-only")) {
+            rematerialization();
+        } else if (args.length > 0 && args[0].equals("--abs-only")) {
             absIntrinsics();
         } else if (args.length > 0 && args[0].equals("--pointer-select-only")) {
             pointerSelects();
@@ -2327,6 +2456,7 @@ public final class Ir2Tlcs900CorrectnessTest {
             storeSelectCleanup();
         } else {
             absIntrinsics();
+            unsignedDivision();
             pointerSelects();
             followups();
             directLoadCopies();

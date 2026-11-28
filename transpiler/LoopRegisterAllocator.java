@@ -19,13 +19,13 @@ final class LoopRegisterAllocator {
     private static final Pattern NAME = Pattern.compile("%[\\w.]+");
     static final String CONTEXT_END = "\t; experimental loop restore";
     private static final String[] PRIMARY = {"xde", "xbc", "xhl", "xix", "xiy", "xiz"};
-    private static final String[] BANK = {"xde2", "xbc1", "xhl1", "xwa1", "xbc2", "xhl2", "xwa2", "xde1"};
-    private static final List<String> SAVED = List.of(
+    private static final String[] BANK = BankRegisterConfig.extend(List.of("xde2", "xbc1", "xhl1", "xwa1", "xbc2", "xhl2", "xwa2", "xde1")).toArray(String[]::new);
+    private static final List<String> SAVED = BankRegisterConfig.extend(List.of(
         "xwa", "xbc", "xde", "xhl", "xix", "xiy", "xiz",
-        "xbc1", "xde1", "xhl1", "xwa1", "xbc2", "xde2", "xhl2", "xwa2");
+        "xbc1", "xde1", "xhl1", "xwa1", "xbc2", "xde2", "xhl2", "xwa2"));
     private static final Pattern REGISTER_TAIL = Pattern.compile(
         "\\t(?:add|sub|and|or|xor) x(?:wa|bc|de|hl|ix|iy|iz), "
-        + "(?:x(?:wa|bc|de|hl|ix|iy|iz)(?:[12])?|[0-9]+|0[0-9a-f]+h)");
+        + "(?:x(?:wa|bc|de|hl|ix|iy|iz)(?:[123])?|[0-9]+|0[0-9a-f]+h)");
 
     static void mergeCommonTails(List<String> lines) {
         for (int index = lines.size() - 5; index >= 0; index--) {
@@ -42,8 +42,8 @@ final class LoopRegisterAllocator {
     }
 
     static void eliminateRegisterRoundTrips(List<String> lines) {
-        Pattern copy = Pattern.compile("\\tld (x(?:wa|bc|de|hl)(?:[12])?|x(?:ix|iy|iz)), "
-            + "(x(?:wa|bc|de|hl)(?:[12])?|x(?:ix|iy|iz))");
+        Pattern copy = Pattern.compile("\\tld (x(?:wa|bc|de|hl)(?:[123])?|x(?:ix|iy|iz)), "
+            + "(x(?:wa|bc|de|hl)(?:[123])?|x(?:ix|iy|iz))");
         for (int index = lines.size() - 2; index >= 0; index--) {
             Matcher first = copy.matcher(lines.get(index));
             if (first.matches() && lines.get(index + 1).equals(
@@ -92,7 +92,7 @@ final class LoopRegisterAllocator {
         List<String> retained = new ArrayList<>();
         for (String reg : saved) {
             Pattern mentions = aliases(reg);
-            if (reg.matches("x(?:wa|bc|de|hl)[12]")) {
+            if (reg.matches("x(?:wa|bc|de|hl)[123]")) {
                 String pair = reg.substring(1, 3), bank = reg.substring(3);
                 mentions = Pattern.compile("\\b(?:" + reg + "|[rq]" + pair + bank
                     + "|[rq][" + pair + "]" + bank + ")\\b");
@@ -1057,7 +1057,7 @@ final class LoopRegisterAllocator {
                         && load.size() == 1
                         && load.get(0).startsWith("\tld xwa, ")) {
                     String direct = load.get(0).substring(9);
-                    if (direct.matches("x(?:bc|de|hl)(?:[12])?|xwa[12]|x(?:ix|iy|iz)|\\(xsp\\+\\d+\\)|[0-9]+|0[0-9a-f]+h"))
+                    if (direct.matches("x(?:bc|de|hl)(?:[123])?|xwa[123]|x(?:ix|iy|iz)|\\(xsp\\+\\d+\\)|[0-9]+|0[0-9a-f]+h"))
                         directSources.put(input, direct);
                 }
             }
@@ -1119,7 +1119,7 @@ final class LoopRegisterAllocator {
                     String home = homes.get(ready);
                     String src = load.size() == 1 && load.get(0).startsWith("\tld xwa, ")
                         ? load.get(0).substring(9) : null;
-                    boolean regMove = src != null && src.matches("x(?:wa|bc|de|hl|ix|iy|iz)(?:[12])?");
+                    boolean regMove = src != null && src.matches("x(?:wa|bc|de|hl|ix|iy|iz)(?:[123])?");
                     boolean primary = Arrays.asList(PRIMARY).contains(home)
                         || (regMove && Arrays.asList(PRIMARY).contains(src));
                     if (src != null && (src.matches("[0-9]+|0[0-9a-f]+h")

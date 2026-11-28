@@ -1257,6 +1257,7 @@ public class Ir2Tlcs900 {
         int frameSize = 0;
         final Set<String> allocaSlots = new LinkedHashSet<>();
         final List<String> out = new ArrayList<>();
+        boolean suppressAddressRecurrences;
         int intrinLabelCtr = 0;   // unique suffix for intrinsic-lowering local labels
         // Tracks which SSA slot (name) is currently live in XWA/WA/A after the
         // last storeWAtoSlot. Cleared at every basic-block boundary (label emit)
@@ -1299,32 +1300,43 @@ public class Ir2Tlcs900 {
         boolean useXIY = false;     // true if XIY is allocated to any SSA name
         boolean useXIZ = false;     // true if XIZ is allocated to any SSA name
 
-        // ---- Bank-1 and bank-2 general registers (TLCS-900/H alternate register files).
+        // ---- Alternate-bank general registers (TLCS-900/H).
         // The CPU has 4 banks of WA/BC/DE/HL; the transpiler runs in bank 0 (RBS never
         // changes here except the BIOS `ldf 3` idiom in hand-written library code, which
         // uses bank 3 and restores RBS). Banks 1 and 2 are otherwise unused, so their
         // 8 registers extend the promotion pool from 5 to 13. asl names them xwaN/xbcN/
         // xdeN/xhlN (32-bit), rwaN/rbcN/... (16-bit), raN/rcN/... (8-bit); encoded via the
         // "R" register-file-direct prefix (C7/D7/E7). They are physically separate register
-        // files, so their contents survive calls/interrupts automatically — but this
-        // emitter still push/pops them (callee-saved) for uniformity and safety.
+        // files. Generated callees save their allocated lanes. Optional bank 3
+        // requires full ISR saves and preservation around raw BIOS calls; see
+        // BankRegisterConfig and configureRawCallSaves. Mixed inline-asm functions
+        // reserve bank 3 rather than home SSA values across opaque effects.
         // Fixed pool order for deterministic output: bc1,de1,hl1,wa1, bc2,de2,hl2,wa2.
-        static final String[] BANK_REG_KEYS = {"bc1","de1","hl1","wa1","bc2","de2","hl2","wa2"};
+        static final String[] BANK_REG_KEYS = BankRegisterConfig.extendKeys("bc1","de1","hl1","wa1","bc2","de2","hl2","wa2");
         // 32/16/8-bit assembly mnemonics keyed by BANK_REG_KEYS index.
-        static final String[] BANK_REG_X = {"xbc1","xde1","xhl1","xwa1","xbc2","xde2","xhl2","xwa2"};
-        static final String[] BANK_REG_R = {"rbc1","rde1","rhl1","rwa1","rbc2","rde2","rhl2","rwa2"};
-        static final String[] BANK_REG_B = {"rc1","re1","rl1","ra1","rc2","re2","rl2","ra2"};
+        static final String[] BANK_REG_X = Arrays.stream(BANK_REG_KEYS).map(k -> "x"+k).toArray(String[]::new);
+        static final String[] BANK_REG_R = Arrays.stream(BANK_REG_KEYS).map(k -> "r"+k).toArray(String[]::new);
+        static final String[] BANK_REG_B = Arrays.stream(BANK_REG_KEYS).map(k -> "r"+k.charAt(1)+k.charAt(2)).toArray(String[]::new);
         final String[] bankSlotName = new String[BANK_REG_KEYS.length];  // SSA name in each bank reg
         final int[]    bankSlotBits = new int[BANK_REG_KEYS.length];     // live width
         final int[]    bankSaveBits = new int[BANK_REG_KEYS.length];     // allocation-time width (for save)
         final boolean[] useBank     = new boolean[BANK_REG_KEYS.length]; // allocated?
         final String[] bankLive     = new String[BANK_REG_KEYS.length];  // current runtime contents
+        // Mixed inline assembly can use bank 3 internally (e.g. LDF 3 BIOS
+        // sequences). Do not home SSA values there in that function.
+        int bankRegisterCount() {
+            return func.body().stream().anyMatch(s -> s.contains(" asm "))
+                ? Math.min(8, BANK_REG_KEYS.length) : BANK_REG_KEYS.length;
+        }
         // Interval coalescing: additional SSA names that share a bank register with
         // bankSlotName[idx] because their live ranges are disjoint (e.g. the per-step
         // x/y accumulators of an unrolled loop). Maps alias name -> bank index. The
         // emitter's bank store/load paths consult this so all names in a chain use the
         // one physical register. Populated by coalesceBankChains(); empty otherwise.
         final Map<String, Integer> bankAlias = new LinkedHashMap<>();
+        // Immutable reload widths for proven mixed-width loop colors. Textual
+        // emission order must not determine the width of a value on another edge.
+        final Map<String, Integer> loopBankValueBits = new LinkedHashMap<>();
         // SSA values defined by zext/sext. Recorded in analyzeValues(); used by
         // coalesceBankChains() to reclaim bank registers that assignRegisters() wasted
         // on these WA-cache-resident values (see that pass for the rationale).
@@ -1351,6 +1363,13 @@ public class Ir2Tlcs900 {
         //   Populated during analysis so assignRegisters() can determine slot width
         //   before slots are allocated.
         Map<String, Integer> accessCounts  = new LinkedHashMap<>();
+        // Constant-offset GEPs used only as load/store addresses: name -> {base, offset}.
+        // Active entries (base homed in an exclusive XBC/XDE/XIX/XIY/XIZ register) are
+        // never materialized; their accesses use the (xR+d) addressing mode directly.
+        final Map<String, String> addressAliasBase = new LinkedHashMap<>();
+        final Map<String, Integer> addressAliasOffset = new LinkedHashMap<>();
+        final Map<String, Integer> addressAliasCounts = new LinkedHashMap<>();
+        final Map<String, String> activeAddressAliases = new LinkedHashMap<>(); // name -> "(xR+d)"
         Set<String> needsSpillSet          = new LinkedHashSet<>();
         Set<String> callArgValues          = new LinkedHashSet<>();
         Map<String, Integer> valueSizeBytes = new LinkedHashMap<>();
@@ -1437,8 +1456,8 @@ public class Ir2Tlcs900 {
         Map<String, Set<String>> rawAsmClobbers = Map.of();
         List<String> interruptSaves = ISR_REGS;
 
-        static final List<String> RAW_CALLEE_SAVES = List.of("xbc", "xde", "xix", "xiy", "xiz",
-            "xbc1", "xde1", "xhl1", "xwa1", "xbc2", "xde2", "xhl2", "xwa2");
+        static final List<String> RAW_CALLEE_SAVES = BankRegisterConfig.extend(List.of("xbc", "xde", "xix", "xiy", "xiz",
+            "xbc1", "xde1", "xhl1", "xwa1", "xbc2", "xde2", "xhl2", "xwa2"));
 
         /** User-selected contract for known project BIOS wrappers. This is NOT
          * a proof that the wrapper assembly itself preserves its registers.
@@ -1479,7 +1498,7 @@ public class Ir2Tlcs900 {
                 if (core.contains("equ") || op.equals("ret") || op.equals("reti")) continue;
                 if (!op.matches("ld[bwl]?|lda|push|pop|add|sub|and[bwl]?|or[bwl]?|xor[bwl]?|cp[bwl]?|bit|inc|dec|incw|decw|sla|srl|sra|extz|exts|djnz|jr|jrl|jp|nop|ldir[bw]?")) return null;
                 if (core.matches(".*\\b(?:sr|rfp|f)\\b.*")) return null;
-                if (core.matches(".*\\b(?:x|r)(?:wa|bc|de|hl|[wabcdehl])3\\b.*")) return null;
+                if (!BankRegisterConfig.enabled() && core.matches(".*\\b(?:x|r)(?:wa|bc|de|hl|[wabcdehl])3\\b.*")) return null;
                 if (op.matches("jr|jrl|jp|djnz")) {
                     String target = core.substring(Math.max(core.lastIndexOf(','), core.indexOf(' ')) + 1).trim();
                     if (!labels.contains(target)) return null; // indirect/nonlocal transfer
@@ -1603,6 +1622,7 @@ public class Ir2Tlcs900 {
             // not alias the shared __t_ scratch or any compacted value slot.
             if (slots.containsKey(CONDSPILL_SLOT)) pinned.add(CONDSPILL_SLOT);
             if (slots.containsKey(SELSPILL_SLOT))  pinned.add(SELSPILL_SLOT);
+            if (slots.containsKey("__phi_register_cycle")) pinned.add("__phi_register_cycle");
             // memfill/memcopy scratch: three distinct offsets held live simultaneously.
             if (slots.containsKey(MEM_DST_SLOT)) pinned.add(MEM_DST_SLOT);
             if (slots.containsKey(MEM_LEN_SLOT)) pinned.add(MEM_LEN_SLOT);
@@ -1820,6 +1840,7 @@ public class Ir2Tlcs900 {
             slots.clear();
             slots.putAll(newSlots);
             frameSize = newFrame;
+            PhiSpillCoalescer.run(this);
         }
 
         /**
@@ -1866,9 +1887,12 @@ public class Ir2Tlcs900 {
             List<String> instrs = bb.instrs();
             if (instrs.isEmpty()) return List.of();
             List<String> succ = new ArrayList<>();
+            boolean switchCases = false;
             for (String instr : instrs) {
                 String s = instr.strip();
-                if (!isTerminator(s)) continue;
+                if (s.startsWith("switch ")) switchCases = true;
+                if (s.equals("]")) { switchCases = false; continue; }
+                if (!isTerminator(s) && !switchCases) continue;
                 Matcher m = Pattern.compile("label\\s+%([\\w.]+)").matcher(s);
                 while (m.find()) succ.add(m.group(1));
             }
@@ -1909,9 +1933,12 @@ public class Ir2Tlcs900 {
                         String pred = pair.substring(comma + 1).trim();
                         if (pred.startsWith("%")) pred = pred.substring(1);
                         pred = pred.replaceAll("[\\]\\s]+$", "").trim();
-                        phiCopiesByPred
-                            .computeIfAbsent(pred, k -> new ArrayList<>())
-                            .add(new PhiCopy(bb.label(), dst, type, val));
+                        List<PhiCopy> copies = phiCopiesByPred.computeIfAbsent(pred, k -> new ArrayList<>());
+                        PhiCopy copy = new PhiCopy(bb.label(), dst, type, val);
+                        // LLVM repeats the same incoming value when multiple
+                        // switch cases have the same predecessor/successor.
+                        // It is one simultaneous assignment, not repeated writes.
+                        if (!copies.contains(copy)) copies.add(copy);
                     }
                 }
             }
@@ -1986,6 +2013,11 @@ public class Ir2Tlcs900 {
         }
 
         void emitPhiCopy(PhiCopy copy, Map<String, int[]> argOffsets) {
+            if (slots.containsKey("__phi_coalesced_cycle") || slots.containsKey("__phi_register_cycle")) {
+                // A former SSA spill may now contain another edge's value. Do
+                // not let a cached SSA name bypass its physical-slot reload.
+                waSlotName = null; xhlSlotName = null; xhlIndexPending = null;
+            }
             String val = copy.val().trim().replaceAll(",$", "");
             if (val.startsWith("%")) {
                 String src = val.substring(1);
@@ -2039,6 +2071,9 @@ public class Ir2Tlcs900 {
          *  scratch save/restore must not be defeated by the "already in WA" fast path. */
         void emitParallelPhiCopies(List<PhiCopy> copies, Map<String, int[]> argOffsets) {
             if (copies == null || copies.isEmpty()) return;
+            if (slots.containsKey("__phi_coalesced_cycle") || slots.containsKey("__phi_register_cycle")) {
+                waSlotName = null; xhlSlotName = null; xhlIndexPending = null;
+            }
 
             // Build the working set, dropping copies whose src and dst resolve to the
             // same physical location (nothing to move). Null dst loc (regOnly/unresolved)
@@ -2091,19 +2126,20 @@ public class Ir2Tlcs900 {
             }
 
             // Any copies left form disjoint cycles (each dst is still someone's source).
-            // Break each cycle: park one member's source value in a scratch slot, emit the
-            // rest of the cycle normally, then satisfy the parked edge from the scratch.
+            // Break each cycle: park one member's source value in XHL (caller scratch,
+            // never read by phi-copy loads/stores), emit the rest of the cycle normally,
+            // then satisfy the parked edge from XHL.
             // Here the WA fast path MUST be defeated, so invalidate around every step.
             while (!work.isEmpty()) {
                 PhiCopy start = work.remove(0);
-                int scratchOff = tmpSlot("phi_cycle");
                 waSlotName = null; waSlotBits = 0;
-                // Save start's SOURCE value into the scratch slot.
+                xhlSlotName = null; xhlIndexPending = null;
+                // Save start's SOURCE value into the scratch register.
                 loadToWA(start.val(), start.type(), argOffsets);
                 int startBits = Math.min(irTypeBits(start.type()), 32);
-                if (startBits <= 8)       emit("ld (xsp+" + scratchOff + "), a");
-                else if (startBits <= 16) emit("ld (xsp+" + scratchOff + "), wa");
-                else                      emit("ld (xsp+" + scratchOff + "), xwa");
+                if (startBits <= 8)       emit("ld l, a");
+                else if (startBits <= 16) emit("ld hl, wa");
+                else                      emit("ld xhl, xwa");
                 waSlotName = null; waSlotBits = 0;
                 String startSrc = phiCopySrcLoc(start.val());
                 if (startSrc != null) srcCount.merge(startSrc, -1, Integer::sum);
@@ -2129,10 +2165,11 @@ public class Ir2Tlcs900 {
                 }
 
                 // Finally write start's destination from the scratch value.
-                if (startBits <= 8)       { emit("ld wa, 0"); emit("ld a, (xsp+" + scratchOff + ")"); }
-                else if (startBits <= 16)   emit("ld wa, (xsp+" + scratchOff + ")");
-                else                        emit("ld xwa, (xsp+" + scratchOff + ")");
+                if (startBits <= 8)       { emit("ld wa, 0"); emit("ld a, l"); }
+                else if (startBits <= 16)   emit("ld wa, hl");
+                else                        emit("ld xwa, xhl");
                 waSlotName = null; waSlotBits = 0;
+                xhlSlotName = null; xhlIndexPending = null;
                 storeWAtoSlot(start.dstName(), startBits);
                 waSlotName = null; waSlotBits = 0;
             }
@@ -2845,12 +2882,13 @@ public class Ir2Tlcs900 {
                                 && bi == defBlock.getOrDefault(n, -1)
                                 && ii + 1 < instrs.size()) {
                             String consumer = instrs.get(ii + 1);
-                            if (consumer.contains("%" + n)) {
+                            Pattern exactUse = Pattern.compile("%" + Pattern.quote(n) + "(?![\\w.])");
+                            if (exactUse.matcher(consumer).find()) {
                                 boolean isGepConsumer = consumer.contains("getelementptr");
                                 int lastComma = consumer.lastIndexOf(',');
                                 boolean onlyAfterComma = lastComma >= 0
-                                    && !consumer.substring(0, lastComma).contains("%" + n)
-                                    && consumer.substring(lastComma).contains("%" + n);
+                                    && !exactUse.matcher(consumer.substring(0, lastComma)).find()
+                                    && exactUse.matcher(consumer.substring(lastComma)).find();
                                     boolean commutativeRhsConsumer = regChain && onlyAfterComma
                                         && consumer.matches("^\\s*%[^=]+\\s*=\\s*(?:add|and|or|xor|mul)\\b.*%" + Pattern.quote(n) + "(?![\\w.]).*");
                                 boolean unsafeCallArg = false;
@@ -2902,8 +2940,9 @@ public class Ir2Tlcs900 {
                         if (!md.find()) continue;
                         String n = md.group(1).replaceAll(",$","");
                         String rhs = md.group(2);
-                        if (rhs.startsWith("getelementptr") || rhs.startsWith("call ")
-                                || rhs.contains(" call "))
+                        // GEP results are written from XHL by gepStoreXHL, which
+                        // supports register homes; only call results stay excluded.
+                        if (rhs.startsWith("call ") || rhs.contains(" call "))
                             nonWAStore.add(n);
                     }
 
@@ -2945,6 +2984,124 @@ public class Ir2Tlcs900 {
                             if (bbHasCall) needsSpillSet.add(n);
                         }
                     }
+                }
+                detectAddressAliases(bbs, loopBlockIndexes, loopDepth, phiUsed);
+                // A GEP pointer home costs a callee save/restore; keep the former
+                // stack treatment (and the late leaf-pointer passes) for cold pointers.
+                Set<String> geps = new HashSet<>();
+                for (BasicBlock bb : bbs) for (String instr : bb.instrs()) {
+                    Matcher md = Pattern.compile("^%([^\\s,=]+)\\s*=\\s*getelementptr\\b").matcher(instr.strip());
+                    if (md.find()) geps.add(md.group(1));
+                }
+                Set<String> loopUsed = new HashSet<>();
+                for (int bi : loopBlockIndexes) for (String instr : bbs.get(bi).instrs()) {
+                    Matcher mu = Pattern.compile("%([\\w.]+)").matcher(instr);
+                    while (mu.find()) {
+                        loopUsed.add(mu.group(1));
+                        String base = addressAliasBase.get(mu.group(1));
+                        if (base != null) loopUsed.add(base);
+                    }
+                }
+                for (String n : geps) {
+                    int weight = accessCounts.getOrDefault(n, addressAliasCounts.getOrDefault(n, 0));
+                    if (!loopUsed.contains(n) || weight < MIN_GEP_POINTER_PROMOTION_WEIGHT) coldGepPointers.add(n);
+                }
+                accessCounts.keySet().removeIf(coldGepPointers::contains);
+            }
+        }
+
+        // A GEP pointer home costs a callee save/restore; pointers that are not
+        // accessed in a loop, or rarely, keep the stack treatment and late leaf passes.
+        static final int MIN_GEP_POINTER_PROMOTION_WEIGHT = 4;
+        final Set<String> coldGepPointers = new HashSet<>();
+
+        /** Find `%p = getelementptr i8, ptr %base, i32 C` whose every use is the address
+         * operand of a load/store. Their access weight is credited to the base, so a hot
+         * struct pointer can win an exclusive register and fold the field offsets. */
+        void detectAddressAliases(List<BasicBlock> bbs, Set<Integer> loopBlockIndexes,
+                                  int[] loopDepth, Set<String> phiUsed) {
+            if (experimentalRegisterAllocation || isRawAsm) return;
+            Pattern gep = Pattern.compile(
+                "^%([\\w.]+)\\s*=\\s*getelementptr\\s+(?:(?:inbounds|nuw|nusw)\\s+)*i8,\\s*ptr\\s+%([\\w.]+),\\s*i(?:32|64)\\s+(\\d+)\\s*(?:,\\s*!.*)?$");
+            Set<String> params = new HashSet<>();
+            for (Param p : parseParams()) if (p.name() != null) params.add(p.name());
+            Map<String, String> base = new LinkedHashMap<>();
+            Map<String, Integer> offset = new LinkedHashMap<>();
+            for (BasicBlock bb : bbs) for (String raw : bb.instrs()) {
+                Matcher m = gep.matcher(raw.strip());
+                if (!m.matches()) continue;
+                int c = Integer.parseInt(m.group(3));
+                String b = m.group(2);
+                if (c > 127 || phiUsed.contains(m.group(1)) || originalAllocaNames.contains(b)
+                        || params.contains(b) || regOnly.contains(b) || xhlOnly.contains(b)) continue;
+                base.put(m.group(1), b);
+                offset.put(m.group(1), c);
+            }
+            if (base.isEmpty()) return;
+            base.keySet().removeIf(base::containsValue);
+            Map<String, Integer> weights = new HashMap<>();
+            Set<String> rejected = new HashSet<>();
+            Pattern name = Pattern.compile("%([\\w.]+)");
+            Pattern load = Pattern.compile("^%[\\w.]+\\s*=\\s*load\\s+(?:volatile\\s+)?\\S+,\\s*ptr\\s+%([\\w.]+)\\s*(?:,.*)?$");
+            Pattern store = Pattern.compile("^store\\s+(?:volatile\\s+)?\\S+\\s+(.*?),\\s*ptr\\s+%([\\w.]+)\\s*(?:,.*)?$");
+            for (int bi = 0; bi < bbs.size(); bi++) {
+                int weight = promotionWeight(loopBlockIndexes, loopDepth, bi);
+                for (String raw : bbs.get(bi).instrs()) {
+                    String s = raw.strip();
+                    Matcher def = gep.matcher(s);
+                    String defined = def.matches() ? def.group(1) : null;
+                    String address = null;
+                    Matcher l = load.matcher(s), st = store.matcher(s);
+                    if (l.matches()) address = l.group(1);
+                    else if (st.matches()) address = st.group(2);
+                    String rhs = s.contains("=") && !s.startsWith("store ") ? s.substring(s.indexOf('=') + 1) : s;
+                    Matcher uses = name.matcher(rhs);
+                    int addressUses = 0;
+                    while (uses.find()) {
+                        String n = uses.group(1);
+                        if (!base.containsKey(n) || n.equals(defined)) continue;
+                        if (n.equals(address) && addressUses++ == 0) weights.merge(n, weight, Integer::sum);
+                        else rejected.add(n);
+                    }
+                }
+            }
+            for (String n : base.keySet()) {
+                if (rejected.contains(n) || !weights.containsKey(n)) continue;
+                addressAliasBase.put(n, base.get(n));
+                addressAliasOffset.put(n, offset.get(n));
+                Integer own = accessCounts.remove(n);
+                if (own != null) addressAliasCounts.put(n, own);
+                accessCounts.merge(base.get(n), weights.get(n), Integer::sum);
+            }
+        }
+
+        /** 32-bit register name homing pointer `name` exclusively, or null. */
+        String ordinaryPointerRegister(String name) {
+            if (name == null || originalAllocaNames.contains(name)) return null;
+            if (name.equals(bcSlotName) && bcSlotBits == 32) return "xbc";
+            if (name.equals(deSlotName) && deSlotBits == 32) return "xde";
+            if (name.equals(ixSlotName) && ixSlotBits == 32) return "xix";
+            if (name.equals(iySlotName) && iySlotBits == 32) return "xiy";
+            if (name.equals(izSlotName) && izSlotBits == 32) return "xiz";
+            return null;
+        }
+
+        String ordinaryPointerMemory(String name) {
+            String reg = ordinaryPointerRegister(name);
+            return reg == null ? null : "(" + reg + "+0)";
+        }
+
+        /** Activate aliases whose base won an exclusive ordinary register; return the
+         * others' access counts so later bank passes can still home them. */
+        void activateAddressAliases() {
+            for (var entry : addressAliasBase.entrySet()) {
+                String n = entry.getKey(), b = entry.getValue();
+                String reg = ordinaryPointerRegister(b);
+                if (reg != null) {
+                    activeAddressAliases.put(n, "(" + reg + "+" + addressAliasOffset.get(n) + ")");
+                    xhlOnly.remove(n);
+                } else if (addressAliasCounts.containsKey(n) && !coldGepPointers.contains(n)) {
+                    accessCounts.put(n, addressAliasCounts.get(n));
                 }
             }
         }
@@ -3046,7 +3203,7 @@ public class Ir2Tlcs900 {
 
             // Ranks 6..13 spill over into the bank-1/2 register pool (see BANK_REG_KEYS),
             // in fixed order. Same callee-saved treatment as BC/DE/IX/IY/IZ.
-            for (int i = 0; i < BANK_REG_KEYS.length; i++) {
+            for (int i = 0; i < bankRegisterCount(); i++) {
                 int rank = 5 + i;
                 assignBank(i, rank < ranked.size() ? ranked.get(rank).getKey() : null);
             }
@@ -3088,7 +3245,7 @@ public class Ir2Tlcs900 {
             // chain removes genuine stack traffic at zero cost. The displaced zext value
             // falls back to the stack+WA-cache path it effectively already uses.
             List<Integer> freeBanks = new ArrayList<>();
-            for (int i = 0; i < BANK_REG_KEYS.length; i++) {
+            for (int i = 0; i < bankRegisterCount(); i++) {
                 if (!useBank[i]) { freeBanks.add(i); continue; }
                 String occ = bankSlotName[i];
                 if (occ != null && extendDefNames.contains(occ)) {
@@ -3098,8 +3255,16 @@ public class Ir2Tlcs900 {
                     freeBanks.add(i);
                 }
             }
-            if (freeBanks.isEmpty()) return;
+            if (freeBanks.isEmpty() && !hasShareableBankOccupants(bbs)) return;
             coalesceBankChainsImpl(bbs, freeBanks);
+        }
+
+        /** Existing homes remain fixed. Only ordinary SSA occupants in functions
+         * with calls may lend their bank to a noninterfering value. Allocas and
+         * PHI participants retain their conservative whole-function reservation. */
+        boolean hasShareableBankOccupants(List<BasicBlock> bbs) {
+            if (!Boolean.parseBoolean(System.getProperty("ngpc.shareOccupiedBanks", "true"))) return false;
+            return bbs.stream().flatMap(bb -> bb.instrs().stream()).anyMatch(s -> s.contains("call "));
         }
 
         private int chainScore(List<String> chain) {
@@ -3112,13 +3277,21 @@ public class Ir2Tlcs900 {
             Set<String> phis = phiParticipantNames();
             Set<String> escaping = new LinkedHashSet<>();
             for (String a : originalAllocaNames) if (allocaEscapes(a, bbs)) escaping.add(a);
+            Map<String, Integer> occupants = new LinkedHashMap<>();
+            if (hasShareableBankOccupants(bbs)) {
+                for (int bank = 0; bank < BANK_REG_KEYS.length; bank++) {
+                    String name = bankSlotName[bank];
+                    if (useBank[bank] && name != null && !phis.contains(name)
+                            && !originalAllocaNames.contains(name)) occupants.put(name, bank);
+                }
+            }
 
             List<String> cands = new ArrayList<>();
             for (Map.Entry<String, Integer> e : accessCounts.entrySet()) {
                 String n = e.getKey();
                 if (e.getValue() < 2) continue;
                 if (regOnly.contains(n) || xhlOnly.contains(n)) continue;
-                if (phis.contains(n) || escaping.contains(n) || isBankPromoted(n)) continue;
+                if (phis.contains(n) || escaping.contains(n) || isBankPromoted(n) && !occupants.containsKey(n)) continue;
                 if (n.equals(bcSlotName) || n.equals(deSlotName) || n.equals(ixSlotName)
                         || n.equals(iySlotName) || n.equals(izSlotName)) continue;
                 cands.add(n);
@@ -3238,9 +3411,17 @@ public class Ir2Tlcs900 {
             safe.sort((a, b) -> Integer.compare(accessCounts.getOrDefault(b, 0),
                                                 accessCounts.getOrDefault(a, 0)));
             List<List<String>> chains = new ArrayList<>();
+            // Seed fixed colors before spilling candidates. Never evict a live
+            // occupant or change the original primary register rank order.
+            for (String occupant : occupants.keySet()) {
+                if (safeSet.contains(occupant)) chains.add(new ArrayList<>(List.of(occupant)));
+            }
+            int fixedChains = chains.size();
             for (String n : safe) {
+                if (occupants.containsKey(n)) continue;
                 int placed = -1;
                 for (int c = 0; c < chains.size(); c++) {
+                    if (c < fixedChains && promotedBits(n) != promotedBits(chains.get(c).get(0))) continue;
                     boolean conflict = false;
                     for (String m : chains.get(c))
                         if (interfere.get(n).contains(m)) { conflict = true; break; }
@@ -3250,6 +3431,16 @@ public class Ir2Tlcs900 {
                 chains.get(placed).add(n);
             }
 
+            for (int c = 0; c < fixedChains; c++) {
+                List<String> chain = chains.get(c);
+                int bank = occupants.get(chain.get(0));
+                for (int k = 1; k < chain.size(); k++) {
+                    bankAlias.put(chain.get(k), bank);
+                    bankSlotBits[bank] = Math.max(bankSlotBits[bank], promotedBits(chain.get(k)));
+                }
+                bankSaveBits[bank] = Math.max(bankSaveBits[bank], bankSlotBits[bank]);
+            }
+            chains = new ArrayList<>(chains.subList(fixedChains, chains.size()));
             chains.sort((x, y) -> Integer.compare(chainScore(y), chainScore(x)));
             int taken = 0;
             for (List<String> chain : chains) {
@@ -3264,6 +3455,97 @@ public class Ir2Tlcs900 {
                 useBank[bank] = true;
                 for (int k = 1; k < chain.size(); k++) bankAlias.put(chain.get(k), bank);
             }
+        }
+
+        /** Lend fixed/free bank colors to equal-width PHI participants using edge
+         * liveness. Every existing alias participates in the interference proof;
+         * mutable, unresolved and mixed-width colors remain reserved. */
+        void coalescePhiBankHomes() {
+            if (isInterrupt || isRawAsm || experimentalRegisterAllocation
+                    || !Boolean.parseBoolean(System.getProperty("ngpc.coalescePhiBanks", "true"))) return;
+            List<BasicBlock> blocks = parseBody();
+            if (!hasShareableBankOccupants(blocks)
+                    || blocks.stream().flatMap(b -> b.instrs().stream()).anyMatch(s -> s.contains("asm "))) return;
+            Set<String> phis = phiParticipantNames();
+            Set<String> candidates = new LinkedHashSet<>();
+            Map<Integer, List<String>> groups = new LinkedHashMap<>();
+            List<Integer> freeBanks = new ArrayList<>();
+            boolean allocateFree = Boolean.parseBoolean(System.getProperty("ngpc.allocatePhiBanks", "true"));
+            for (int bank = 0; bank < bankRegisterCount(); bank++)
+                if (allocateFree && !useBank[bank] && bankSlotName[bank] == null
+                        && !bankAlias.containsValue(bank)) freeBanks.add(bank);
+            Set<String> definitions = new LinkedHashSet<>();
+            Pattern definitionPattern = Pattern.compile("^%([\\w.]+)\\s*=");
+            for (BasicBlock block : blocks) for (String instruction : block.instrs()) {
+                Matcher definition = definitionPattern.matcher(instruction.strip());
+                if (definition.find()) definitions.add(definition.group(1));
+            }
+            for (int bank = 0; bank < BANK_REG_KEYS.length; bank++) {
+                String occupant = bankSlotName[bank];
+                if (!useBank[bank] || occupant == null) continue;
+                List<String> members = new ArrayList<>(List.of(occupant));
+                for (var alias : bankAlias.entrySet()) if (alias.getValue() == bank) members.add(alias.getKey());
+                final int colorBits = bankSlotBits[bank];
+                if (members.stream().anyMatch(name -> originalAllocaNames.contains(name)
+                        || !definitions.contains(name) || promotedBits(name) != colorBits)) continue;
+                groups.put(bank, members); candidates.addAll(members);
+            }
+            if (groups.isEmpty() && freeBanks.isEmpty()) return;
+            for (String name : accessCounts.keySet()) {
+                if (!phis.contains(name) || !definitions.contains(name)
+                        || accessCounts.get(name) < 2 || isBankPromoted(name)
+                        || originalAllocaNames.contains(name) || regOnly.contains(name) || xhlOnly.contains(name)
+                        || name.equals(bcSlotName) || name.equals(deSlotName) || name.equals(ixSlotName)
+                        || name.equals(iySlotName) || name.equals(izSlotName)) continue;
+                candidates.add(name);
+            }
+            Map<String, Set<String>> interference;
+            try { interference = PhiSpillCoalescer.interference(blocks, candidates); }
+            catch (IllegalArgumentException ex) { return; }
+            boolean changed = false;
+            List<String> unplaced = new ArrayList<>();
+            for (String name : candidates) {
+                if (isBankPromoted(name)) continue;
+                for (var entry : groups.entrySet()) {
+                    int bank = entry.getKey(); List<String> group = entry.getValue();
+                    if (promotedBits(name) != bankSlotBits[bank]
+                            || group.stream().anyMatch(interference.get(name)::contains)) continue;
+                    bankAlias.put(name, bank); group.add(name); changed = true; break;
+                }
+                if (!isBankPromoted(name)) unplaced.add(name);
+            }
+            // Existing homes stay fixed. Color only remaining immutable values,
+            // at one physical width per color, then pay a new callee save only
+            // for groups meeting the ordinary bank-chain profitability threshold.
+            unplaced.sort((a, b) -> Integer.compare(accessCounts.getOrDefault(b, 0),
+                                                    accessCounts.getOrDefault(a, 0)));
+            List<List<String>> newGroups = new ArrayList<>();
+            for (String name : unplaced) {
+                int bits = promotedBits(name);
+                if (bits != 8 && bits != 16 && bits != 32) continue;
+                List<String> chosen = null;
+                for (List<String> group : newGroups) {
+                    if (bits == promotedBits(group.get(0))
+                            && group.stream().noneMatch(interference.get(name)::contains)) {
+                        chosen = group; break;
+                    }
+                }
+                if (chosen == null) { chosen = new ArrayList<>(); newGroups.add(chosen); }
+                chosen.add(name);
+            }
+            newGroups.sort((a, b) -> Integer.compare(chainScore(b), chainScore(a)));
+            int taken = 0;
+            for (List<String> group : newGroups) {
+                if (taken >= freeBanks.size()) break;
+                if (chainScore(group) < 3) continue;
+                int bank = freeBanks.get(taken++);
+                assignBank(bank, group.get(0));
+                for (int k = 1; k < group.size(); k++) bankAlias.put(group.get(k), bank);
+                changed = true;
+            }
+            // Reserve before parameter offsets: PHI cycles may not grow the
+            // frame lazily, nor share the GEP/store emitter scratch slot.
+            if (changed && !slots.containsKey("__phi_register_cycle")) allocSlot("__phi_register_cycle", 4);
         }
 
         /** True if SSA value `n` is homed in a bank-1/bank-2 register (no stack slot). */
@@ -3281,6 +3563,65 @@ public class Ir2Tlcs900 {
             Integer aliased = bankAlias.get(n);
             if (aliased != null && useBank[aliased]) return aliased;
             return -1;
+        }
+
+        int bankValueBits(String name, int bank) {
+            return loopBankValueBits.getOrDefault(name, bankSlotBits[bank]);
+        }
+
+        /** Bounded residency for hot single-block PHI loops. A narrow fixed
+         * color may be widened only with complete immutable-member interference
+         * and name-specific reload widths. No eviction or lane packing. */
+        void allocateLoopPhiBanks() {
+            if (isInterrupt || isRawAsm || experimentalRegisterAllocation
+                    || !Boolean.parseBoolean(System.getProperty("ngpc.loopPhiBanks", "true"))) return;
+            List<BasicBlock> blocks = parseBody();
+            if (!hasShareableBankOccupants(blocks)
+                    || blocks.stream().flatMap(b -> b.instrs().stream()).anyMatch(s -> s.contains("asm "))) return;
+            Set<String> definitions = new LinkedHashSet<>(), phis = new LinkedHashSet<>();
+            Pattern definition = Pattern.compile("^%([\\w.]+)\\s*=");
+            Pattern phi = Pattern.compile("^%([\\w.]+)\\s*=\\s*phi\\s+i32\\s+.*");
+            for (BasicBlock block : blocks) {
+                boolean loop = successorsOf(block).contains(block.label())
+                    && block.instrs().stream().noneMatch(s -> s.contains("call ") || s.contains("asm ")
+                        || s.startsWith("memfill ") || s.startsWith("memcopy ") || s.startsWith("memmove "));
+                for (String raw : block.instrs()) {
+                    String s = raw.strip(); Matcher d = definition.matcher(s);
+                    if (d.find()) definitions.add(d.group(1));
+                    Matcher p = phi.matcher(s);
+                    if (loop && p.matches()) phis.add(p.group(1));
+                }
+            }
+            phis.removeIf(n -> accessCounts.getOrDefault(n, 0) < 6 || promotedBits(n) != 32
+                || originalAllocaNames.contains(n) || regOnly.contains(n) || xhlOnly.contains(n)
+                || isBankPromoted(n) || n.equals(bcSlotName) || n.equals(deSlotName)
+                || n.equals(ixSlotName) || n.equals(iySlotName) || n.equals(izSlotName));
+            if (phis.isEmpty()) return;
+            Map<Integer, List<String>> groups = new LinkedHashMap<>();
+            Set<String> candidates = new LinkedHashSet<>(phis);
+            for (int bank = 0; bank < BANK_REG_KEYS.length; bank++) {
+                if (!useBank[bank] || bankSlotName[bank] == null || bankSaveBits[bank] >= 32) continue;
+                List<String> members = new ArrayList<>(List.of(bankSlotName[bank]));
+                for (var entry : bankAlias.entrySet()) if (entry.getValue() == bank) members.add(entry.getKey());
+                if (members.stream().anyMatch(n -> !definitions.contains(n) || originalAllocaNames.contains(n)
+                        || regOnly.contains(n) || xhlOnly.contains(n)
+                        || (promotedBits(n) != 8 && promotedBits(n) != 16))) continue;
+                groups.put(bank, members); candidates.addAll(members);
+            }
+            if (groups.isEmpty()) return;
+            Map<String, Set<String>> graph;
+            try { graph = PhiSpillCoalescer.interference(blocks, candidates); }
+            catch (IllegalArgumentException ex) { return; }
+            for (String name : phis) for (var entry : groups.entrySet()) {
+                List<String> members = entry.getValue();
+                if (members.stream().anyMatch(graph.get(name)::contains)) continue;
+                int bank = entry.getKey();
+                for (String member : members) loopBankValueBits.put(member, promotedBits(member));
+                loopBankValueBits.put(name, 32); bankAlias.put(name, bank); members.add(name);
+                bankSaveBits[bank] = 32; bankSlotBits[bank] = 32;
+                if (!slots.containsKey("__phi_register_cycle")) allocSlot("__phi_register_cycle", 4);
+                break;
+            }
         }
 
 
@@ -3404,6 +3745,7 @@ public class Ir2Tlcs900 {
                     if (mSSA.find()) {
                         String n = mSSA.group(1);
                         if (regOnly.contains(n) || xhlOnly.contains(n)) continue;
+                        if (activeAddressAliases.containsKey(n)) continue;
                         if (allocaSlots.contains(n)) continue; // already handled
                         boolean promoted = n.equals(bcSlotName) || n.equals(deSlotName)
                                 || n.equals(ixSlotName) || n.equals(iySlotName) || n.equals(izSlotName)
@@ -3492,7 +3834,9 @@ public class Ir2Tlcs900 {
                     if (s.matches("%[^=]+=\\s*phi\\b.*")) hasPhi = true;
                     if (s.matches("%[^=]+=\\s*select\\s+i1\\b.*")) hasSelect = true;
                     if (s.startsWith("memfill ")) hasMemFill = true;
-                    if (s.startsWith("memcopy ") || s.startsWith("memmove ")) hasMemCopy = true;
+                    if (s.startsWith("memcopy ") && smallBlockCopyLength(s) > 0) {
+                        if (!slots.containsKey(MEM_DST_SLOT)) allocSlot(MEM_DST_SLOT, 4);
+                    } else if (s.startsWith("memcopy ") || s.startsWith("memmove ")) hasMemCopy = true;
                 }
             }
 
@@ -3805,6 +4149,13 @@ public class Ir2Tlcs900 {
             // lowered to an LDIR / counted loop by memPseudo() to avoid emitting
             // thousands of scalar stores.
             if (len <= 0 || len > MEM_UNROLL_MAX) return null;
+            // Preserve the intrinsic's non-overlap proof instead of recovering
+            // it from scalar assembly after allocation. Tiny copies still avoid
+            // the block setup/save cost; volatile intrinsics retain scalar order.
+            if (kind.equals("memcpy") && len >= 6 && args.size() == 4
+                    && memOperand(args.get(3).val()).equals("false")
+                    && Boolean.parseBoolean(System.getProperty("ngpc.smallBlockCopies", "true")))
+                return null;
             String dst = memOperand(args.get(0).val());
             List<String> out = new ArrayList<>();
             if (kind.equals("memset")) {
@@ -3867,6 +4218,10 @@ public class Ir2Tlcs900 {
             if (experimentalRegisterAllocation && (isInterrupt || isRawAsm))
                 throw new IllegalArgumentException("experimental register allocation does not support ISR/raw asm");
             normalizeBody();    // pass 0: -O3 normalization (flags, tail, vectors, intrinsics)
+            rematerializeConstants();
+            narrowClosedIntegerExpressions();
+            materializeLoopAddressRecurrences();
+            sinkSingleUseComparisons();
             // Unsigned value-range bounds over the (normalized) body, so mul lowering can
             // prove a 32-bit multiply's operands both fit 16 bits and use the hardware mul.
             valueBounds = Translator.computeBounds(func.body(),
@@ -3877,7 +4232,10 @@ public class Ir2Tlcs900 {
             u16TruncSafeValues = computeU16TruncSafe();
             analyzeValues();    // pass 1: classify values, compute access counts
             assignRegisters();  // pass 2: assign top-5 to BC/DE/IX/IY/IZ
+            activateAddressAliases();
             coalesceBankChains(); // pass 2b: share one bank reg across disjoint-lifetime chains
+            coalescePhiBankHomes();
+            allocateLoopPhiBanks();
             allocSlots();       // pass 3: stack slots only for non-promoted values
             preallocTmpSlots(); // finalise frameSize before emitting param spills
             compactSlots();     // reuse non-overlapping stack slots (shrinks frame)
@@ -3944,6 +4302,7 @@ public class Ir2Tlcs900 {
             // Emit a placeholder; back-patched below once tmpSlot() calls
             // during translation may have grown frameSize beyond prePass's value.
             int frameLine = -1;
+            final int initialFrameSize = frameSize;
             if (frameSize > 0) {
                 frameLine = out.size();
                 out.add(null); // placeholder
@@ -4024,6 +4383,16 @@ public class Ir2Tlcs900 {
                 for (int ii = 0; ii < bb.instrs().size(); ii++) {
                     currentInstrIndex = ii;
                     String instr = bb.instrs().get(ii);
+                    if (ii + 3 < bb.instrs().size()
+                            && emitPackedByteExpression(bb.instrs().subList(ii, ii + 4), argOffsets)) {
+                        ii += 3;
+                        continue;
+                    }
+                    int conjunction = emitComparisonConjunction(bb.instrs().subList(ii, bb.instrs().size()), argOffsets);
+                    if (conjunction > 0) {
+                        ii += conjunction - 1;
+                        continue;
+                    }
                     if (ii + 1 < bb.instrs().size()
                             && emitImmediateComparisonBranch(instr, bb.instrs().get(ii + 1), argOffsets)) {
                         ii++; // The branch was emitted together with its single-use comparison.
@@ -4040,7 +4409,7 @@ public class Ir2Tlcs900 {
                         // Conditional branches emit successor-specific phi copies after
                         // choosing an edge. Other terminators keep the conservative
                         // predecessor-copy lowering used by switches and direct branches.
-                        if (!instr.strip().startsWith("br i1 ")) {
+                        if (!instr.strip().startsWith("br i1 ") && !instr.strip().startsWith("switch ")) {
                             maybeSpillBranchCond(instr.strip(), bb.label());
                             emitPhiCopies(bb.label(), argOffsets);
                         }
@@ -4055,8 +4424,14 @@ public class Ir2Tlcs900 {
             // Back-patch frame allocation with the final frameSize (may have grown
             // during translation due to lazy tmpSlot() allocations).
             if (frameLine >= 0) {
+                if (frameSize != initialFrameSize && !argOffsets.isEmpty())
+                    System.err.println("[frame-growth] " + func.name() + ": " + initialFrameSize + " -> " + frameSize
+                        + " after incoming-argument offsets were fixed");
                 out.set(frameLine, "\tadd xsp, -" + frameSize + "\t; frame: " + frameSize + " bytes");
             } else if (frameSize > 0) {
+                if (!argOffsets.isEmpty())
+                    System.err.println("[frame-growth] " + func.name() + ": 0 -> " + frameSize
+                        + " after incoming-argument offsets were fixed");
                 // frameSize grew from zero after prePass â€" insert the line now.
                 // Find insertion point: after the label (and after any ISR/reg-save pushes).
                 int insertAt = out.indexOf("_" + func.name() + ":") + 1;
@@ -4115,6 +4490,13 @@ public class Ir2Tlcs900 {
             // SSA register
             if (val.startsWith("%")) {
                 String vname = val.substring(1).replaceAll(",$", "");
+                if (activeAddressAliases.containsKey(vname)) {
+                    loadToWA("%" + addressAliasBase.get(vname), "ptr", argOffsets, stackAdj);
+                    int offset = addressAliasOffset.get(vname);
+                    if (offset != 0) emit("add xwa, " + offset);
+                    waSlotName = null;
+                    return;
+                }
                 if (irType.equals("ptr") && allocaSlots.contains(vname) && slots.containsKey(vname)) {
                     emit("lda xwa, xsp+" + (slots.get(vname)[0] + stackAdj));
                     waSlotName = null;
@@ -4171,7 +4553,7 @@ public class Ir2Tlcs900 {
                 {
                     int i = bankIndexOf(vname);
                     if (i >= 0) {
-                        int bb = bankSlotBits[i];
+                        int bb = bankValueBits(vname, i);
                         if (bb <= 8)       { emit("ld wa, 0"); emit("ld a, " + BANK_REG_B[i]); }
                         else if (bb <= 16)   emit("ld wa, " + BANK_REG_R[i]);
                         else                 emit("ld xwa, " + BANK_REG_X[i]);
@@ -4306,6 +4688,13 @@ public class Ir2Tlcs900 {
 
             if (val.startsWith("%")) {
                 String vname = val.substring(1).replaceAll(",$", "");
+                if (activeAddressAliases.containsKey(vname)) {
+                    loadToXHL("%" + addressAliasBase.get(vname), "ptr", argOffsets);
+                    int offset = addressAliasOffset.get(vname);
+                    if (offset != 0) emit("add xhl, " + offset);
+                    xhlSlotName = null;
+                    return;
+                }
                 // GEP result that was left in XHL without a stack spill â€" no reload needed.
                 if (xhlOnly.contains(vname) && vname.equals(xhlSlotName)) {
                     return;
@@ -4583,7 +4972,9 @@ public class Ir2Tlcs900 {
                 "%([^\\s,=]+)\\s*=\\s*getelementptr\\s+(?:(?:inbounds|nuw|nusw)\\s+)*(.*)")
                 .matcher(s);
             if (mGep.matches()) {
-                emitGEP(mGep.group(1).replaceAll(",$", ""), mGep.group(2), argOffsets);
+                String gepDst = mGep.group(1).replaceAll(",$", "");
+                if (activeAddressAliases.containsKey(gepDst)) return;
+                emitGEP(gepDst, mGep.group(2), argOffsets);
                 return;
             }
 
@@ -4892,6 +5283,46 @@ public class Ir2Tlcs900 {
 
         // -----------------------------------------------------------------------
         void emitMemPseudo(String s, Map<String, int[]> argOffsets) {
+            int smallLength = smallBlockCopyLength(s);
+            if (smallLength > 0) {
+                String[] operands = s.substring(s.indexOf(' ') + 1).split("\\s*;\\s*");
+                String source = operands[1].trim();
+                String sourceName = source.startsWith("%") ? source.substring(1).replaceAll(",$", "") : null;
+                boolean sourceNeedsWa = sourceName != null
+                    && (regOnly.contains(sourceName) || sourceName.equals(waSlotName));
+                boolean words = (smallLength & 1) == 0
+                    && Boolean.parseBoolean(System.getProperty("ngpc.wordBlockCopies", "true"));
+                if (!sourceNeedsWa) {
+                    // XWA is caller scratch: carry the destination there instead of
+                    // round-tripping it through the frame. Loading the source into XHL
+                    // never reads WA unless the source is WA-resident (excluded above).
+                    loadToXHL(operands[0].trim(), "ptr", argOffsets);
+                    emit("ld xwa, xhl");
+                    waSlotName = null;
+                    xhlSlotName = null;
+                    loadToXHL(source, "ptr", argOffsets);
+                    emit("push xde");
+                    emit("push xbc");
+                    emit("ld xde, xwa");
+                } else {
+                    int dstOff = slots.get(MEM_DST_SLOT)[0];
+                    // Resolve both operands before borrowing registers: either may
+                    // be resident in BC/DE. XHL is the ordinary pointer scratch.
+                    loadToXHL(operands[0].trim(), "ptr", argOffsets);
+                    emit("ld (xsp+" + dstOff + "), xhl");
+                    loadToXHL(source, "ptr", argOffsets);
+                    emit("push xde");
+                    emit("push xbc");
+                    emit("ld xde, (xsp+" + (dstOff + 8) + ")");
+                }
+                emit("ld bc, " + (words ? smallLength / 2 : smallLength));
+                emit((words ? "ldirw" : "ldirb") + " (xde+), (xhl+)");
+                emit("pop xbc");
+                emit("pop xde");
+                waSlotName = null;
+                xhlSlotName = null;
+                return;
+            }
             boolean fill = s.startsWith("memfill ");
             boolean move = s.startsWith("memmove ");
             String rest = s.substring(s.indexOf(' ') + 1);
@@ -4995,6 +5426,16 @@ public class Ir2Tlcs900 {
             xhlSlotName = null;
         }
 
+        static int smallBlockCopyLength(String s) {
+            if (!s.startsWith("memcopy ")
+                    || !Boolean.parseBoolean(System.getProperty("ngpc.smallBlockCopies", "true"))) return 0;
+            String[] p = s.substring(s.indexOf(' ') + 1).split("\\s*;\\s*");
+            if (p.length != 3) return 0;
+            OptionalLong length = parseImmediate(p[2].trim());
+            return length.isPresent() && length.getAsLong() >= 6 && length.getAsLong() <= MEM_UNROLL_MAX
+                ? (int) length.getAsLong() : 0;
+        }
+
         // -----------------------------------------------------------------------
         // store
 
@@ -5061,6 +5502,14 @@ public class Ir2Tlcs900 {
             // SSA register (alloca slot or pointer)
             if (destStr.startsWith("%")) {
                 String vname = destStr.substring(1).replaceAll(",$","");
+                String aliasMem = activeAddressAliases.get(vname);
+                if (aliasMem != null) {
+                    loadToWA(valStr, irType, argOffsets);
+                    if (bits <= 8)       emit("ld " + aliasMem + ", a");
+                    else if (bits <= 16) emit("ld " + aliasMem + ", wa");
+                    else                 emit("ld " + aliasMem + ", xwa");
+                    return;
+                }
                 // GEP result left in XHL without a stack spill â€" store through it directly.
                 if (xhlOnly.contains(vname)) {
                     // A store cannot use (xhl+wa) — WA is needed for the datum,
@@ -5075,6 +5524,29 @@ public class Ir2Tlcs900 {
                     if (bits <= 8)       emit("ld (xhl+0), a");
                     else if (bits <= 16) emit("ld (xhl+0), wa");
                     else                 emit("ld (xhl+0), xwa");
+                    xhlSlotName = null;
+                    return;
+                }
+
+                if (!allocaSlots.contains(vname) && (vname.equals(bcSlotName)
+                        || vname.equals(deSlotName) || vname.equals(ixSlotName)
+                        || vname.equals(iySlotName) || vname.equals(izSlotName)
+                        || isBankPromoted(vname))) {
+                    // SSA pointer homes contain addresses, not scalar allocas.
+                    // Resolve the address before loading the store datum.
+                    String direct = ordinaryPointerMemory(vname);
+                    if (direct != null) {
+                        loadToWA(valStr, irType, argOffsets);
+                        if (bits <= 8) emit("ld " + direct + ", a");
+                        else if (bits <= 16) emit("ld " + direct + ", wa");
+                        else emit("ld " + direct + ", xwa");
+                        return;
+                    }
+                    loadToXHL(destStr, "ptr", argOffsets);
+                    loadToWA(valStr, irType, argOffsets);
+                    if (bits <= 8) emit("ld (xhl+0), a");
+                    else if (bits <= 16) emit("ld (xhl+0), wa");
+                    else emit("ld (xhl+0), xwa");
                     xhlSlotName = null;
                     return;
                 }
@@ -5246,6 +5718,20 @@ public class Ir2Tlcs900 {
         void emitLoad(String dst, String irType, String srcStr, Map<String, int[]> argOffsets) {
             int bits = irTypeBits(irType);
             boolean normalizeByte = bits != 8 || !(isBranchOnlyByteValue(dst) || isByteOnlyStoreValue(dst));
+            String aliasMem = srcStr.startsWith("%")
+                ? activeAddressAliases.get(srcStr.substring(1).replaceAll(",$", "")) : null;
+            if (aliasMem != null) {
+                if (xhlOnly.contains(dst) && irType.equals("ptr")) {
+                    emit("ld xhl, " + aliasMem);
+                    xhlSlotName = dst;
+                    return;
+                }
+                if (bits <= 8) { if (normalizeByte) emit("ld wa, 0"); emit("ld a, " + aliasMem); }
+                else if (bits <= 16) emit("ld wa, " + aliasMem);
+                else emit("ld xwa, " + aliasMem);
+                storeWAtoSlot(dst, Math.min(bits, 32));
+                return;
+            }
             // Pointer load whose result is xhlOnly: load the address into XHL directly
             // so the consuming load/store can use (xhl+0) without a stack round-trip.
             if (xhlOnly.contains(dst) && irType.equals("ptr")) {
@@ -5354,6 +5840,14 @@ public class Ir2Tlcs900 {
                 if (!allocaSlots.contains(vname) && (vname.equals(bcSlotName)
                         || vname.equals(deSlotName) || vname.equals(ixSlotName)
                         || vname.equals(iySlotName) || vname.equals(izSlotName))) {
+                    String direct = ordinaryPointerMemory(vname);
+                    if (direct != null) {
+                        if (bits <= 8) { if (normalizeByte) emit("ld wa, 0"); emit("ld a, " + direct); }
+                        else if (bits <= 16) emit("ld wa, " + direct);
+                        else emit("ld xwa, " + direct);
+                        storeWAtoSlot(dst, Math.min(bits, 32));
+                        return;
+                    }
                     loadToXHL(srcStr, "ptr", argOffsets);
                     if (bits <= 8) { if (normalizeByte) emit("ld wa, 0"); emit("ld a, (xhl+0)"); }
                     else if (bits <= 16) emit("ld wa, (xhl+0)");
@@ -5491,10 +5985,27 @@ public class Ir2Tlcs900 {
         void gepStoreXHL(String dst) {
             if (xhlOnly.contains(dst)) {
                 xhlSlotName = dst;
+            } else if (storeXhlToRegisterHome(dst)) {
+                xhlSlotName = dst;
             } else if (slots.containsKey(dst)) {
                 emit("ld (xsp+" + slots.get(dst)[0] + "), xhl");
                 xhlSlotName = dst;
             }
+        }
+
+        /** Copy a 32-bit pointer from XHL into its promoted register home, if any. */
+        boolean storeXhlToRegisterHome(String dst) {
+            if (allocaSlots.contains(dst)) return false;
+            if (dst.equals(bcSlotName)) { emit("ld xbc, xhl"); bcSlotBits = 32; bcLive = dst; return true; }
+            if (dst.equals(deSlotName)) { emit("ld xde, xhl"); deSlotBits = 32; deLive = dst; return true; }
+            if (dst.equals(ixSlotName)) { emit("ld xix, xhl"); ixSlotBits = 32; ixLive = dst; return true; }
+            if (dst.equals(iySlotName)) { emit("ld xiy, xhl"); iySlotBits = 32; iyLive = dst; return true; }
+            if (dst.equals(izSlotName)) { emit("ld xiz, xhl"); izSlotBits = 32; izLive = dst; return true; }
+            int bank = bankIndexOf(dst);
+            if (bank < 0) return false;
+            emit("ld " + BANK_REG_X[bank] + ", xhl");
+            bankSlotBits[bank] = 32; bankLive[bank] = dst;
+            return true;
         }
 
         // Finalize a variable-index GEP whose base is in XHL and whose (possibly
@@ -5503,6 +6014,102 @@ public class Ir2Tlcs900 {
         // exceed 64 KiB (for example Mode 7's 512x512 byte track), so always
         // materialize the full address unless a future range analysis proves that the
         // offset fits WA.
+        /** Introduce a separate address induction value without changing the
+         * original index or its exit comparison. Only canonical zero-start,
+         * two-edge integer loops with constant global bases are admitted. */
+        void materializeLoopAddressRecurrences() {
+            if (isInterrupt || isRawAsm || experimentalRegisterAllocation
+                    || suppressAddressRecurrences
+                    || !Boolean.parseBoolean(System.getProperty("ngpc.loopAddressRecurrences", "false"))) return;
+            List<BasicBlock> blocks = parseBody();
+            Map<String,BasicBlock> byLabel = new LinkedHashMap<>();
+            Map<String,Set<String>> predecessors = new LinkedHashMap<>();
+            Map<String,Set<String>> successors = new LinkedHashMap<>();
+            for (BasicBlock b : blocks) { byLabel.put(b.label(),b);predecessors.put(b.label(),new HashSet<>()); }
+            Pattern target = Pattern.compile("label\\s+%([\\w.]+)");
+            for (BasicBlock b : blocks) {
+                Set<String> next = new HashSet<>();
+                for (String instruction : b.instrs()) if (isTerminator(instruction.strip())) {
+                    if (!instruction.strip().startsWith("br ") && !instruction.strip().startsWith("ret ")) return;
+                    Matcher m = target.matcher(instruction);while (m.find()) next.add(m.group(1));
+                }
+                successors.put(b.label(),next);
+                for (String label : next) { if (!predecessors.containsKey(label)) return;predecessors.get(label).add(b.label()); }
+            }
+            if (blocks.isEmpty()) return;
+            Set<String> all = byLabel.keySet();
+            Map<String,Set<String>> dom = new HashMap<>();
+            for (String label : all) dom.put(label,new HashSet<>(label.equals(blocks.get(0).label())?Set.of(label):all));
+            boolean changed;
+            do {
+                changed = false;
+                for (BasicBlock b : blocks.subList(1,blocks.size())) {
+                    if (predecessors.get(b.label()).isEmpty()) continue;
+                    Set<String> d = new HashSet<>(all);
+                    for (String pred : predecessors.get(b.label())) d.retainAll(dom.get(pred));
+                    d.add(b.label());if (!d.equals(dom.get(b.label()))) {dom.put(b.label(),d);changed=true;}
+                }
+            } while (changed);
+            Pattern phi = Pattern.compile("%([\\w.]+)\\s*=\\s*phi\\s+i32\\s+\\[\\s*0,\\s*%([\\w.]+)\\s*\\],\\s*\\[\\s*%([\\w.]+),\\s*%([\\w.]+)\\s*\\]");
+            Pattern reversePhi = Pattern.compile("%([\\w.]+)\\s*=\\s*phi\\s+i32\\s+\\[\\s*%([\\w.]+),\\s*%([\\w.]+)\\s*\\],\\s*\\[\\s*0,\\s*%([\\w.]+)\\s*\\]");
+            Map<String,List<String>> before = new LinkedHashMap<>();
+            Map<String,String> replacement = new LinkedHashMap<>();int sequence=0;
+            for (BasicBlock header : blocks) for (String rawPhi : header.instrs()) {
+                String core = stripMeta(rawPhi.strip());Matcher m=phi.matcher(core),r=reversePhi.matcher(core);
+                String index,pre,update,latch;
+                if(m.matches()) {index=m.group(1);pre=m.group(2);update=m.group(3);latch=m.group(4);}
+                else if(r.matches()) {index=r.group(1);update=r.group(2);latch=r.group(3);pre=r.group(4);}
+                else continue;
+                if (!byLabel.containsKey(pre)||!byLabel.containsKey(latch)||pre.equals(latch)
+                        ||!predecessors.get(header.label()).equals(Set.of(pre,latch))
+                        ||!successors.get(pre).equals(Set.of(header.label()))
+                        ||!dom.get(latch).contains(header.label())||dom.get(pre).contains(header.label())) continue;
+                String updateRaw=null;long step=0;
+                Pattern increment=Pattern.compile("%"+Pattern.quote(update)+"\\s*=\\s*add\\s+(?:(?:nuw|nsw)\\s+)*i32\\s+%"+Pattern.quote(index)+",\\s*(\\d+)");
+                for(String ins:byLabel.get(latch).instrs()) {Matcher inc=increment.matcher(stripMeta(ins.strip()));if(inc.matches()){updateRaw=ins;step=Long.parseLong(inc.group(1));}}
+                if(updateRaw==null||step<1||step>8)continue;
+                // The latch must not jump back to the preheader: it would reset
+                // only one recurrence. Dominance rejects all alternate entries.
+                for(String rawGep:header.instrs()) {
+                    if(replacement.containsKey(rawGep))continue;
+                    Matcher gep=Pattern.compile("%([\\w.]+)\\s*=\\s*getelementptr\\s+(?:(?:inbounds|nuw)\\s+)*(.+),\\s*i32\\s+%"+Pattern.quote(index)).matcher(stripMeta(rawGep.strip()));
+                    if(!gep.matches())continue;
+                    List<String> parts=splitCommaDepth(gep.group(2));
+                    if(parts.size()!=2||!parts.get(1).strip().startsWith("ptr "))continue;
+                    String type=parts.get(0).strip(),base=parts.get(1).strip().substring(4).strip();
+                    Matcher offsetBase=Pattern.compile("getelementptr\\s+(?:(?:inbounds|nuw)\\s+)*\\(i8,\\s*ptr\\s+(@[\\w.]+),\\s*i32\\s+(\\d+)\\)").matcher(base);
+                    boolean displaced=offsetBase.matches();
+                    if(!displaced&&!base.matches("@[\\w.]+|inttoptr\\s*\\(i32\\s+\\d+\\s+to\\s+ptr\\)"))continue;
+                    int stride=type.matches("i8|i16|i32")?Integer.parseInt(type.substring(1))/8
+                        :type.matches("%struct\\.\\w+")?structSize(type.substring(8)):0;
+                    if(stride<=0||stride>256)continue;
+                    String stem="__addrrec_"+(sequence++);
+                    if(func.body().stream().anyMatch(s->s.contains("%"+stem)))continue;
+                    String preTerm=byLabel.get(pre).instrs().get(byLabel.get(pre).instrs().size()-1);
+                    String latchTerm=byLabel.get(latch).instrs().get(byLabel.get(latch).instrs().size()-1);
+                    if(List.of(preTerm,latchTerm,rawPhi,rawGep).stream().anyMatch(key->
+                            func.body().stream().filter(s->stripMeta(s.strip()).equals(key.strip())).count()!=1))continue;
+                    if(displaced) {
+                        before.computeIfAbsent(preTerm,k->new ArrayList<>()).add("%"+stem+"_base = getelementptr i8, ptr "+offsetBase.group(1)+", i32 "+offsetBase.group(2));
+                        base="%"+stem+"_base";
+                    }
+                    if(base.startsWith("inttoptr")) {
+                        Matcher address=Pattern.compile("inttoptr\\s*\\(i32\\s+(\\d+)\\s+to\\s+ptr\\)").matcher(base);
+                        if(!address.matches())continue;
+                        before.computeIfAbsent(preTerm,k->new ArrayList<>()).add("%"+stem+"_initial = add i32 0, "+address.group(1));
+                    } else before.computeIfAbsent(preTerm,k->new ArrayList<>()).add("%"+stem+"_initial = ptrtoint ptr "+base+" to i32");
+                    before.computeIfAbsent(rawPhi,k->new ArrayList<>()).add("%"+stem+" = phi i32 [ %"+stem+"_initial, %"+pre+" ], [ %"+stem+"_next, %"+latch+" ]");
+                    before.computeIfAbsent(latchTerm,k->new ArrayList<>()).add("%"+stem+"_next = add i32 %"+stem+", "+(step*stride));
+                    replacement.put(rawGep,"%"+gep.group(1)+" = inttoptr i32 %"+stem+" to ptr");
+                }
+            }
+            if(replacement.isEmpty())return;
+            List<String> body=new ArrayList<>();
+            for(String raw:func.body()) {String key=stripMeta(raw.strip());body.addAll(before.getOrDefault(key,List.of()));body.add(replacement.getOrDefault(key,raw));}
+            func.body().clear();func.body().addAll(body);
+            parsedBlocks=null;
+        }
+
         void finishGepIndexed(String dst, String index, long stride) {
             final long WIDE = 0x1_0000L;
             long bound = valueBounds == null ? WIDE
@@ -6170,6 +6777,53 @@ public class Ir2Tlcs900 {
                 || operandFitsSigned16(divisor);
         }
 
+        boolean divisorFitsUnsigned16(String divisor, boolean rhsImm, long rhsVal) {
+            if (rhsImm) return rhsVal >= 0 && rhsVal <= 0xFFFFL;
+            return unsignedDivisorBound(divisor, new HashSet<>()) <= 0xFFFFL;
+        }
+
+        // Deliberately separate from truncation-oriented bounds: a divisor may
+        // never be truncated merely because its producers originated in C u16.
+        // Cycles and unsupported arithmetic are unknown, not optimistic seeds.
+        long unsignedDivisorBound(String operand, Set<String> visiting) {
+            final long wide = 0x1_0000L;
+            OptionalLong immediate = parseImmediate(operand);
+            if (immediate.isPresent()) {
+                long n = immediate.getAsLong();
+                return n >= 0 && n < wide ? n : wide;
+            }
+            if (!operand.startsWith("%") || !visiting.add(operand)) return wide;
+            try {
+                String definition = null;
+                for (String line : func.body()) {
+                    Matcher def = Pattern.compile("^\\s*" + Pattern.quote(operand) + "\\s*=\\s*(.*)$").matcher(line);
+                    if (def.matches()) { definition = def.group(1).strip(); break; }
+                }
+                if (definition == null) return wide;
+                int bits = irDefBits(operand + " = " + definition);
+                if (bits > 0 && bits <= 16) return (1L << bits) - 1;
+                Matcher extend = Pattern.compile("zext(?:\\s+nneg)?\\s+i(\\d+)\\s+\\S+\\s+to i32").matcher(definition);
+                if (extend.matches()) {
+                    int from = Integer.parseInt(extend.group(1));
+                    return from <= 16 ? (1L << from) - 1 : wide;
+                }
+                Matcher phi = Pattern.compile("phi i32 (.*)").matcher(definition);
+                if (phi.matches()) {
+                    Matcher incoming = Pattern.compile("\\[\\s*(%[\\w.$]+|-?\\d+),\\s*%[\\w.$]+\\s*\\]").matcher(phi.group(1));
+                    long bound = 0; int count = 0;
+                    while (incoming.find()) {
+                        bound = Math.max(bound, unsignedDivisorBound(incoming.group(1), visiting)); count++;
+                    }
+                    String rest = phi.group(1).replaceAll("\\[\\s*(%[\\w.$]+|-?\\d+),\\s*%[\\w.$]+\\s*\\]", "").replace(",", "").strip();
+                    return count > 0 && rest.isEmpty() ? bound : wide;
+                }
+                Matcher add = Pattern.compile("add(?:\\s+(?:nuw|nsw))* i32 (\\S+), (\\S+)").matcher(definition);
+                if (add.matches()) return Math.min(wide, unsignedDivisorBound(add.group(1), visiting)
+                    + unsignedDivisorBound(add.group(2), visiting));
+                return wide;
+            } finally { visiting.remove(operand); }
+        }
+
         // True when both operands of a 32-bit `mul` are u16TruncSafeValues (see field
         // doc): each represents a 16-bit C quantity clang widened to i32, so truncating
         // to the low 16 bits before the hardware `mul` matches CC900 bit-for-bit, even
@@ -6357,7 +7011,7 @@ public class Ir2Tlcs900 {
                     int i = bankIndexOf(rhsName); // resolves interval-coalesced aliases too
                     if (i >= 0) {
                         rhsReg = bits == 32 ? BANK_REG_X[i] : BANK_REG_R[i];
-                        rhsBits = bankSlotBits[i];
+                        rhsBits = bankValueBits(rhsName, i);
                     }
                 }
                 if (rhsReg != null && rhsBits >= bits) {
@@ -6785,7 +7439,11 @@ public class Ir2Tlcs900 {
             // When the dividend was just loaded from a stack slot (waSlotName is set),
             // the fallback can reload it from that same slot — no push/pop of XWA needed.
             // Otherwise we push XWA before the divide and the fast path discards it.
-            if (bits == 32 && op.equals("sdiv") && divisorFitsSigned16(rhs, rhsImm, rhsVal)) {
+            // Unsigned DIV has the same packed quotient/remainder layout and V
+            // overflow guard. A narrow divisor alone does NOT prove the quotient
+            // fits: preserve the full dividend and retain the helper fallback.
+            if (bits == 32 && (isUnsigned ? divisorFitsUnsigned16(rhs, rhsImm, rhsVal)
+                    : divisorFitsSigned16(rhs, rhsImm, rhsVal))) {
                 String fb   = ".Ldiv_fb_" + func.name() + "_" + divSeq;
                 String done = ".Ldiv_dn_" + func.name() + "_" + (divSeq++);
                 // Can we reload the dividend from its spill slot in the fallback?
@@ -6794,10 +7452,10 @@ public class Ir2Tlcs900 {
                 String divSlotMem = canReload ? "(xsp+" + dividendSlot[0] + ")" : null;
                 if (!canReload) emit("push xwa");    // save dividend for fallback
                 if (rhsImm) emit("ld hl, " + fmtImm(rhsVal));   // else divisor already in HL
-                emit("divs xwa, hl");                // quot -> WA (low 16), rem -> XWA high 16
+                emit(isUnsigned ? "div xwa, hl" : "divs xwa, hl");
                 emit("jr OV, " + fb);
                 if (!canReload) emit("add xsp, 4");  // discard saved dividend (fast path)
-                emit("exts xwa");                    // sign-extend quotient to i32
+                emit(isUnsigned ? "extz xwa" : "exts xwa");
                 emit("jr " + done);
                 emit(fb + ":");
                 if (canReload) {
@@ -6821,7 +7479,7 @@ public class Ir2Tlcs900 {
                         emit("push xhl");
                     }
                 }
-                emit("call _C9H_divls");
+                emit(isUnsigned ? "call _C9H_divlu" : "call _C9H_divls");
                 emit("inc 8, xsp");
                 emit("ld xwa, xhl");
                 emit("pop xde");
@@ -6962,23 +7620,165 @@ public class Ir2Tlcs900 {
         }
 
         /** Emit only the comparison; callers choose whether to materialize its boolean. */
+        // Numeric interval proof, NOT the C-compatibility truncation set. Unknown
+        // definitions/PHIs/cycles remain wide; each admitted arithmetic result
+        // must fit signed i32 without wrapping.
+        long[] comparisonInterval(String operand, Set<String> visiting) {
+            OptionalLong immediate = parseImmediate(operand);
+            if (immediate.isPresent()) {
+                long value = immediate.getAsLong();
+                if (value < Integer.MIN_VALUE || value > 0xffffffffL) return null;
+                value = (int)value;
+                return new long[]{value, value};
+            }
+            if (!operand.matches("%[\\w.]+") || visiting.size() >= 24 || !visiting.add(operand)) return null;
+            try {
+                String definition = null;
+                Pattern def = Pattern.compile(Pattern.quote(operand) + "\\s*=\\s*(.*)");
+                for (String raw : func.body()) {
+                    Matcher m = def.matcher(stripMeta(raw.strip()));
+                    if (m.matches()) {
+                        if (definition != null) return null;
+                        definition = m.group(1);
+                    }
+                }
+                if (definition == null) return null;
+                Matcher extension = Pattern.compile("(zext|sext)\\s+(?:nneg\\s+)?i(8|16)\\s+%[\\w.]+\\s+to\\s+i32").matcher(definition);
+                if (extension.matches()) {
+                    int bits = Integer.parseInt(extension.group(2));
+                    return extension.group(1).equals("zext") ? new long[]{0, (1L << bits) - 1}
+                        : new long[]{-(1L << (bits - 1)), (1L << (bits - 1)) - 1};
+                }
+                Matcher select = Pattern.compile("select\\s+i1\\s+%[\\w.]+,\\s*i32\\s+(%[\\w.]+|-?\\d+),\\s*i32\\s+(%[\\w.]+|-?\\d+)").matcher(definition);
+                if (select.matches()) {
+                    long[] a = comparisonInterval(select.group(1), visiting), b = comparisonInterval(select.group(2), visiting);
+                    return a == null || b == null ? null : new long[]{Math.min(a[0],b[0]), Math.max(a[1],b[1])};
+                }
+                Matcher arithmetic = Pattern.compile("(add|sub)\\s+(?:(?:nuw|nsw)\\s+)*i32\\s+(%[\\w.]+|-?\\d+),\\s*(%[\\w.]+|-?\\d+)").matcher(definition);
+                if (!arithmetic.matches()) return null;
+                long[] a = comparisonInterval(arithmetic.group(2), visiting), b = comparisonInterval(arithmetic.group(3), visiting);
+                if (a == null || b == null) return null;
+                long low = arithmetic.group(1).equals("add") ? a[0]+b[0] : a[0]-b[1];
+                long high = arithmetic.group(1).equals("add") ? a[1]+b[1] : a[1]-b[0];
+                return low < Integer.MIN_VALUE || high > Integer.MAX_VALUE ? null : new long[]{low,high};
+            } finally { visiting.remove(operand); }
+        }
+
+        /** Narrow a closed group before allocation, never just its final CP.
+         * All definitions and consumers change atomically. Unsupported uses
+         * (including GEP/calls/stores/PHIs) retain their original i32 group. */
+        void narrowClosedIntegerExpressions() {
+            if (isInterrupt || isRawAsm || experimentalRegisterAllocation
+                    || !Boolean.parseBoolean(System.getProperty("ngpc.narrowIntegerExpressions", "false"))) return;
+            Pattern definition = Pattern.compile("%([\\w.]+)\\s*=\\s*(.*)");
+            Pattern supported = Pattern.compile("(?:zext|sext)\\s+(?:nneg\\s+)?i8\\s+%[\\w.]+\\s+to\\s+i32"
+                + "|(?:add|sub)\\s+(?:(?:nuw|nsw)\\s+)*i32\\s+(?:%[\\w.]+|-?\\d+),\\s*(?:%[\\w.]+|-?\\d+)"
+                + "|select\\s+i1\\s+%[\\w.]+,\\s*i32\\s+(?:%[\\w.]+|-?\\d+),\\s*i32\\s+(?:%[\\w.]+|-?\\d+)");
+            Pattern compare = Pattern.compile("%[\\w.]+\\s*=\\s*icmp\\s+(?:samesign\\s+)?"
+                + "(eq|ne|slt|sgt|sle|sge|ult|ugt|ule|uge)\\s+i32\\s+(%[\\w.]+|-?\\d+),\\s*(%[\\w.]+|-?\\d+)");
+            Pattern operand = Pattern.compile("%[\\w.]+");
+            Map<String,Integer> positions = new LinkedHashMap<>();
+            Map<String,String> expressions = new LinkedHashMap<>();
+            Set<String> eligible = new LinkedHashSet<>();
+            for (int i = 0; i < func.body().size(); i++) {
+                Matcher m = definition.matcher(stripMeta(func.body().get(i).strip()));
+                if (!m.matches() || !supported.matcher(m.group(2)).matches()) continue;
+                String name = "%" + m.group(1);
+                long[] range = comparisonInterval(name, new HashSet<>());
+                if (range == null || range[0] < -32768 || range[1] > 32767) continue;
+                Matcher constants = Pattern.compile("(?:i32\\s+|,\\s*)(-?\\d+)").matcher(m.group(2));
+                boolean constantsFit = true;
+                while (constants.find()) {
+                    long[] constant = comparisonInterval(constants.group(1),new HashSet<>());
+                    if (constant == null || constant[0] < -32768 || constant[1] > 32767) constantsFit = false;
+                }
+                if (!constantsFit) continue;
+                positions.put(name,i); expressions.put(name,m.group(2)); eligible.add(name);
+            }
+            boolean changed;
+            do {
+                changed = false;
+                for (String name : new ArrayList<>(eligible)) {
+                    String expression = expressions.get(name);
+                    // Every i32 SSA ingredient must participate. Extension
+                    // operands and select conditions retain their narrow type.
+                    String ingredients = expression.startsWith("select")
+                        ? expression.substring(expression.indexOf(',') + 1)
+                        : expression.matches("(?:zext|sext).*" ) ? "" : expression;
+                    Matcher deps = operand.matcher(ingredients);
+                    boolean safe = true;
+                    while (deps.find()) if (!eligible.contains(deps.group())) safe = false;
+                    Pattern use = Pattern.compile(Pattern.quote(name) + "(?![\\w.])");
+                    for (int i = 0; safe && i < func.body().size(); i++) {
+                        if (i == positions.get(name)) continue;
+                        String core = stripMeta(func.body().get(i).strip());
+                        int equal = core.indexOf('=');
+                        String rhs = equal < 0 ? core : core.substring(equal + 1);
+                        if (!use.matcher(rhs).find()) continue;
+                        Matcher def = definition.matcher(core), cmp = compare.matcher(core);
+                        if (def.matches() && eligible.contains("%" + def.group(1))) continue;
+                        if (cmp.matches()) {
+                            for (String value : List.of(cmp.group(2),cmp.group(3))) {
+                                if (value.startsWith("%") && !eligible.contains(value)) safe = false;
+                                long[] range = comparisonInterval(value,new HashSet<>());
+                                if (range == null || range[0] < -32768 || range[1] > 32767
+                                        || !cmp.group(1).startsWith("s") && range[0] < 0) safe = false;
+                            }
+                            continue;
+                        }
+                        if (core.matches("%[\\w.]+\\s*=\\s*trunc\\s+i32\\s+" + Pattern.quote(name)
+                                + "\\s+to\\s+i(?:1|8)")) continue;
+                        safe = false;
+                    }
+                    if (!safe) { eligible.remove(name); changed = true; }
+                }
+            } while (changed);
+            if (eligible.isEmpty()) return;
+            for (int i = 0; i < func.body().size(); i++) {
+                String raw = func.body().get(i), core = stripMeta(raw.strip());
+                Matcher def = definition.matcher(core), cmp = compare.matcher(core);
+                boolean rewrite = def.matches() && eligible.contains("%" + def.group(1));
+                if (cmp.matches()) rewrite = List.of(cmp.group(2),cmp.group(3)).stream().anyMatch(eligible::contains);
+                if (core.matches("%[\\w.]+\\s*=\\s*trunc\\s+i32\\s+.*")) {
+                    Matcher uses = operand.matcher(core.substring(core.indexOf('=') + 1));
+                    while (uses.find()) rewrite |= eligible.contains(uses.group());
+                }
+                if (rewrite) func.body().set(i, raw.replaceAll("\\bi32\\b", "i16"));
+            }
+            parsedBlocks=null;
+        }
+
+        boolean comparisonFitsWord(String pred, String lhs, String rhs) {
+            long[] a = comparisonInterval(lhs, new HashSet<>()), b = comparisonInterval(rhs, new HashSet<>());
+            if (a == null || b == null) return false;
+            if (pred.startsWith("s")) return a[0]>=-32768 && a[1]<=32767 && b[0]>=-32768 && b[1]<=32767;
+            // Equality and unsigned order require nonnegative word operands.
+            return a[0]>=0 && a[1]<=65535 && b[0]>=0 && b[1]<=65535;
+        }
+
         String emitIcmpCompare(String pred, String itype, String lhs, String rhs,
                                Map<String, int[]> argOffsets) {
             int bits = irTypeBits(itype);
+            boolean narrow = bits == 32
+                && Boolean.parseBoolean(System.getProperty("ngpc.narrowRangeComparisons", "false"))
+                && comparisonFitsWord(pred, lhs, rhs);
             boolean isSigned = pred.equals("slt") || pred.equals("sgt")
                             || pred.equals("sle") || pred.equals("sge");
             // Signed byte compares must sign-extend. loadToWA zero-extends bytes,
             // which turns a negative i8 into a positive 16-bit value and breaks
             // LT/GT/LE/GE. Widen to i16 with sign extension.
             boolean signByte = isSigned && bits <= 8;
-            String lhsReg = bits <= 16 ? "wa"  : "xwa";
-            String rhsReg = bits <= 16 ? "hl"  : "xhl";
+            String lhsReg = bits <= 8 ? "a" : bits <= 16 ? "wa" : "xwa";
+            String rhsReg = bits <= 8 ? "l" : bits <= 16 ? "hl" : "xhl";
+            if (signByte) { lhsReg = "wa"; rhsReg = "hl"; }
+            if (narrow) { lhsReg = "wa"; rhsReg = "hl"; }
             OptionalLong rhsN = parseImmediate(rhs);
             if (rhsN.isPresent()) {
                 // RHS is an immediate â€" load LHS into WA/XWA, compare directly.
                 long rv = rhsN.getAsLong();
                 if (rv < 0 && bits < 64 && !signByte) rv = rv & ((1L << bits) - 1);
                 if (signByte && rv < 0) rv = rv & 0xFFFF;
+                if (narrow) rv &= 0xFFFF;
                 loadToWA(lhs, itype, argOffsets);
                 if (signByte) emit("exts wa");
                 emit("cp " + lhsReg + ", " + fmtImm(rv));
@@ -7011,6 +7811,116 @@ public class Ir2Tlcs900 {
                 case "uge" -> "NC";
                 default    -> "NZ";
             };
+        }
+
+        /** Select byte lanes before intermediate SSA values are spilled.
+         * The low operand must have a stable home: evaluating it cannot borrow
+         * XHL or depend on the accumulator overwritten by the high operand. */
+        boolean emitPackedByteExpression(List<String> code, Map<String,int[]> argOffsets) {
+            if (!Boolean.parseBoolean(System.getProperty("ngpc.packedByteExpressions", "false"))) return false;
+            Pattern extension=Pattern.compile("%([\\w.]+)\\s*=\\s*zext\\s+(?:nneg\\s+)?i8\\s+(%[\\w.]+|\\d+)\\s+to\\s+i16");
+            Matcher high=extension.matcher(stripMeta(code.get(0).strip())),low=extension.matcher(stripMeta(code.get(2).strip()));
+            if(!high.matches()||!low.matches())return false;
+            Matcher shift=Pattern.compile("%([\\w.]+)\\s*=\\s*shl\\s+(?:(?:nuw|nsw)\\s+)*i16\\s+%"
+                +Pattern.quote(high.group(1))+",\\s*8").matcher(stripMeta(code.get(1).strip()));
+            if(!shift.matches())return false;
+            Matcher combine=Pattern.compile("%([\\w.]+)\\s*=\\s*or\\s+(?:disjoint\\s+)?i16\\s+%"
+                +Pattern.quote(shift.group(1))+",\\s*%"+Pattern.quote(low.group(1))).matcher(stripMeta(code.get(3).strip()));
+            if(!combine.matches()||valueUseCount(high.group(1))!=1||valueUseCount(shift.group(1))!=1||valueUseCount(low.group(1))!=1)return false;
+            String source=low.group(2);
+            if(source.startsWith("%")) {
+                String name=source.substring(1);
+                boolean stable=slots.containsKey(name)||argOffsets.containsKey(name)||bankAlias.containsKey(name)
+                    ||name.equals(bcSlotName)||name.equals(deSlotName)||name.equals(ixSlotName)||name.equals(iySlotName)||name.equals(izSlotName);
+                if(!stable||regOnly.contains(name)||xhlOnly.contains(name))return false;
+            }
+            loadToWA(high.group(2),"i8",argOffsets);
+            emit("ld h, a");
+            xhlSlotName=null;xhlIndexPending=null;
+            if(!source.equals(high.group(2)))waSlotName=null;
+            loadToWA(source,"i8",argOffsets);
+            emit("ld w, h");
+            storeWAtoSlot(combine.group(1),16);
+            return true;
+        }
+
+        /** Branch-only comparisons joined by AND or select false.
+         * Keep the original comparison widths; no speculative range narrowing.
+         * Both predicates and the joined value must have exactly one use. Pure
+         * single-use arithmetic feeding only the second comparison may sit between
+         * the comparisons; it is evaluated only when the first comparison holds.
+         * Returns the number of consumed IR instructions, or 0. */
+        int emitComparisonConjunction(List<String> instructions, Map<String, int[]> argOffsets) {
+            if (!Boolean.parseBoolean(System.getProperty("ngpc.comparisonConjunctions", "false"))) return 0;
+            if (instructions.size() < 4) return 0;
+            Pattern pattern = Pattern.compile("%([\\w.]+)\\s*=\\s*icmp\\s+(?:samesign\\s+)?"
+                + "(eq|ne|slt|sgt|sle|sge|ult|ugt|ule|uge)\\s+(i8|i16|i32)\\s+(%[\\w.]+|-?\\d+),\\s*(%[\\w.]+|-?\\d+)");
+            Matcher first = pattern.matcher(stripMeta(instructions.get(0).strip()));
+            if (!first.matches() || valueUseCount(first.group(1)) != 1) return 0;
+            Pattern pure = Pattern.compile("%([\\w.]+)\\s*=\\s*(?:add|sub|and|or|xor|shl|lshr|ashr|zext|sext|trunc)\\b.*");
+            Set<String> between = new LinkedHashSet<>();
+            int at = 1;
+            for (; at < instructions.size() && at <= 4; at++) {
+                Matcher arithmetic = pure.matcher(stripMeta(instructions.get(at).strip()));
+                if (!arithmetic.matches()) break;
+                if (valueUseCount(arithmetic.group(1)) != 1) return 0;
+                between.add(arithmetic.group(1));
+            }
+            if (at + 2 >= instructions.size()) return 0;
+            Matcher second = pattern.matcher(stripMeta(instructions.get(at).strip()));
+            if (!second.matches() || valueUseCount(second.group(1)) != 1) return 0;
+            // Every skipped value must be consumed by the second comparison (or by a
+            // later skipped value), never by anything outside the fused window.
+            Set<String> consumers = new HashSet<>();
+            for (int k = 1; k <= at; k++) {
+                String text = stripMeta(instructions.get(k).strip());
+                String rhs = text.substring(text.indexOf('=') + 1);
+                for (String name : between)
+                    if (Pattern.compile("%" + Pattern.quote(name) + "(?![\\w.])").matcher(rhs).find()) consumers.add(name);
+            }
+            if (!consumers.containsAll(between)) return 0;
+            String joined = stripMeta(instructions.get(at + 1).strip());
+            Matcher select = Pattern.compile("%([\\w.]+)\\s*=\\s*select\\s+i1\\s+%"
+                + Pattern.quote(first.group(1)) + ",\\s*i1\\s+%" + Pattern.quote(second.group(1))
+                + ",\\s*i1\\s+false").matcher(joined);
+            Matcher and = Pattern.compile("%([\\w.]+)\\s*=\\s*and\\s+i1\\s+%"
+                + Pattern.quote(first.group(1)) + ",\\s*%" + Pattern.quote(second.group(1))).matcher(joined);
+            String name;
+            if (select.matches()) name = select.group(1);
+            else if (and.matches()) name = and.group(1);
+            else return 0;
+            Matcher branch = Pattern.compile("br\\s+i1\\s+%" + Pattern.quote(name)
+                + ",\\s*label\\s+%([\\w.]+),\\s*label\\s+%([\\w.]+)")
+                .matcher(stripMeta(instructions.get(at + 2).strip()));
+            if (!branch.matches() || valueUseCount(name) != 1) return 0;
+            String falseEdge = bbPrefix + "cmp_false_" + (phiEdgeLabelCtr++);
+            String cc = emitIcmpCompare(first.group(2), first.group(3), first.group(4), first.group(5), argOffsets);
+            emit("jrl " + invertCond(cc) + ", " + falseEdge);
+            for (int k = 1; k < at; k++) {
+                currentInstrIndex += 1;
+                translateInstr(instructions.get(k), argOffsets);
+            }
+            currentInstrIndex += 1;
+            cc = emitIcmpCompare(second.group(2), second.group(3), second.group(4), second.group(5), argOffsets);
+            emit("jrl " + invertCond(cc) + ", " + falseEdge);
+            clearComparisonEdgeCaches();
+            emitPhiCopiesForEdge(currentBlock.label(), branch.group(1),
+                phiCopiesForEdge(currentBlock.label(), branch.group(1)), argOffsets);
+            emit("jrl " + bbPrefix + branch.group(1));
+            out.add(falseEdge + ":");
+            // The first failed predicate did not execute the second reloads.
+            clearComparisonEdgeCaches();
+            emitPhiCopiesForEdge(currentBlock.label(), branch.group(2),
+                phiCopiesForEdge(currentBlock.label(), branch.group(2)), argOffsets);
+            emit("jrl " + bbPrefix + branch.group(2));
+            clearComparisonEdgeCaches();
+            return at + 3;
+        }
+
+        private void clearComparisonEdgeCaches() {
+            waSlotName = null; xhlSlotName = null; xhlIndexPending = null;
+            bcLive = null; deLive = null; ixLive = null; iyLive = null; izLive = null;
+            booleanAndLeftInL = null;
         }
 
         /** Fuse adjacent single-use icmp/br without exposing flags across another IR instruction. */
@@ -7184,6 +8094,81 @@ public class Ir2Tlcs900 {
             return count;
         }
 
+        /** Replace pure constant definitions with their immediate value before
+         * allocation. No loads, calls, PHIs or escaping local addresses are
+         * rematerialized. Constant global byte GEPs preserve symbol spelling. */
+        void rematerializeConstants() {
+            if (isRawAsm || isInterrupt || experimentalRegisterAllocation) return;
+            if (func.body().stream().anyMatch(s -> s.contains("asm "))) return;
+            Map<String, String> aliases = new LinkedHashMap<>();
+            List<String> rewritten = new ArrayList<>();
+            Pattern binary = Pattern.compile("%([\\w.]+)\\s*=\\s*(add|sub|mul|and|or|xor|shl|lshr|ashr)\\s+i(8|16|32)\\s+(-?\\d+),\\s*(-?\\d+)");
+            Pattern gep = Pattern.compile("%([\\w.]+)\\s*=\\s*getelementptr\\s+i8,\\s*ptr\\s+@([\\w.$]+),\\s*i32\\s+(-?\\d+)");
+            for (String raw : func.body()) {
+                // Do not substitute inside inline assembly strings or metadata.
+                if (raw.contains("asm ") || raw.strip().startsWith("define ") || raw.strip().startsWith(";")) {
+                    rewritten.add(raw); continue;
+                }
+                String line = substituteAliases(raw, aliases);
+                String core = stripMeta(line.strip());
+                Matcher b = binary.matcher(core), g = gep.matcher(core);
+                if (b.matches()) {
+                    int bits = Integer.parseInt(b.group(3)); long mask = (1L << bits) - 1;
+                    long left = Long.parseLong(b.group(4)) & mask, right = Long.parseLong(b.group(5)) & mask;
+                    String op = b.group(2);
+                    if (op.matches("shl|lshr|ashr") && right >= bits) { rewritten.add(line); continue; }
+                    long value = switch (op) {
+                        case "add" -> left + right; case "sub" -> left - right; case "mul" -> left * right;
+                        case "and" -> left & right; case "or" -> left | right; case "xor" -> left ^ right;
+                        case "shl" -> left << right; case "lshr" -> left >>> right;
+                        default -> ((left << (64 - bits)) >> (64 - bits)) >> right;
+                    };
+                    aliases.put("%" + b.group(1), Long.toString(value & mask));
+                    continue;
+                }
+                if (g.matches()) {
+                    aliases.put("%" + g.group(1), "getelementptr (i8, ptr @" + g.group(2) + ", i32 " + g.group(3) + ")");
+                    continue;
+                }
+                rewritten.add(line);
+            }
+            // PHI operands may reference a later textual block. Apply the final
+            // aliases there too, without touching definition names or labels.
+            List<String> finalBody = new ArrayList<>();
+            for (String line : rewritten) {
+                finalBody.add(line.strip().startsWith("define ") || line.strip().endsWith(":")
+                    || line.strip().startsWith(";") ? line : substituteAliases(line, aliases));
+            }
+            func.body().clear(); func.body().addAll(finalBody);
+        }
+
+        /** Move a pure, single-use comparison next to its branch/select within
+         * one block. Never cross calls, memory, PHIs, or another control effect.
+         * SSA operands are immutable; classification runs after this scheduling. */
+        void sinkSingleUseComparisons() {
+            Pattern cmp = Pattern.compile("%([\\w.]+)\\s*=\\s*icmp\\s+.*");
+            Pattern pure = Pattern.compile("%[\\w.]+\\s*=\\s*(?:add|sub|mul|and|or|xor|shl|lshr|ashr|zext|sext|trunc|select|getelementptr|load(?!\\s+volatile))\\b.*");
+            List<String> body = new ArrayList<>(func.body());
+            for (int i = 0; i < body.size(); i++) {
+                Matcher m = cmp.matcher(stripMeta(body.get(i).strip()));
+                if (!m.matches() || valueUseCount(m.group(1)) != 1) continue;
+                Pattern use = Pattern.compile("%" + Pattern.quote(m.group(1)) + "(?![\\w.])");
+                for (int j = i + 1; j < body.size(); j++) {
+                    String next = stripMeta(body.get(j).strip());
+                    if (use.matcher(next).find()) {
+                        if (j > i + 1 && (next.startsWith("br i1 ") || next.matches("%[\\w.]+\\s*=\\s*select\\s+i1\\s+.*"))) {
+                            String comparison = body.remove(i);
+                            body.add(j - 1, comparison);
+                            func.body().clear(); func.body().addAll(body);
+                            i--;
+                        }
+                        break;
+                    }
+                    if (!pure.matcher(next).matches()) break;
+                }
+            }
+        }
+
         // -----------------------------------------------------------------------
         // Conditional branch
 
@@ -7289,8 +8274,8 @@ public class Ir2Tlcs900 {
                 else { emit("ld xwa, xde"); emit("or wa, wa"); }
             } else if (isBankPromoted(cvar)) {
                 int bi = bankIndexOf(cvar);
-                if (bankSlotBits[bi] <= 8) { emit("ld wa, 0"); emit("ld a, " + BANK_REG_B[bi]); emit("or a, a"); }
-                else if (bankSlotBits[bi] <= 16) { emit("ld wa, " + BANK_REG_R[bi]); emit("or wa, wa"); }
+                if (bankValueBits(cvar, bi) <= 8) { emit("ld wa, 0"); emit("ld a, " + BANK_REG_B[bi]); emit("or a, a"); }
+                else if (bankValueBits(cvar, bi) <= 16) { emit("ld wa, " + BANK_REG_R[bi]); emit("or wa, wa"); }
                 else { emit("ld xwa, " + BANK_REG_X[bi]); emit("or wa, wa"); }
             } else if (cvar.equals(ixSlotName) || cvar.equals(iySlotName) || cvar.equals(izSlotName)) {
                 loadToWA("%" + cvar, "i1", argOffsets);
@@ -7409,16 +8394,36 @@ public class Ir2Tlcs900 {
 
             int bits = irTypeBits(irType);
             long mask = bits >= 64 ? -1L : ((1L << bits) - 1);
+            // Decide the destination before any PHI write can destroy WA or
+            // the tested flags. Multiple cases for one successor share a stub.
+            Map<String, String> edgeLabels = new LinkedHashMap<>();
+            if (currentBlock != null) {
+                for (String[] cas : cases) {
+                    String target = cas[1];
+                    if (!phiCopiesForEdge(currentBlock.label(), target).isEmpty())
+                        edgeLabels.computeIfAbsent(target, k -> bbPrefix + "switch_edge_" + (phiEdgeLabelCtr++));
+                }
+                if (!phiCopiesForEdge(currentBlock.label(), defaultBB).isEmpty())
+                    edgeLabels.computeIfAbsent(defaultBB, k -> bbPrefix + "switch_edge_" + (phiEdgeLabelCtr++));
+            }
             for (String[] cas : cases) {
                 // Mask negative case values to the operand width so the compare matches
                 // the (already width-masked) value in WA/XWA (e.g. i8 -2 -> 254 / 0feh).
                 long cv = Long.parseLong(cas[0]) & mask;
                 if (bits <= 16) emit("cp wa, " + cv);
                 else            emit("cp xwa, " + cv);
-                emit("jrl Z, " + bbPrefix + cas[1]);
+                emit("jrl Z, " + edgeLabels.getOrDefault(cas[1], bbPrefix + cas[1]));
             }
 
-            emit("jrl " + bbPrefix + defaultBB);
+            emit("jrl " + edgeLabels.getOrDefault(defaultBB, bbPrefix + defaultBB));
+            for (var edge : edgeLabels.entrySet()) {
+                out.add(edge.getValue() + ":");
+                waSlotName = null; xhlSlotName = null; xhlIndexPending = null;
+                bcLive = null; deLive = null; ixLive = null; iyLive = null; izLive = null;
+                emitPhiCopiesForEdge(currentBlock.label(), edge.getKey(),
+                    phiCopiesForEdge(currentBlock.label(), edge.getKey()), argOffsets);
+                emit("jrl " + bbPrefix + edge.getKey());
+            }
         }
 
         // -----------------------------------------------------------------------
@@ -7782,8 +8787,8 @@ public class Ir2Tlcs900 {
                 emit("ld wa, iz"); if (izSlotBits <= 8) emit("and wa, 0ffh"); emit("or wa, wa");
             } else if (isBankPromoted(cond)) {
                 int bi = bankIndexOf(cond);
-                if (bankSlotBits[bi] <= 8) { emit("ld wa, 0"); emit("ld a, " + BANK_REG_B[bi]); emit("or a, a"); }
-                else if (bankSlotBits[bi] <= 16) { emit("ld wa, " + BANK_REG_R[bi]); emit("or wa, wa"); }
+                if (bankValueBits(cond, bi) <= 8) { emit("ld wa, 0"); emit("ld a, " + BANK_REG_B[bi]); emit("or a, a"); }
+                else if (bankValueBits(cond, bi) <= 16) { emit("ld wa, " + BANK_REG_R[bi]); emit("or wa, wa"); }
                 else { emit("ld xwa, " + BANK_REG_X[bi]); emit("or wa, wa"); }
             } else if (regOnly.contains(cond) && cond.equals(waSlotName)) {
                 // Still live in WA from the icmp that produced it.
@@ -8015,10 +9020,70 @@ public class Ir2Tlcs900 {
     // =========================================================================
 
     static class Translator {
+        static List<String> addressCostOptimized(List<String> code) {
+            List<String> probe = new ArrayList<>();
+            probe.add(AsmPatterns.BANK_ZERO_ABI);
+            probe.addAll(eliminateSpills(new ArrayList<>(code)));
+            return AsmOptimizer.runPasses(probe,false);
+        }
+
+        static Map<String,Long> addressBlockCosts(List<String> lines) {
+            Map<String,Long> result=new LinkedHashMap<>();String label="";
+            List<String> block=new ArrayList<>();
+            for(String raw:lines) {
+                String core=raw.split(";",2)[0].strip().toLowerCase(Locale.ROOT);
+                if(core.endsWith(":")) {
+                    result.put(label,addressRecurrenceCost(block));block.clear();label=core;
+                } else block.add(raw);
+            }
+            result.put(label,addressRecurrenceCost(block));return result;
+        }
+
+        /** Conservative allocation admission estimate, not hardware timing.
+         * Weight textual backward-edge regions and actual memory/copy costs so
+         * adding a spilled recurrence cannot win merely by removing a multiply. */
+        static long addressRecurrenceCost(List<String> lines) {
+            return addressRecurrenceCost(lines,false);
+        }
+
+        static long addressRecurrenceCost(List<String> lines, boolean instructionCountOnly) {
+            Map<String,Integer> labels = new HashMap<>();
+            for(int i=0;i<lines.size();i++) {
+                String core=lines.get(i).split(";",2)[0].strip().toLowerCase(Locale.ROOT);
+                if(core.endsWith(":"))labels.put(core.substring(0,core.length()-1),i);
+            }
+            int[] weights=new int[lines.size()];Arrays.fill(weights,1);
+            for(int i=0;i<lines.size();i++) {
+                AsmPatterns.Instruction n=AsmPatterns.parse(lines.get(i));
+                if(!n.op().matches("jr|jrl|jp"))continue;
+                Integer target=labels.get(n.right().isEmpty()?n.left():n.right());
+                if(target!=null&&target<i)for(int j=target;j<=i;j++)weights[j]=8;
+            }
+            long result=0;
+            for(int i=0;i<lines.size();i++) {
+                String core=lines.get(i).split(";",2)[0].strip().toLowerCase(Locale.ROOT);
+                AsmPatterns.Instruction n=AsmPatterns.parse(lines.get(i));
+                if(core.isEmpty()||core.endsWith(":"))continue;
+                long cost=8;
+                if(core.contains("(xsp"))cost+=16;
+                else if(core.contains("("))cost+=10;
+                if(n.op().matches("pushw?|pop"))cost+=14;
+                if(n.op().matches("call|calr|div|divs|mul|muls"))cost+=40;
+                if(n.op().equals("lda"))cost+=8;
+                if(n.op().equals("ld") && AsmOptimizer.parseAsmImmediate(n.right()).isPresent())cost+=8;
+                if(n.op().equals("scc"))cost+=4;
+                result+=(instructionCountOnly ? 1 : cost)*weights[i];
+            }
+            return result;
+        }
+
         private static void configureRawCallSaves(FuncTranslator ft, Map<String, Set<String>> summaries) {
             ft.rawAsmClobbers = summaries;
             if (!ft.isInterrupt || ft.isRawAsm) return;
             Set<String> union = new LinkedHashSet<>(FuncTranslator.ISR_REGS);
+            // BIOS/inline assembly may switch RBS to 3. Preserve the entire
+            // foreground bank before any handler body, not just allocated lanes.
+            if (BankRegisterConfig.enabled()) union.addAll(BankRegisterConfig.BANK3);
             Pattern call = Pattern.compile("@([\\w.$]+)\\(");
             for (String line : ft.func.body()) {
                 if (!line.contains("call") || line.contains("asm")) continue;
@@ -8051,8 +9116,80 @@ public class Ir2Tlcs900 {
             return translate(null).assembly();
         }
 
+        /** Clang's scalarized eight-byte array copies must not enter the 32-bit
+         * value allocator as i64. Split pure load/store copies into two dwords,
+         * reading both halves before either store (including overlapping copies).
+         * This is not general i64 arithmetic support. */
+        static void lowerWideMemoryCopies(IrFunction function) {
+            List<String> body = function.body();
+            Pattern load = Pattern.compile("^\\s*(%[\\w.]+) = load i64, ptr (.*?), align \\d+(?:,.*)?$");
+            Pattern store = Pattern.compile("^\\s*store i64 ([^,]+), ptr (.*?), align \\d+(?:,.*)?$");
+            Pattern trunc = Pattern.compile("^(\\s*%[\\w.]+ = trunc) i64 (%[\\w.]+) to i(8|16|32)\\s*$");
+            Map<String, String> sources = new LinkedHashMap<>();
+            for (String line : body) {
+                Matcher m = load.matcher(line);
+                if (m.matches()) sources.put(m.group(1), m.group(2));
+            }
+            Set<String> copies = new LinkedHashSet<>();
+            for (String value : sources.keySet()) {
+                Pattern reference = Pattern.compile(Pattern.quote(value) + "(?![\\w.])");
+                boolean valid = true, used = false;
+                for (String line : body) {
+                    if (!reference.matcher(line).find()) continue;
+                    Matcher definition = load.matcher(line), consumer = store.matcher(line), narrow = trunc.matcher(line);
+                    if (definition.matches() && definition.group(1).equals(value)) continue;
+                    if (consumer.matches() && consumer.group(1).equals(value)) used = true;
+                    else if (narrow.matches() && narrow.group(2).equals(value)) used = true;
+                    else { valid = false; break; }
+                }
+                if (valid && used) copies.add(value);
+            }
+            List<String> lowered = new ArrayList<>();
+            int uid = 0;
+            for (String line : body) {
+                Matcher narrow = trunc.matcher(line);
+                if (narrow.matches() && copies.contains(narrow.group(2))) {
+                    if (narrow.group(3).equals("32"))
+                        lowered.add("  " + narrow.group(1).strip().split(" ")[0] + " = or i32 " + narrow.group(2) + ".wide_lo, 0");
+                    else lowered.add(narrow.group(1) + " i32 " + narrow.group(2) + ".wide_lo to i" + narrow.group(3));
+                    continue;
+                }
+                Matcher m = load.matcher(line);
+                if (m.matches() && copies.contains(m.group(1))) {
+                    String value = m.group(1), pointer = m.group(2), upper = value + ".wide_ptr";
+                    lowered.add("  " + upper + " = getelementptr i8, ptr " + pointer + ", i32 4");
+                    lowered.add("  " + value + ".wide_lo = load i32, ptr " + pointer + ", align 1");
+                    lowered.add("  " + value + ".wide_hi = load i32, ptr " + upper + ", align 1");
+                    continue;
+                }
+                m = store.matcher(line);
+                if (m.matches()) {
+                    String value = m.group(1), pointer = m.group(2);
+                    if (copies.contains(value) || parseImmediate(value).isPresent()) {
+                        String lo, hi;
+                        if (copies.contains(value)) { lo = value + ".wide_lo"; hi = value + ".wide_hi"; }
+                        else {
+                            long constant = parseImmediate(value).getAsLong();
+                            lo = Long.toString(constant & 0xffffffffL);
+                            hi = Long.toString((constant >>> 32) & 0xffffffffL);
+                        }
+                        String upper = "%__wide_store_" + uid++;
+                        lowered.add("  " + upper + " = getelementptr i8, ptr " + pointer + ", i32 4");
+                        lowered.add("  store i32 " + lo + ", ptr " + pointer + ", align 1");
+                        lowered.add("  store i32 " + hi + ", ptr " + upper + ", align 1");
+                        continue;
+                    }
+                }
+                if (line.strip().matches("(?:%[\\w.]+ = load|store)(?: volatile)? i64,?.*"))
+                    throw new IllegalArgumentException(function.name() + ": unsupported i64 memory value: " + line.strip());
+                lowered.add(line);
+            }
+            body.clear(); body.addAll(lowered);
+        }
+
         TranslationOutput translate(String staticDataInclude) {
             ParseResult pr = parseIR(irText);
+            for (IrFunction function : pr.functions) lowerWideMemoryCopies(function);
             runDCE(pr);
             for (String name : experimentalRegisterFunctions)
                 if (pr.functions.stream().noneMatch(f -> f.name().equals(name)))
@@ -8078,7 +9215,8 @@ public class Ir2Tlcs900 {
                 List<String> rawCode = new FuncTranslator(raw, globalNames, pr.structLayouts).translate();
                 Set<String> effects = Boolean.getBoolean("ngpc.trustBiosWrappers")
                     && FuncTranslator.trustedBiosWrapper(raw.name(), rawCode)
-                    ? Set.of() : FuncTranslator.summarizeRawClobbers(rawCode);
+                    ? (BankRegisterConfig.enabled() ? Set.copyOf(BankRegisterConfig.BANK3) : Set.of())
+                    : FuncTranslator.summarizeRawClobbers(rawCode);
                 FuncTranslator.emittedEqu.clear();
                 FuncTranslator.emittedEqu.putAll(equates);
                 if (effects != null) rawAsmClobbers.put(raw.name(), effects);
@@ -8111,6 +9249,7 @@ public class Ir2Tlcs900 {
                     }
                 }
                 boolean explicit = experimentalRegisterFunctions.contains(func.name());
+                IrFunction originalForAddressCost = new IrFunction(func.name(),func.retType(),func.params(),new ArrayList<>(func.body()));
                 FuncTranslator ft = new FuncTranslator(func, globalNames, pr.structLayouts);
                 ft.rawAsmCallees = rawAsmCallees;
                 configureRawCallSaves(ft, rawAsmClobbers);
@@ -8131,6 +9270,41 @@ public class Ir2Tlcs900 {
                     configureRawCallSaves(fallback, rawAsmClobbers);
                     fnOut = fallback.translate();
                     allocated = false;
+                }
+                if (!allocated && Boolean.parseBoolean(System.getProperty("ngpc.loopAddressRecurrences", "false"))
+                        && Boolean.parseBoolean(System.getProperty("ngpc.costGateAddressRecurrences", "true"))
+                        && func.body().stream().anyMatch(s -> s.contains("%__addrrec_"))) {
+                    FuncTranslator baseline = new FuncTranslator(originalForAddressCost,globalNames,pr.structLayouts);
+                    baseline.suppressAddressRecurrences = true;
+                    baseline.rawAsmCallees = rawAsmCallees;
+                    configureRawCallSaves(baseline,rawAsmClobbers);
+                    baseline.experimentalRegisterAllocation = explicit || autoRegisterAllocation;
+                    baseline.autoRegisterAllocation = autoRegisterAllocation && !explicit;
+                    List<String> unchanged;
+                    try { unchanged = baseline.translate(); }
+                    catch (IllegalArgumentException | LoopRegisterAllocator.Unprofitable decline) {
+                        if (!baseline.autoRegisterAllocation) throw decline;
+                        baseline = new FuncTranslator(originalForAddressCost,globalNames,pr.structLayouts);
+                        baseline.suppressAddressRecurrences = true;
+                        baseline.rawAsmCallees = rawAsmCallees;
+                        configureRawCallSaves(baseline,rawAsmClobbers);
+                        unchanged = baseline.translate();
+                    }
+                    List<String> beforeEstimate = addressCostOptimized(unchanged);
+                    List<String> afterEstimate = addressCostOptimized(fnOut);
+                    long beforeCost = addressRecurrenceCost(beforeEstimate), afterCost = addressRecurrenceCost(afterEstimate);
+                    long beforeInstructions=addressRecurrenceCost(beforeEstimate,true);
+                    long afterInstructions=addressRecurrenceCost(afterEstimate,true);
+                    Map<String,Long> beforeBlocks=addressBlockCosts(beforeEstimate),afterBlocks=addressBlockCosts(afterEstimate);
+                    boolean worseBlock=beforeBlocks.entrySet().stream().anyMatch(e ->
+                        afterBlocks.containsKey(e.getKey()) && afterBlocks.get(e.getKey())>e.getValue());
+                    if (afterCost >= beforeCost || afterInstructions >= beforeInstructions || worseBlock) {
+                        fnOut = unchanged;
+                        func.body().clear();
+                        func.body().addAll(originalForAddressCost.body());
+                        System.err.println("[address-recurrence-cost] rejected " + func.name() + ": " + beforeCost + " -> " + afterCost
+                            + "; weighted instructions " + beforeInstructions + " -> " + afterInstructions);
+                    } else System.err.println("[address-recurrence-cost] accepted " + func.name() + ": " + beforeCost + " -> " + afterCost);
                 }
                 if (!allocated) fnOut = eliminateSpills(fnOut);
                 if (ft.interruptSaves.equals(FuncTranslator.ISR_REGS)) fnOut = trimIsrSaves(fnOut);
@@ -8172,6 +9346,7 @@ public class Ir2Tlcs900 {
             emitC9HRuntime(out);
             out.add("\tend");
             out = AsmOptimizer.forwardAllocatedCounters(out);
+            out = AsmOptimizer.mergeTerminalLoopContext(out);
             out = AsmOptimizer.trimAllocatedLoopSaves(out, pr.functions.stream()
                 .filter(f -> f.retType().equals("void")).map(IrFunction::name).collect(Collectors.toSet()));
             out.removeIf(LoopRegisterAllocator.CONTEXT_END::equals);
@@ -9270,29 +10445,9 @@ public class Ir2Tlcs900 {
             // _C9H_mul32 : 32×32 → low-32  (far __cdecl)
             //   (XSP+4..7)=RHS, (XSP+8..11)=LHS.  Returns XHL = product low 32 bits.
             //   Signed and unsigned agree on the low 32 bits, so one helper serves both.
-            //   Algorithm: shift-and-add, 32 iterations. XDE=accumulator,
-            //   XWA=LHS (shifted left each step), XBC=RHS (shifted right each step).
-            //   Loop counter in XHL â€" not in A, because "sla 1, xwa" shifts through A.
-            //   XBC is callee-saved per CC900 â€" push/pop around its use.
-            out.add("_C9H_mul32:");
-            out.add("\tpush xbc");
-            out.add("\tpush xde");
-            out.add("\tld xde, 0");
-            out.add("\tld xwa, (xsp+16)");   // LHS â€" offset +8 due to push xbc + push xde
-            out.add("\tld xbc, (xsp+12)");   // RHS â€" offset +8 due to push xbc + push xde
-            out.add("\tld xhl, 32");         // loop counter (not A â€" sla clobbers A)
-            out.add("._mul32_loop:");
-            out.add("\tsrl 1, xbc");         // CF = current LSB of multiplier
-            out.add("\tjr NC, ._mul32_skip");
-            out.add("\tadd xde, xwa");       // accumulate shifted multiplicand
-            out.add("._mul32_skip:");
-            out.add("\tsla 1, xwa");         // multiplicand <<= 1
-            out.add("\tsub xhl, 1");         // decrement counter
-            out.add("\tjr NZ, ._mul32_loop");
-            out.add("\tld xhl, xde");        // product → XHL
-            out.add("\tpop xde");
-            out.add("\tpop xbc");
-            out.add("\tret");
+            // Three unsigned 16x16 products; high*high is outside low 32 bits.
+            // Preserve the existing far-cdecl stack and callee-save contract.
+            out.addAll(mul32HelperAssembly());
             out.add("");
             // _C9H_sll32 / _C9H_sra32 / _C9H_srl32 â€" shift XHL by count, return XHL.
             //   (XSP+4..5)=shift count (16-bit), (XSP+6..9)=value (32-bit). Returns XHL.
@@ -9315,6 +10470,19 @@ public class Ir2Tlcs900 {
                 out.add("");
             }
         }
+    }
+
+    /** Generic far-cdecl low-32 product, based on three 16x16 partial products.
+     * After saves: RHS at SP+12, LHS at SP+16. XBC/XDE are preserved;
+     * XWA and flags are scratch, XHL is the returned product. */
+    static List<String> mul32HelperAssembly() {
+        return List.of("_C9H_mul32:", "\tpush xbc", "\tpush xde",
+            "\tld xwa, (xsp+16)", "\tld xbc, (xsp+12)",
+            "\tld hl, qwa", "\tmul xhl, bc",
+            "\tld de, qbc", "\tmul xde, wa", "\tadd xhl, xde",
+            "\tld qhl, hl", "\tld hl, 0",
+            "\tmul xwa, bc", "\tadd xhl, xwa",
+            "\tpop xde", "\tpop xbc", "\tret");
     }
 
     // =========================================================================
