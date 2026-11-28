@@ -364,8 +364,8 @@ public class Cpu {
             return;
         }
 
-        // Quick LD reg, n  (A8..B7)
-        if(op2>=0xA8&&op2<=0xB7){ writeReg(r,op2-0xA8,sz); cycles+=4; return; }
+        // Quick LD reg, n (A8..AF, n=0..7). B0..B7 are SBC R,R.
+        if(op2>=0xA8&&op2<=0xAF){ writeReg(r,op2-0xA8,sz); cycles+=4; return; }
 
         // LD dst, reg  (88..8F)
         if(op2>=0x88&&op2<=0x8F){ writeReg(op2-0x88, readReg(r,sz), sz); cycles+=4; return; }
@@ -601,6 +601,10 @@ public class Cpu {
             writeReg(r,(int)(res&mask(rsz)),rsz); cycles+=14; return;
         }
 
+        // Ordinary byte-register PUSH/POP use the register prefix followed by
+        // 04/05 (word/dword compact stack opcodes are decoded elsewhere).
+        if (sz == 1 && op2 == 0x04) { pushSized(readReg(r, sz), sz); cycles += 8; return; }
+        if (sz == 1 && op2 == 0x05) { writeReg(r, popSized(sz), sz); cycles += 8; return; }
         throw new CpuException(String.format("Unhandled reg-op2=0x%02X (r=%d sz=%d) at PC=%06X",op2,r,sz,reg.getPC()));
     }
 
@@ -705,8 +709,8 @@ public class Cpu {
                 int v = readR.getAsInt(); int n = op2 - 0xD8;
                 subFlags(v, n, (v - n) & mask(sz), sz); cycles += 4; return;
             }
-            // Quick LD r,#n (0xA8..0xB7).
-            if (op2 >= 0xA8 && op2 <= 0xB7) { writeR.accept(op2 - 0xA8); cycles += 4; return; }
+            // Quick LD r,#n (0xA8..0xAF, n=0..7).
+            if (op2 >= 0xA8 && op2 <= 0xAF) { writeR.accept(op2 - 0xA8); cycles += 4; return; }
             // INC/DEC #n,r (0x60..0x6F).
             if (op2 >= 0x60 && op2 <= 0x6F) {
                 boolean dec = (op2 & 0x08) != 0; int n = (op2 & 7) == 0 ? 8 : (op2 & 7);
@@ -800,8 +804,8 @@ public class Cpu {
                 int v = readR.getAsInt(); int n = op2 - 0xD8;
                 subFlags(v, n, (v - n) & mask(sz), sz); cycles += 4; return;
             }
-            // Quick LD R,#n (0xA8..0xB7): n = op2-0xA8 (0..15).
-            if (op2 >= 0xA8 && op2 <= 0xB7) { writeR.accept(op2 - 0xA8); cycles += 4; return; }
+            // Quick LD R,#n (0xA8..0xAF): n = op2-0xA8 (0..7).
+            if (op2 >= 0xA8 && op2 <= 0xAF) { writeR.accept(op2 - 0xA8); cycles += 4; return; }
             // INC/DEC #n,R (0x60..0x6F): byte sets S,Z,H,V,N (C preserved); word/long no flags.
             if (op2 >= 0x60 && op2 <= 0x6F) {
                 boolean dec = (op2 & 0x08) != 0; int n = (op2 & 7) == 0 ? 8 : (op2 & 7);
