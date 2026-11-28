@@ -100,13 +100,25 @@ void SL_PlayPCM(u8* pcmPtr, u16 pcmLen)
 
     pcmData = pcmPtr;
     pcmCount = pcmLen >> 1;
+#ifdef NGPCRAFT
+    __asm("ld xwa, (_pcmData)");
+#else
     __asm("ldl xwa, (_pcmData)");
+#endif
     __asm("ldc DMAS0,xwa");
+#ifdef NGPCRAFT
+    __asm("ld xwa, 162"); // DAC 0xa2
+#else
     __asm("ldl xwa, 162"); // DAC 0xa2
+#endif
     __asm("ldc DMAD0,xwa");
     __asm("ldb w, 9"); // Word I/O mode
     __asm("ldc DMAM0,w");
+#ifdef NGPCRAFT
+    __asm("ld wa,(_pcmCount)");
+#else
     __asm("ldw wa,(_pcmCount)");
+#endif
     __asm("ldc DMAC0,wa");
     DMA0V = DMAV_TIMER2;
 

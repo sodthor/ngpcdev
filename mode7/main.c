@@ -31,18 +31,18 @@ typedef struct {
 } ENTRY;
 
 const ENTRY list[] = {
-	(u8*)ALADDIN01_PSG, ALADDIN01_PSG_SIZE,
-	(u8*)ALADDIN03_PSG, ALADDIN03_PSG_SIZE,
-	(u8*)ALADDIN13_PSG, ALADDIN13_PSG_SIZE,
-	(u8*)ALADDIN16_PSG, ALADDIN16_PSG_SIZE,
-	(u8*)GNG07_PSG, GNG07_PSG_SIZE,
-	(u8*)GNG13_PSG, GNG13_PSG_SIZE,
-	(u8*)SONIC05_PSG, SONIC05_PSG_SIZE,
-	(u8*)SONIC12_PSG, SONIC12_PSG_SIZE,
-	(u8*)RYU_ENDING_PSG, RYU_ENDING_PSG_SIZE,
-	(u8*)BOSS_BATTLE_PSG, BOSS_BATTLE_PSG_SIZE,
-	(u8*)BURNING_TOWN_PSG, BURNING_TOWN_PSG_SIZE,
-	(u8*)MASTERTRACKER_PSG, MASTERTRACKER_PSG_SIZE
+	{ (u8*)ALADDIN01_PSG, ALADDIN01_PSG_SIZE },
+	{ (u8*)ALADDIN03_PSG, ALADDIN03_PSG_SIZE },
+	{ (u8*)ALADDIN13_PSG, ALADDIN13_PSG_SIZE },
+	{ (u8*)ALADDIN16_PSG, ALADDIN16_PSG_SIZE },
+	{ (u8*)GNG07_PSG, GNG07_PSG_SIZE },
+	{ (u8*)GNG13_PSG, GNG13_PSG_SIZE },
+	{ (u8*)SONIC05_PSG, SONIC05_PSG_SIZE },
+	{ (u8*)SONIC12_PSG, SONIC12_PSG_SIZE },
+	{ (u8*)RYU_ENDING_PSG, RYU_ENDING_PSG_SIZE },
+	{ (u8*)BOSS_BATTLE_PSG, BOSS_BATTLE_PSG_SIZE },
+	{ (u8*)BURNING_TOWN_PSG, BURNING_TOWN_PSG_SIZE },
+	{ (u8*)MASTERTRACKER_PSG, MASTERTRACKER_PSG_SIZE }
 };
 
 #define TRACK_SHIFT 9 // TRACK_WIDTH=512
@@ -65,11 +65,24 @@ s32 worldY;
 
 u8* track;
 
+#ifdef NGPCRAFT
+/* Separate the 32-bit address calculation from byte indexing. */
+__inline u16 mode7TrackColor(s32 x, s32 y)
+{
+	u32 offset = (u32)(x >> FSHIFT) + (u32)((y & FMASK_INV) << TF_SHIFT);
+	u8 *pixel = track + offset;
+	return *pixel;
+}
+#define MODE7_TRACK_COLOR(x, y) mode7TrackColor(x, y)
+#else
+#define MODE7_TRACK_COLOR(x, y) track[((x) >> FSHIFT) + (((y) & FMASK_INV) << TF_SHIFT)]
+#endif
+
 #define PIXEL \
 	if ((aX | aY) & FMASK)\
 		acc |= 3;\
 	else {\
-		color = track[(aX >> FSHIFT) + ((aY & FMASK_INV) << TF_SHIFT)];\
+		color = MODE7_TRACK_COLOR(aX, aY);\
 		if (color & 4)\
 			acc |= (u32)(color - 3) << 16;\
 		else\
@@ -78,9 +91,27 @@ u8* track;
 	aX+=dX;\
 	aY+=dY;
 
+#ifdef NGPCRAFT
+#define PIXEL_SHIFT \
+	PIXEL\
+	acc = acc << 2;
+#else
 #define PIXEL_SHIFT \
 	PIXEL\
 	acc <<= 2;
+#endif
+
+#ifdef NGPCRAFT
+/* Keep the experimental compiler's 32-bit runtime division away from the
+ * renderer's live register set. y is always positive and fits signed short. */
+s32 mode7Divide(s32 value, s16 divisor)
+{
+	return value / divisor;
+}
+#define MODE7_DIVIDE(value, divisor) mode7Divide(value, (s16)(divisor))
+#else
+#define MODE7_DIVIDE(value, divisor) ((value) / (divisor))
+#endif
 
 void update()
 {
@@ -102,15 +133,20 @@ void update()
 
 	s32 startX, startY, dX, dY, aX, aY;
 	u16 x, y, color;
+#ifdef NGPCRAFT
+	u32 acc; /* NgpCraft compound shifts require a virtual-register local. */
+	u16 *ty;
+#else
 	register u32 acc;	/* low16 = tile0, high16 = tile1 */
 	register u16 *ty;
+#endif
 
 	for (y = 1; y < 64; ++y)
 	{
-		startX = (fn1X / y) + near1X;
-		startY = (fn1Y / y) + near1Y;
-		dX = (fn2X / y) + near2X - startX;
-		dY = (fn2Y / y) + near2Y - startY;
+		startX = MODE7_DIVIDE(fn1X, y) + near1X;
+		startY = MODE7_DIVIDE(fn1Y, y) + near1Y;
+		dX = MODE7_DIVIDE(fn2X, y) + near2X - startX;
+		dY = MODE7_DIVIDE(fn2Y, y) + near2Y - startY;
 		ty = TILE_RAM + ((y >> 3) << 7) + (y & 7) + 8;
 
 		aX = startX << 7;
@@ -136,7 +172,11 @@ volatile u8 playing;
 
 void __interrupt myVBLInterrupt(void)
 {
+#ifdef NGPCRAFT
+    TRUN |= 1;
+#else
     __asm("orb  (TRUN),1");
+#endif
     WATCHDOG = WATCHDOG_CLEAR;
     if (USR_SHUTDOWN)
     {
@@ -158,13 +198,25 @@ void __interrupt myHBL()
 #else
     //if (RAS_Y == 76) // 64 + WIN_Y
     	SCR2_X = 240; // Track dx
+#ifdef NGPCRAFT
+    TRUN &= 0x8e;
+#else
     __asm("    andb (TRUN),0x8e");
+#endif
 #endif
 }
 
 void setHBLTimer()
 {
-#ifdef CLANG
+#ifdef NGPCRAFT
+    TRUN &= 0x8e;
+    T01MOD = 0;
+    TREG0 = 76;
+    __asm("ldb rw3,4");
+    __asm("ldb rb3,3");
+    __asm("ldb rc3,2");
+    __asm("swi 1");
+#elif defined(CLANG)
     __asm("andb (TRUN),08eh");
     __asm("ldb  (TMOD),0");
     __asm("ldb  (TREG0),76");
