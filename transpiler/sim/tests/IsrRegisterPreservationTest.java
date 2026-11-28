@@ -58,6 +58,11 @@ public final class IsrRegisterPreservationTest {
         int sIX = 0x9999AAAA, sIY = 0xBBBBCCCC, sIZ = 0xDDDDEEEE;
         registers.setXWA(sWA); registers.setXBC(sBC); registers.setXDE(sDE); registers.setXHL(sHL);
         registers.setXIX(sIX); registers.setXIY(sIY); registers.setXIZ(sIZ);
+        int[][] banks = new int[4][4];
+        for (int bank=1;bank<4;bank++) for (int pair=0;pair<4;pair++) {
+            banks[bank][pair] = 0x81234567 ^ (bank*0x11111111) ^ (pair*0x01020408);
+            registers.setBankGP32(bank,pair,banks[bank][pair]);
+        }
 
         // Simulate hardware dispatch: push the (far) return address, jump to the handler.
         int sp = registers.getXSP() - 4;
@@ -91,6 +96,8 @@ public final class IsrRegisterPreservationTest {
         requireReg(name, "XDE", sDE, registers.getXDE());
         requireReg(name, "XHL", sHL, registers.getXHL());
         requireReg(name, "XWA", sWA, registers.getXWA());
+        for (int bank=1;bank<4;bank++) for (int pair=0;pair<4;pair++)
+            requireReg(name,"bank"+bank+" pair"+pair,banks[bank][pair],registers.getBankGP32(bank,pair));
         System.out.printf("  %s preserved all registers (%d instructions)%n", name, steps);
         System.out.println(memory.getRamReport());
     }

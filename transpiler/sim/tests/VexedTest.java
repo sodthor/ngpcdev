@@ -556,27 +556,32 @@ public final class VexedTest {
             memory.writeByte(0x6f82, 0);
         }
         System.out.printf("Dynamate move-then-select input path: PASS (%d cases)%n", fixtures);
-        for (int direction = 0; direction < 4; direction++) {
-            for (int offset = 0; offset < 288; offset++) memory.writeByte(data + offset, 0);
-            memory.writeByte(data + 8 + 5 * 16 + 4, 16);
-            memory.writeByte(pointer, 4);
-            memory.writeByte(pointer + 1, 5);
-            memory.writeByte(pointer + 2, 255);
-            memory.writeByte(0x6f82, 16 | new int[] {1, 8, 2, 4}[direction]);
-            call("_dynamate_getMove", pointer, 0, pointer + 1, 0, pointer + 2, 0, 0);
-            require(registers.getL() == 1 && memory.readByte(pointer + 2) == direction,
-                "Dynamate engine move selection");
-            call("_dm_init_step", memory.readByte(pointer), memory.readByte(pointer + 1), memory.readByte(pointer + 2), 0);
-            call("_dm_step");
-            require(registers.getL() == 0, "Dynamate engine stopped before first step");
-            int destination = (5 + (direction == 2 ? 1 : direction == 0 ? -1 : 0)) * 16
-                + 4 + (direction == 1 ? 1 : direction == 3 ? -1 : 0);
-            for (int offset = 0; offset < 256; offset++) {
-                require(memory.readByte(data + 8 + offset) == (offset == destination ? 16 : 0),
-                        "Dynamate engine first-step board mismatch");
+        animationClock = true;
+        try {
+            for (int direction = 0; direction < 4; direction++) {
+                for (int offset = 0; offset < 288; offset++) memory.writeByte(data + offset, 0);
+                memory.writeByte(data + 8 + 5 * 16 + 4, 16);
+                memory.writeByte(pointer, 4);
+                memory.writeByte(pointer + 1, 5);
+                memory.writeByte(pointer + 2, 255);
+                memory.writeByte(0x6f82, 16 | new int[] {1, 8, 2, 4}[direction]);
+                call("_dynamate_getMove", pointer, 0, pointer + 1, 0, pointer + 2, 0, 0);
+                require(registers.getL() == 1 && memory.readByte(pointer + 2) == direction,
+                    "Dynamate engine move selection");
+                call("_dm_init_step", memory.readByte(pointer), memory.readByte(pointer + 1), memory.readByte(pointer + 2), 0);
+                call("_dm_step");
+                require(registers.getL() == 0, "Dynamate engine stopped before first step");
+                int destination = (5 + (direction == 2 ? 1 : direction == 0 ? -1 : 0)) * 16
+                    + 4 + (direction == 1 ? 1 : direction == 3 ? -1 : 0);
+                for (int offset = 0; offset < 256; offset++) {
+                    require(memory.readByte(data + 8 + offset) == (offset == destination ? 16 : 0),
+                            "Dynamate engine first-step board mismatch");
+                }
             }
+        } finally {
+            animationClock = false;
+            memory.writeByte(0x6f82, 0);
         }
-        memory.writeByte(0x6f82, 0);
         System.out.println("Dynamate selected block first engine step: PASS (4 directions)");
     }
 
