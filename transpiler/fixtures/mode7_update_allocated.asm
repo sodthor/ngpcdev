@@ -256,7 +256,7 @@
 	bit 2, de
 	jr Z, .Lbb_update_alloc_90
 .Lbb_update_alloc_87:
-	sub de, 3
+	dec 3, de
 	sla 16, xde
 .Lbb_update_alloc_90:
 	add xhl, xbc1
@@ -281,7 +281,7 @@
 	jr Z, .Lbb_update_alloc_113
 .Lbb_update_alloc_109:
 	ld w, 0
-	sub wa, 3
+	dec 3, wa
 	sla 16, xwa
 	or xde, xwa
 .Lbb_update_alloc_113:
@@ -309,7 +309,7 @@
 	jr Z, .Lbb_update_alloc_138
 .Lbb_update_alloc_134:
 	ld w, 0
-	sub wa, 3
+	dec 3, wa
 	sla 16, xwa
 	or xde, xwa
 .Lbb_update_alloc_138:
@@ -337,7 +337,7 @@
 	jr Z, .Lbb_update_alloc_163
 .Lbb_update_alloc_159:
 	ld w, 0
-	sub wa, 3
+	dec 3, wa
 	sla 16, xwa
 	or xde, xwa
 .Lbb_update_alloc_163:
@@ -365,7 +365,7 @@
 	jr Z, .Lbb_update_alloc_188
 .Lbb_update_alloc_184:
 	ld w, 0
-	sub wa, 3
+	dec 3, wa
 	sla 16, xwa
 	or xde, xwa
 .Lbb_update_alloc_188:
@@ -393,7 +393,7 @@
 	jr Z, .Lbb_update_alloc_213
 .Lbb_update_alloc_209:
 	ld w, 0
-	sub wa, 3
+	dec 3, wa
 	sla 16, xwa
 	or xde, xwa
 .Lbb_update_alloc_213:
@@ -421,7 +421,7 @@
 	jr Z, .Lbb_update_alloc_238
 .Lbb_update_alloc_234:
 	ld w, 0
-	sub wa, 3
+	dec 3, wa
 	sla 16, xwa
 	or xde, xwa
 .Lbb_update_alloc_238:
@@ -449,7 +449,7 @@
 	jr Z, .Lbb_update_alloc_263
 .Lbb_update_alloc_259:
 	ld w, 0
-	sub wa, 3
+	dec 3, wa
 	sla 16, xwa
 	or xde, xwa
 .Lbb_update_alloc_263:
@@ -469,7 +469,7 @@
 	pop xbc
 .Lbb_update_275:
 	ld xwa, xiy
-	add xwa, 1
+	inc 1, xwa
 	ld (xsp+12), xwa
 	cp xwa, 040h
 	jr Z, .Lbb_update_278
