@@ -70,10 +70,11 @@ public class AsmOptimizer {
             Pass(String name, java.util.function.UnaryOperator<List<String>> fn) { this(name, fn, false); }
         }
         List<Pass> passes = List.of(
+            new Pass("scheduleIndependentAddressComputations", AsmPatterns::scheduleIndependentAddressComputations, true),
             new Pass("removeUnreferencedLabels[1]",  AsmOptimizer::removeUnreferencedLabels),
             new Pass("peepholeEliminate",            AsmOptimizer::peepholeEliminate, true),
             new Pass("eliminateRedundantRegReload",  AsmOptimizer::eliminateRedundantRegReload),
-            new Pass("foldAddSubToIncDec",           AsmOptimizer::foldAddSubToIncDec),
+            new Pass("foldAddSubToIncDec",           linesForPass -> foldAddSubToIncDec(linesForPass, false)),
             new Pass("foldImmLoadThroughAcc",        AsmOptimizer::foldImmLoadThroughAcc),
             new Pass("eliminateDeadWaZeroBeforeExtz",AsmOptimizer::eliminateDeadWaZeroBeforeExtz),
             new Pass("eliminateUnreadPrivateStores", AsmOptimizer::eliminateUnreadPrivateStores),
@@ -123,11 +124,39 @@ public class AsmOptimizer {
             new Pass("layoutPhiCopyBranches", AsmOptimizer::layoutPhiCopyBranches, true),
             new Pass("foldMasksThroughLogicalShifts", AsmPatterns::foldMasksThroughLogicalShifts, true),
             new Pass("narrowZeroExtendedByteShifts", AsmPatterns::narrowZeroExtendedByteShifts, true),
+            new Pass("foldByteLoadsToHighLanes", AsmPatterns::foldByteLoadsToHighLanes, true),
+            new Pass("foldHighByteWordOr", AsmPatterns::foldHighByteWordOr, true),
+            new Pass("foldComparisonBooleanBranches", AsmOptimizerBooleanBranches::run, true),
+            new Pass("branchOnMaterializedCondition", AsmOptimizerBooleanBranches::branchOnSetCondition, true),
+            new Pass("reuseRegisterIndexedSymbolAddresses", AsmOptimizerAddressReuse::run, true),
+            new Pass("foldPackedByteStackOr", AsmPatterns::foldPackedByteStackOr, true),
             new Pass("foldByteMemoryCounters", AsmPatterns::foldByteMemoryCounters, true),
             // Late allocation/address/mask passes expose dead lanes after the
             // earlier cleanup. Reuse its own fixed point rather than leaving
             // dead normalizations/reloads for a second standalone invocation.
-            new Pass("cleanupRegisterValuesAndSaves[final]", AsmPatterns::cleanupRegisterValuesAndSaves, true)
+            new Pass("cleanupRegisterValuesAndSaves[final]", AsmPatterns::cleanupRegisterValuesAndSaves, true),
+            new Pass("foldAddSubToIncDec[final]", AsmOptimizer::foldAddSubToIncDec, true),
+            new Pass("selectHighWordCopies", AsmPatterns::selectHighWordCopies, true),
+            new Pass("selectFlagDeadMasks", AsmPatterns::selectFlagDeadMasks, true),
+            new Pass("removeUnusedRegisterSaves[final]", AsmPatterns::removeUnusedRegisterSaves, true),
+            new Pass("eliminateCallPrivateStores", AsmPatterns::eliminateCallPrivateStores, true),
+            new Pass("cleanupRegisterValuesAndSaves[call-frames]", AsmPatterns::cleanupRegisterValuesAndSaves, true),
+            new Pass("foldByteReturnCopies", AsmPatterns::foldByteReturnCopies, true),
+            new Pass("allocateFreeOrdinaryRegisters", AsmOptimizerQAllocation::allocateOrdinary, true),
+            new Pass("packByteHomesAndPointerRegions", AsmOptimizerBytePacking::run, true),
+            new Pass("allocateLocalPointerRegions", AsmOptimizerPointerRegions::run, true),
+            new Pass("allocateFreeQWords", AsmOptimizerQAllocation::run, true),
+            // Frame recognizers must see the original allocation/cleanup pairs.
+            new Pass("mergeConsecutiveImmediateOps", AsmOptimizer::mergeConsecutiveImmediateOps, true),
+            new Pass("forwardOrdinaryBankCopySources", AsmPatterns::forwardOrdinaryBankCopySources, true),
+            new Pass("foldImmediateBankCopies", AsmPatterns::foldImmediateBankCopies, true),
+            new Pass("eliminateAvailableRegisterCopies[final]", AsmPatterns::eliminateAvailableRegisterCopies, true),
+            new Pass("eliminateAvailableStackReloads[final]", AsmPatterns::eliminateAvailableStackReloads, true),
+            new Pass("foldSymbolBaseStores[final]", AsmPatterns::foldSymbolBaseStores, true),
+            new Pass("eliminateUnreadCallFrameStores[final]", AsmPatterns::eliminateUnreadCallFrameStores, true),
+            new Pass("foldRegisterBoundCounterCopies[final]", AsmPatterns::foldRegisterBoundCounterCopies, true),
+            new Pass("foldCompareRegisterCopies[final]", AsmPatterns::foldCompareRegisterCopies, true),
+            new Pass("eliminateLatePointerReloads[final]", AsmPatterns::eliminateLatePointerReloads, true)
         );
 
         for (Pass p : passes) {
@@ -232,6 +261,148 @@ public class AsmOptimizer {
         return out;
     }
 
+    /** Merge a closed terminal allocator context into its enclosing callee frame.
+     * The prefix is straight-line and the suffix is only the mirrored epilogue;
+     * no outer value is needed after the region. Keep local slots disjoint until
+     * the ordinary allocated-frame compactor proves which bytes can be removed. */
+    static List<String> mergeTerminalLoopContext(List<String> lines) {
+        if (!Boolean.parseBoolean(System.getProperty("ngpc.mergeLoopContext", "true"))) return new ArrayList<>(lines);
+        Pattern slot = Pattern.compile("\\(xsp\\+(\\d+)\\)");
+        Pattern framePattern = Pattern.compile("\\tadd xsp, -(\\d+)\\t; frame: \\d+ bytes");
+        Pattern innerPattern = Pattern.compile("\\tadd xsp, -(\\d+)\\t; experimental loop frame");
+        for (ProtectedFunction function : protectedFunctions(lines)) {
+            // A nonvoid epilogue may still consume its restored accumulator.
+            if (lines.subList(function.start, Math.min(function.start + 5, function.end)).stream()
+                    .noneMatch(s -> s.equals("; function-abi: return=void clobbers=xwa,xhl"))) continue;
+            int outer = function.start + 2;
+            while (outer < function.end && (lines.get(outer).strip().startsWith(";")
+                    || lines.get(outer).matches("\\tpush \\w+"))) outer++;
+            if (outer >= function.end) continue;
+            Matcher outerMatch = framePattern.matcher(lines.get(outer));
+            if (!outerMatch.matches()) continue;
+            int outerBytes = Integer.parseInt(outerMatch.group(1));
+            List<String> outerSaved = new ArrayList<>();
+            for (int i = function.start + 2; i < outer; i++)
+                if (lines.get(i).startsWith("\tpush ")) outerSaved.add(lines.get(i).substring(6));
+            int inner = outer + 1;
+            while (inner < function.end && !innerPattern.matcher(lines.get(inner)).matches()) inner++;
+            if (inner >= function.end) continue;
+            int innerBytes = Integer.parseInt(innerPattern.matcher(lines.get(inner)).replaceAll("$1"));
+            int first = inner;
+            while (first > outer && lines.get(first - 1).matches("\\tpush \\w+")) first--;
+            List<String> innerSaved = new ArrayList<>();
+            for (int i = first; i < inner; i++) innerSaved.add(lines.get(i).substring(6));
+            if (innerSaved.isEmpty() || innerSaved.stream().anyMatch(r -> contextRegisterBytes(r) != 4)) continue;
+            int end = inner + 1;
+            while (end < function.end && !lines.get(end).equals(LoopRegisterAllocator.CONTEXT_END)) end++;
+            int pops = end - innerSaved.size(), release = pops - 1;
+            if (end >= function.end || release <= inner || !lines.get(release).equals("\tadd xsp, " + innerBytes)) continue;
+            boolean safe = true;
+            for (int i = 0; i < innerSaved.size(); i++)
+                if (!lines.get(pops + i).equals("\tpop " + innerSaved.get(innerSaved.size() - 1 - i))) safe = false;
+            int outerRelease = end + 1;
+            while (outerRelease < function.end && (lines.get(outerRelease).endsWith(":")
+                    || lines.get(outerRelease).strip().startsWith(";")
+                    || lines.get(outerRelease).matches("\\tjrl \\.[\\w.$]+"))) outerRelease++;
+            if (outerRelease >= function.end || !lines.get(outerRelease).equals("\tadd xsp, " + outerBytes + "\t; free frame")) continue;
+            // Only jumps to labels in this suffix are allowed: no bypass or reentry.
+            Set<String> suffixLabels = new HashSet<>();
+            for (int i = end + 1; i < outerRelease; i++) if (lines.get(i).endsWith(":"))
+                suffixLabels.add(lines.get(i).substring(0, lines.get(i).length() - 1));
+            for (int i = end + 1; i < outerRelease; i++) if (lines.get(i).startsWith("\tjrl ")
+                    && !suffixLabels.contains(lines.get(i).substring(5))) safe = false;
+            int tail = outerRelease + 1;
+            for (int i = outerSaved.size() - 1; i >= 0; i--)
+                if (tail >= function.end || !lines.get(tail++).equals("\tpop " + outerSaved.get(i))) safe = false;
+            if (tail >= function.end || !lines.get(tail).equals("\tret")) continue;
+            for (int i = tail + 1; i < function.end; i++)
+                if (!lines.get(i).isBlank() && !lines.get(i).startsWith(PROTECTED_END)) safe = false;
+            for (int i = outer + 1; i < first; i++) {
+                String code = lines.get(i).split(";", 2)[0].strip();
+                if (code.isEmpty() || code.endsWith(":")) continue;
+                if (code.startsWith("jrl ") && first > outer + 1
+                        && lines.get(first - 1).equals(code.substring(4) + ":")) continue;
+                if (!code.matches("(?:ld|lda|add|sub|and|or|xor|sla|srl|sra|extz|exts|cp|inc|dec) .+")) safe = false;
+                if (slot.matcher(code).replaceAll("").matches(".*\\b(?:xsp|sp|qsp|sr|rfp|f)\\b.*")) safe = false;
+            }
+            int innerSaveBytes = 4 * innerSaved.size();
+            Set<String> regionLabels = new HashSet<>();
+            for (int i = inner + 1; i < release; i++) if (lines.get(i).endsWith(":"))
+                regionLabels.add(lines.get(i).substring(0, lines.get(i).length() - 1));
+            // Region labels have no additional entry/address-taking references.
+            for (String label : regionLabels) {
+                Pattern reference = Pattern.compile("(?<![\\w.$])" + Pattern.quote(label) + "(?![\\w.$])");
+                for (int i = 0; i < lines.size(); i++) if ((i <= inner || i >= release)
+                        && reference.matcher(lines.get(i).split(";", 2)[0]).find()) safe = false;
+            }
+            for (int i = inner + 1; i < release; i++) {
+                String code = lines.get(i).split(";", 2)[0].strip();
+                if (code.isEmpty() || code.endsWith(":")) continue;
+                if (code.startsWith("jrl ")) {
+                    String target = code.substring(code.lastIndexOf(' ') + 1);
+                    if (!regionLabels.contains(target)) safe = false;
+                } else if (!code.matches("(?:ld|lda|add|sub|and|or|xor|sla|srl|sra|extz|exts|cp|bit|scc|inc|dec) .+")) safe = false;
+                if (slot.matcher(code).replaceAll("").matches(".*\\b(?:xsp|sp|qsp|sr|rfp|f)\\b.*")) safe = false;
+                Matcher refs = slot.matcher(code);
+                while (refs.find()) {
+                    int offset = Integer.parseInt(refs.group(1)), width = contextMemoryBytes(code);
+                    if (width == 0 || offset < innerBytes && offset + width > innerBytes
+                            || offset >= innerBytes && offset < innerBytes + innerSaveBytes) safe = false;
+                }
+            }
+            if (!safe) continue;
+            List<String> flagCode = lines.subList(function.start + 1, function.end - 1).stream()
+                .map(s -> s.split(";", 2)[0].strip()).filter(s -> !s.isEmpty()).toList();
+            for (int i = 0; i < flagCode.size() && safe; i++)
+                if (flagCode.get(i).matches("add xsp, -?\\d+")) safe = stackFlagsDeadAfter(flagCode, i);
+            if (!safe) continue;
+            List<String> mergedSaved = new ArrayList<>(outerSaved);
+            for (String reg : innerSaved) {
+                if (reg.equals("xwa") || reg.equals("xhl")) continue; // void ABI scratch
+                Map<String, Integer> aliases = registerLanes(reg);
+                int found = -1;
+                for (int i = 0; i < mergedSaved.size(); i++) if (aliases.containsKey(mergedSaved.get(i))) {
+                    if (found >= 0) { safe = false; break; }
+                    found = i;
+                }
+                if (found < 0) mergedSaved.add(reg); else mergedSaved.set(found, reg);
+            }
+            if (!safe || outerSaved.stream().anyMatch(r -> contextRegisterBytes(r) == 0)) continue;
+            int growth = mergedSaved.stream().mapToInt(AsmOptimizer::contextRegisterBytes).sum()
+                - outerSaved.stream().mapToInt(AsmOptimizer::contextRegisterBytes).sum();
+            List<String> result = new ArrayList<>(lines.subList(0, function.start + 2));
+            for (int i = function.start + 2; i < outer; i++) if (!lines.get(i).startsWith("\tpush ")) result.add(lines.get(i));
+            for (String reg : mergedSaved) result.add("\tpush " + reg);
+            int mergedFrame = outerBytes + innerBytes;
+            result.add("\tadd xsp, -" + mergedFrame + "\t; frame: " + mergedFrame + " bytes");
+            for (int i = outer + 1; i < first; i++) {
+                String line = shiftContextSlots(lines.get(i), outerBytes, growth);
+                result.add(shiftContextSlots(line, 0, innerBytes));
+            }
+            for (int i = inner + 1; i < release; i++) {
+                String line = shiftContextSlots(lines.get(i), innerBytes + innerSaveBytes + outerBytes, growth);
+                result.add(shiftContextSlots(line, innerBytes + innerSaveBytes, -innerSaveBytes));
+            }
+            result.addAll(lines.subList(end + 1, outerRelease));
+            result.add("\tadd xsp, " + mergedFrame + "\t; free frame");
+            for (int i = mergedSaved.size() - 1; i >= 0; i--) result.add("\tpop " + mergedSaved.get(i));
+            result.addAll(lines.subList(tail, lines.size()));
+            return mergeTerminalLoopContext(result);
+        }
+        return new ArrayList<>(lines);
+    }
+
+    private static String shiftContextSlots(String line, int threshold, int adjustment) {
+        Matcher refs = Pattern.compile("\\(xsp\\+(\\d+)\\)").matcher(line);
+        StringBuilder patched = new StringBuilder();
+        while (refs.find()) {
+            int offset = Integer.parseInt(refs.group(1));
+            refs.appendReplacement(patched, "(xsp+" + (offset >= threshold ? offset + adjustment : offset) + ")");
+        }
+        refs.appendTail(patched);
+        return patched.toString();
+    }
+
     /** Drop allocator-context saves of registers dead after the context in the
      * enclosing function, shifting the context's enclosing-frame accesses.
      * RET reads every register (except XWA/XHL of void functions); RETI, unknown
@@ -322,7 +493,7 @@ public class AsmOptimizer {
     private static Map<String, Integer> registerLanes(String reg) {
         Map<String, Integer> lanes = new HashMap<>();
         lanes.put(reg, -1);
-        Matcher bank = Pattern.compile("x(wa|bc|de|hl)([12])").matcher(reg);
+        Matcher bank = Pattern.compile("x(wa|bc|de|hl)([123])").matcher(reg);
         if (bank.matches()) {
             String pair = bank.group(1), n = bank.group(2);
             lanes.put("r" + pair + n, 0xffff);
@@ -496,7 +667,7 @@ public class AsmOptimizer {
             List<String> body = code.subList(frameLine + 1, end);
             Set<String> unused = new LinkedHashSet<>();
             for (String reg : saved) {
-                if (!reg.matches("x(?:wa|bc|de|hl)[12]")) continue;
+                if (!reg.matches("x(?:wa|bc|de|hl)[123]")) continue;
                 String pair = reg.substring(1, 3), bank = reg.substring(3);
                 Pattern alias = Pattern.compile("\\b(?:" + reg + "|[rq]" + pair + bank + "|[rq][" + pair + "]" + bank + ")\\b");
                 if (body.stream().noneMatch(l -> alias.matcher(l).find())) unused.add(reg);
@@ -608,7 +779,7 @@ public class AsmOptimizer {
             Map<Integer, Integer> depths = contextDepths(code, frameLine + 1, end, module);
             if (depths == null) continue;
             List<String> free = new ArrayList<>();
-            for (String bank : List.of("xwa2", "xbc2", "xhl2", "xde2", "xwa1", "xbc1", "xhl1", "xde1")) {
+            for (String bank : BankRegisterConfig.extend(List.of("xwa2", "xbc2", "xhl2", "xde2", "xwa1", "xbc1", "xhl1", "xde1"))) {
                 String pair = bank.substring(1, 3), number = bank.substring(3);
                 Pattern mention = Pattern.compile("(?<![\\w.$])(?:" + bank + "|[rq]" + pair + number
                         + "|[rq][" + pair + "]" + number + ")(?![\\w.$])");
@@ -697,9 +868,9 @@ public class AsmOptimizer {
     }
 
     private static int contextRegisterBytes(String reg) {
-        if (reg.matches("x(?:wa|bc|de|hl)[12]?|x(?:ix|iy|iz)")) return 4;
-        if (reg.matches("(?:wa|bc|de|hl|ix|iy|iz)|[rq](?:wa|bc|de|hl)[12]")) return 2;
-        if (reg.matches("[wabcdehl]|[rq][wabcdehl][12]")) return 1;
+        if (reg.matches("x(?:wa|bc|de|hl)[123]?|x(?:ix|iy|iz)")) return 4;
+        if (reg.matches("(?:wa|bc|de|hl|ix|iy|iz)|[rq](?:wa|bc|de|hl)[123]")) return 2;
+        if (reg.matches("[wabcdehl]|[rq][wabcdehl][123]|i[xyz][hl]")) return 1;
         return 0;
     }
 
@@ -800,6 +971,12 @@ public class AsmOptimizer {
                 continue;
             }
             if (instruction.startsWith("bit ")) flags &= ~2;
+            // Shifts overwrite C/Z/S/V. H/N need not be assumed overwritten:
+            // carry/condition consumers below still check the surviving mask.
+            if (instruction.matches("(?:sla|sll|sra|srl) (?:[1-9]|1[0-6]), \\w+")) {
+                work.add(new State(i + 1, flags & ~15));
+                continue;
+            }
             Matcher branch = Pattern.compile("(?:jr|jrl) (?:(\\w+),\\s*)?(\\.[\\w.$]+)").matcher(instruction);
             if (branch.matches()) {
                 Integer target = null;
@@ -1435,7 +1612,7 @@ public class AsmOptimizer {
     // is word or dword width, where the sim decodes logical R,(mem) forms.
     // =========================================================================
     private static final Pattern BYTE_REG =
-        Pattern.compile("^[a-l]\\d?$", Pattern.CASE_INSENSITIVE);
+        Pattern.compile("^(?:[a-l]\\d?|i[xyz][hl])$", Pattern.CASE_INSENSITIVE);
 
     static boolean isWordOrDwordReg(String reg) {
         return !BYTE_REG.matcher(reg).matches();
@@ -1900,31 +2077,105 @@ public class AsmOptimizer {
     // add R, N  →  inc N, R   (N = 1..8, affected flags dead after)
     // sub R, N  →  dec N, R   (N = 1..8, affected flags dead after)
     //
-    // TLCS-900 register INC/DEC preserve flags; ADD/SUB set them.
+    // Word/dword INC/DEC preserve flags; byte forms preserve carry only.
     // Require a complete flag overwrite before any consumer, not just dead carry.
     // =========================================================================
-    static List<String> foldAddSubToIncDec(List<String> lines) {
-        Pattern pAdd = Pattern.compile(
-            "^(\\s+)(add|sub)\\s+(x?[a-z][a-z0-9]*),\\s*([1-8])\\s*(?:;.*)?$",
-            Pattern.CASE_INSENSITIVE);
-        Pattern pLabel = Pattern.compile("^[.\\w].*:.*$");
+    /** Combine adjacent immediate arithmetic/bitwise operations when flags are dead.
+     * Stack epilogues use the allocator's return-flags ABI analysis; ordinary
+     * registers require an explicit flag overwrite before a return/barrier.
+     */
+    static List<String> mergeConsecutiveAdds(List<String> lines) {
+        return mergeConsecutiveImmediateOps(lines, true);
+    }
 
+    static List<String> mergeConsecutiveImmediateOps(List<String> lines) {
+        return mergeConsecutiveImmediateOps(lines, false);
+    }
+
+    private static List<String> mergeConsecutiveImmediateOps(List<String> lines, boolean addsOnly) {
+        var out = new ArrayList<>(lines);
+        Pattern labels = Pattern.compile("^[.\\w].*:.*$");
+        for (int i = 0; i + 1 < out.size(); i++) {
+            var first = AsmPatterns.parse(out.get(i));
+            var second = AsmPatterns.parse(out.get(i + 1));
+            String reg = first.left();
+            int bits = reg.equals("xsp") ? 32 : AsmPatterns.width(reg);
+            boolean arithmetic = first.op().matches("add|sub") && second.op().matches("add|sub");
+            boolean bitwise = first.op().matches("and|or|xor") && first.op().equals(second.op());
+            if (addsOnly ? !first.op().equals("add") || !second.op().equals("add") : !arithmetic && !bitwise) continue;
+            if (!reg.equals(second.left()) || bits == 0 || reg.matches("i[xyz][hl]")) continue;
+            var a = parseAsmImmediate(first.right());
+            var b = parseAsmImmediate(second.right());
+            if (a.isEmpty() || b.isEmpty()) continue;
+            long mask = (1L << bits) - 1, min = -(1L << (bits - 1));
+            if (a.getAsLong() < min || a.getAsLong() > mask
+                    || b.getAsLong() < min || b.getAsLong() > mask) continue;
+            boolean safe = flagsAreDeadAfterLine(out, i + 1, labels);
+            if (!safe && reg.equals("xsp") && arithmetic) {
+                List<String> code = out.subList(i + 1, out.size()).stream()
+                    .map(s -> s.split(";", 2)[0].strip()).filter(s -> !s.isEmpty()).toList();
+                safe = stackFlagsDeadAfter(code, 0);
+            }
+            if (!safe) continue;
+            String op = first.op();
+            long sum;
+            if (arithmetic) {
+                long delta = (first.op().equals("sub") ? -a.getAsLong() : a.getAsLong())
+                    + (second.op().equals("sub") ? -b.getAsLong() : b.getAsLong());
+                // Keep SUB/SUB as SUB; normalize mixed arithmetic to ADD.
+                op = first.op().equals("sub") && second.op().equals("sub") ? "sub" : "add";
+                sum = (op.equals("sub") ? -delta : delta) & mask;
+            } else {
+                sum = switch (op) {
+                    case "and" -> a.getAsLong() & b.getAsLong();
+                    case "or" -> a.getAsLong() | b.getAsLong();
+                    case "xor" -> a.getAsLong() ^ b.getAsLong();
+                    default -> throw new AssertionError(op);
+                };
+                sum &= mask;
+            }
+            if (sum > mask / 2) sum -= 1L << bits;
+            String merged = AsmPatterns.emit(out.get(i), op + " " + reg + ", " + sum);
+            int comment = out.get(i + 1).indexOf(';');
+            if (comment >= 0) merged += " ; " + out.get(i + 1).substring(comment + 1).strip();
+            out.set(i, merged);
+            out.remove(i + 1);
+            i--; // Also collapse chains of three or more operations.
+        }
+        return out;
+    }
+
+    static List<String> foldAddSubToIncDec(List<String> lines) {
+        return foldAddSubToIncDec(lines, true);
+    }
+
+    private static List<String> foldAddSubToIncDec(List<String> lines, boolean expanded) {
+        Pattern pLabel = Pattern.compile("^[.\\w].*:.*$");
         List<String> out = new ArrayList<>(lines);
         for (int i = 0; i < out.size(); i++) {
             String line = out.get(i);
             if (line == null) continue;
-            Matcher m = pAdd.matcher(line);
-            if (!m.matches()) continue;
-            String indent = m.group(1);
-            String op     = m.group(2).toLowerCase(Locale.ROOT);
-            String reg    = m.group(3).toLowerCase(Locale.ROOT);
-            int    n      = Integer.parseInt(m.group(4));
-
+            var instruction = AsmPatterns.parse(line);
+            // Preserve early canonical forms consumed by exact structural
+            // specialization gates. Expanded signed/hex selection runs late.
+            if (!expanded && !instruction.right().matches("[1-8]")) continue;
+            String reg = instruction.left();
+            int bits = reg.equals("xsp") ? 32 : AsmPatterns.width(reg);
+            // Ordinary encodings only; do not infer width from arbitrary names.
+            if (!instruction.op().matches("add|sub") || bits == 0
+                    || reg.matches("i[xyz][hl]")) continue;
+            OptionalLong immediate = parseAsmImmediate(instruction.right());
+            if (immediate.isEmpty()) continue;
+            long mask = (1L << bits) - 1;
+            long value = immediate.getAsLong();
+            // Reject out-of-width literals instead of repairing invalid assembly.
+            if (value < -(1L << (bits - 1)) || value > mask) continue;
+            long delta = (instruction.op().equals("sub") ? -value : value) & mask;
+            if (delta >= (1L << (bits - 1))) delta -= 1L << bits;
+            if (delta == 0 || delta < -8 || delta > 8) continue;
             // Check affected flags dead after this instruction
             if (!flagsAreDeadAfterLine(out, i, pLabel)) continue;
-
-            String mnem = op.equals("add") ? "inc" : "dec";
-            out.set(i, indent + mnem + " " + n + ", " + reg);
+            out.set(i, AsmPatterns.emit(line, (delta > 0 ? "inc" : "dec") + " " + Math.abs(delta) + ", " + reg));
         }
         return out;
     }

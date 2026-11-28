@@ -90,7 +90,9 @@ public final class AsmOptimizerShiftMaskTest {
         sprite.addAll(List.of("\tld a, (xsp+32)", "\textz wa", "\tsla 7, wa", "\tsla 1, wa",
             "\tld (xsp+12), wa", "\tld a, (xsp+30)", "\textz wa", "\tor wa, (xsp+12)", "\tld (xhl), wa", "\tret"));
         var result = AsmOptimizer.runPasses(sprite, false);
-        require(result.contains("\tsla 8, wa") && !result.contains("\tsla 7, wa"), "whole pipeline merges portable-C writer pattern");
+        require(result.contains("\tld w, (xsp+32)") && !result.contains("\tsla 7, wa")
+            && !result.contains("\tsla 1, wa") && !result.contains("\tsla 8, wa"),
+            "whole pipeline merges shifts then selects high-byte load");
     }
     private static void rightLeftChecks() {
         Random random = new Random(901);
