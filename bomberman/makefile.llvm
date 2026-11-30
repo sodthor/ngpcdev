@@ -1,9 +1,61 @@
 .SUFFIXES: .c .asm .ll
-NAME = BOMBERMAN
+NAME = BOMBERMAN_LLVM
 
 # LLVM C compiler — works with clang-18 and clang-22. Override: make -f makefile.llvm CC=clang-22
 CC = clang-22
-OPT ?= -O3
+OPT ?= -O1
+# Backend options: override individually with OPTION=true or OPTION=false.
+# Bank 3 and losing address-recurrence experiments remain off by default.
+USE_BANK3 ?= false
+TRUST_BIOS_WRAPPERS ?= true
+COMPARISON_CONJUNCTIONS ?= true
+NARROW_INTEGER_EXPRESSIONS ?= true
+NARROW_RANGE_COMPARISONS ?= false
+PACKED_BYTE_EXPRESSIONS ?= true
+AVAILABLE_POINTER_RELOADS ?= true
+BYTE_HOME_PACKING ?= true
+POINTER_REGIONS ?= true
+LOOP_ADDRESS_RECURRENCES ?= false
+OLD_INDEX_BACKEDGES ?= false
+LIVE_DERIVED_POINTERS ?= false
+SMALL_BLOCK_COPIES ?= true
+WORD_BLOCK_COPIES ?= true
+AVAILABLE_STACK_RELOADS ?= true
+SYMBOL_BASE_STORES ?= true
+DERIVED_POINTER_LIFETIMES ?= true
+PACKED_BYTE_CLEANUP ?= true
+MERGE_LOOP_CONTEXT ?= true
+SHARE_OCCUPIED_BANKS ?= true
+COALESCE_PHI_BANKS ?= true
+ALLOCATE_PHI_BANKS ?= true
+LOOP_PHI_BANKS ?= true
+COALESCE_PHI_SPILLS ?= true
+COST_GATE_ADDRESS_RECURRENCES ?= true
+BACKEND_JAVA_FLAGS = -Dngpc.useBank3=$(USE_BANK3) \
+	-Dngpc.trustBiosWrappers=$(TRUST_BIOS_WRAPPERS) \
+	-Dngpc.comparisonConjunctions=$(COMPARISON_CONJUNCTIONS) \
+	-Dngpc.narrowIntegerExpressions=$(NARROW_INTEGER_EXPRESSIONS) \
+	-Dngpc.narrowRangeComparisons=$(NARROW_RANGE_COMPARISONS) \
+	-Dngpc.packedByteExpressions=$(PACKED_BYTE_EXPRESSIONS) \
+	-Dngpc.availablePointerReloads=$(AVAILABLE_POINTER_RELOADS) \
+	-Dngpc.byteHomePacking=$(BYTE_HOME_PACKING) \
+	-Dngpc.pointerRegions=$(POINTER_REGIONS) \
+	-Dngpc.loopAddressRecurrences=$(LOOP_ADDRESS_RECURRENCES) \
+	-Dngpc.oldIndexBackedges=$(OLD_INDEX_BACKEDGES) \
+	-Dngpc.liveDerivedPointers=$(LIVE_DERIVED_POINTERS) \
+	-Dngpc.smallBlockCopies=$(SMALL_BLOCK_COPIES) \
+	-Dngpc.wordBlockCopies=$(WORD_BLOCK_COPIES) \
+	-Dngpc.availableStackReloads=$(AVAILABLE_STACK_RELOADS) \
+	-Dngpc.symbolBaseStores=$(SYMBOL_BASE_STORES) \
+	-Dngpc.derivedPointerLifetimes=$(DERIVED_POINTER_LIFETIMES) \
+	-Dngpc.packedByteCleanup=$(PACKED_BYTE_CLEANUP) \
+	-Dngpc.mergeLoopContext=$(MERGE_LOOP_CONTEXT) \
+	-Dngpc.shareOccupiedBanks=$(SHARE_OCCUPIED_BANKS) \
+	-Dngpc.coalescePhiBanks=$(COALESCE_PHI_BANKS) \
+	-Dngpc.allocatePhiBanks=$(ALLOCATE_PHI_BANKS) \
+	-Dngpc.loopPhiBanks=$(LOOP_PHI_BANKS) \
+	-Dngpc.coalescePhiSpills=$(COALESCE_PHI_SPILLS) \
+	-Dngpc.costGateAddressRecurrences=$(COST_GATE_ADDRESS_RECURRENCES)
 
 all: ngpc.lcf $(NAME).ngp
 
@@ -18,18 +70,19 @@ LL = \
 	ngpc_linkkit/ngpc_linkkit.ll \
 	ngpc_linkkit/ngpc_linkkit_com.ll
 
-$(NAME).asm $(NAME).inc: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
-	java -cp ../transpiler Ir2Tlcs900 $(LL) -o $(NAME).asm --data-output $(NAME).inc
-	java -cp ../transpiler AsmOptimizer $(NAME).asm -v
 
-../transpiler/Ir2Tlcs900.class: ../transpiler/Ir2Tlcs900.java ../transpiler/AsmOptimizer.java ../transpiler/LoopRegisterAllocator.java ../transpiler/LoopRegisterAllocator.class
+$(NAME).asm $(NAME).inc &: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
+	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler Ir2Tlcs900 $(LL) --auto-register-allocation -o $(NAME).asm --data-output $(NAME).inc
+	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler AsmOptimizer $(NAME).asm -v --pre-opt-output $(NAME).preopt.asm
+
+../transpiler/Ir2Tlcs900.class: ../transpiler/Ir2Tlcs900.java ../transpiler/BankRegisterConfig.java ../transpiler/PhiSpillCoalescer.java ../transpiler/AsmOptimizer.java ../transpiler/AsmPatterns.java ../transpiler/LoopRegisterAllocator.java ../transpiler/LoopRegisterAllocator.class
 	cd ../transpiler && javac Ir2Tlcs900.java
 
 ../transpiler/LoopRegisterAllocator.class: ../transpiler/LoopRegisterAllocator.java ../transpiler/Ir2Tlcs900.java
 	cd ../transpiler && javac Ir2Tlcs900.java LoopRegisterAllocator.java
 
-../transpiler/AsmOptimizer.class: ../transpiler/AsmOptimizer.java
-	cd ../transpiler && javac AsmOptimizer.java
+../transpiler/AsmOptimizer.class: ../transpiler/AsmOptimizer.java ../transpiler/BankRegisterConfig.java ../transpiler/AsmPatterns.java ../transpiler/AsmOptimizerQAllocation.java ../transpiler/AsmOptimizerBytePacking.java ../transpiler/AsmOptimizerPointerRegions.java ../transpiler/AsmOptimizerBooleanBranches.java ../transpiler/AsmOptimizerAddressReuse.java
+	cd ../transpiler && javac AsmOptimizer.java AsmPatterns.java
 
 $(NAME).ngp: $(NAME).asm ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
 	@while :; do \
