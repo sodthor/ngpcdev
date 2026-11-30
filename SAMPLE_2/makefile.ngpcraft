@@ -1,0 +1,25 @@
+# Separate experimental NgpCraft build; run under WSL/Linux with GNU make.
+# No LLVM/CC900 artifacts are overwritten.
+NAME = SAMPLE_NGPCRAFT
+TOOLCHAIN ?= ../../ngpcraft-toolchain
+PYTHON ?= python3
+JOBS ?= 3
+BUILD_DIR ?= build/ngpcraft-sample
+PROJECT = $(abspath $(BUILD_DIR))
+ROM = $(PROJECT)/bin/$(NAME).ngc
+SOURCES = main.c library.c memcpy.c levels.c
+HEADERS = $(wildcard *.h)
+
+.PHONY: all build clean
+.DEFAULT_GOAL := all
+all: build
+
+# Compile the SAME C files/headers as makefile and makefile.llvm, with no copies.
+# The adapter uses NgpCraft's compiler/assembler/linker APIs because its CLI
+# cannot select this makefile instead of the existing CC900 makefile.
+build: $(SOURCES) $(HEADERS) makefile.ngpcraft build_ngpcraft.py
+	PYTHONHASHSEED=0 $(PYTHON) "$(CURDIR)/build_ngpcraft.py" --toolchain "$(abspath $(TOOLCHAIN))" --output-dir "$(PROJECT)" --name "$(NAME)" --jobs $(JOBS)
+
+clean:
+	test "$(PROJECT)" != / && test "$(PROJECT)" != "$(CURDIR)"
+	rm -f "$(ROM)" "$(PROJECT)/bin/$(NAME).ngdbg"
