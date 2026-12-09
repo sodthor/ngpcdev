@@ -3,7 +3,7 @@ NAME = MODE7_LLVM
 
 # LLVM C compiler — works with clang-18 and clang-22. Override: make -f makefile.llvm CC=clang-22
 CC = clang-22
-OPT ?= -O1
+OPT ?= -O3
 # Backend options: override individually with OPTION=true or OPTION=false.
 # Bank 3 and losing address-recurrence experiments remain off by default.
 USE_BANK3 ?= false
@@ -56,20 +56,14 @@ BACKEND_JAVA_FLAGS = -Dngpc.useBank3=$(USE_BANK3) \
 	-Dngpc.loopPhiBanks=$(LOOP_PHI_BANKS) \
 	-Dngpc.coalescePhiSpills=$(COALESCE_PHI_SPILLS) \
 	-Dngpc.costGateAddressRecurrences=$(COST_GATE_ADDRESS_RECURRENCES)
-# Fail-closed allocated-renderer specialization. Disable for A/B builds with =0.
-MODE7_GROUP_BOUNDS ?= 1
 
 all: ngpc.lcf $(NAME).ngp
 
 LL = main.ll music.ll library.ll
 
-$(NAME).asm $(NAME).inc: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class ../transpiler/Mode7GroupBounds.class ../transpiler/fixtures/mode7_update_allocated.asm
+$(NAME).asm $(NAME).inc: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
 	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler Ir2Tlcs900 $(LL) --auto-register-allocation -o $(NAME).asm --data-output $(NAME).inc
 	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler AsmOptimizer $(NAME).asm -v --pre-opt-output $(NAME).preopt.asm
-	@if [ "$(MODE7_GROUP_BOUNDS)" = 1 ]; then java -cp ../transpiler Mode7GroupBounds $(NAME).asm; fi
-
-../transpiler/Mode7GroupBounds.class: ../transpiler/Mode7GroupBounds.java
-	cd ../transpiler && javac Mode7GroupBounds.java
 
 ../transpiler/Ir2Tlcs900.class: ../transpiler/Ir2Tlcs900.java ../transpiler/BankRegisterConfig.java ../transpiler/PhiSpillCoalescer.java ../transpiler/AsmOptimizer.java ../transpiler/AsmPatterns.java ../transpiler/LoopRegisterAllocator.java ../transpiler/LoopRegisterAllocator.class
 	cd ../transpiler && javac Ir2Tlcs900.java
@@ -98,13 +92,13 @@ $(LL): makefile.llvm .llvm-flags
 llvm-force:
 
 .llvm-flags: llvm-force
-	@printf '%s\n' '$(CC) $(OPT) group-bounds=$(MODE7_GROUP_BOUNDS) $(BACKEND_JAVA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(CC) $(OPT) group-bounds=$(MODE7_GROUP_BOUNDS) $(BACKEND_JAVA_FLAGS)' > $@
+	@printf '%s\n' '$(CC) $(OPT) $(BACKEND_JAVA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(CC) $(OPT) $(BACKEND_JAVA_FLAGS)' > $@
 
 bench: $(NAME).ngp
 	cd ../transpiler && java -cp . sim.mode7.Mode7MotionBench ../mode7/$(NAME).ngp ../mode7/$(NAME).map --verify
 
-.PHONY: validate-group-bounds
-validate-group-bounds:
+.PHONY: validate
+validate:
 	cd ../transpiler && javac JavaRomValidation.java
 	java -cp ../transpiler JavaRomValidation mode7 --cc=$(CC) --opt=$(OPT)
 

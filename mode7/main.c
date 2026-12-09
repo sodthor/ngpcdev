@@ -63,42 +63,49 @@ u16 teta;
 s32 worldX;
 s32 worldY;
 
-u8* track;
+u16* track;
+
+#define FMASK16 0xfe000000u
 
 #ifdef NGPCRAFT
-/* Separate the 32-bit address calculation from byte indexing. */
-__inline u16 mode7TrackColor(s32 x, s32 y)
+/* Separate the 32-bit address calculation from word indexing. */
+__inline u16 mode7TrackColor(u32 x, u32 y)
 {
-	u32 offset = (u32)(x >> FSHIFT) + (u32)((y & FMASK_INV) << TF_SHIFT);
-	u8 *pixel = track + offset;
+	u32 offset = (x >> 16) + ((y & 0x01ff0000u) >> 7);
+	u16 *pixel = track + offset;
 	return *pixel;
 }
-#define MODE7_TRACK_COLOR(x, y) mode7TrackColor(x, y)
+#define MODE7_TRACK_COLOR(x, y) mode7TrackColor((u32)(x), (u32)(y))
 #else
-#define MODE7_TRACK_COLOR(x, y) track[((x) >> FSHIFT) + (((y) & FMASK_INV) << TF_SHIFT)]
+#define MODE7_TRACK_COLOR(x, y) t[((u32)(x) >> 16) + (((u32)(y) & 0x01ff0000u) >> 7)]
 #endif
 
-#define PIXEL \
-	if ((aX | aY) & FMASK)\
-		acc |= 3;\
-	else {\
-		color = MODE7_TRACK_COLOR(aX, aY);\
-		if (color & 4)\
-			acc |= (u32)(color - 3) << 16;\
-		else\
-			acc |= color;\
-	}\
-	aX+=dX;\
-	aY+=dY;
+#define PIXEL_FIRST \
+	if (((u32)aX | (u32)aY) & FMASK16)\
+		acc = 3;\
+	else\
+		acc = MODE7_TRACK_COLOR(aX, aY);\
+	aX += dX;\
+	aY += dY;
 
 #ifdef NGPCRAFT
-#define PIXEL_SHIFT \
-	PIXEL\
-	acc = acc << 2;
+#define PIXEL_NEXT \
+	acc = acc << 2;\
+	if (((u32)aX | (u32)aY) & FMASK16)\
+		acc |= 3;\
+	else\
+		acc |= MODE7_TRACK_COLOR(aX, aY);\
+	aX += dX;\
+	aY += dY;
 #else
-#define PIXEL_SHIFT \
-	PIXEL\
-	acc <<= 2;
+#define PIXEL_NEXT \
+	acc <<= 2;\
+	if (((u32)aX | (u32)aY) & FMASK16)\
+		acc |= 3;\
+	else\
+		acc |= MODE7_TRACK_COLOR(aX, aY);\
+	aX += dX;\
+	aY += dY;
 #endif
 
 #ifdef NGPCRAFT
@@ -111,6 +118,45 @@ s32 mode7Divide(s32 value, s16 divisor)
 #define MODE7_DIVIDE(value, divisor) mode7Divide(value, (s16)(divisor))
 #else
 #define MODE7_DIVIDE(value, divisor) ((value) / (divisor))
+#endif
+
+#ifdef CLANG
+#define MODE7_NOINLINE __attribute__((noinline))
+#else
+#define MODE7_NOINLINE
+#endif
+
+MODE7_NOINLINE void fillScanlineOOB(u16 *ty)
+{
+	u16 x;
+	for (x = 0; x < 16; ++x, ty += 8)
+	{
+		*ty = 0xFFFF;
+		*(ty + DY) = 0;
+	}
+}
+
+#ifdef CLANG
+MODE7_NOINLINE void renderScanlineFast(u8 *tb, u32 aX, u32 aY, u32 dX, u32 dY)
+{
+	u16 x;
+	for (x = 0; x < 16; ++x, tb += 16)
+	{
+		u32 acc;
+		acc = *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		tb[1] = (u8)acc;
+		tb[2049] = (u8)(acc >> 8);
+		acc = *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		tb[0] = (u8)acc;
+		tb[2048] = (u8)(acc >> 8);
+	}
+}
 #endif
 
 void update()
@@ -132,13 +178,18 @@ void update()
 	s32 fn2Y = (far2Y - near2Y) << 6;
 
 	s32 startX, startY, dX, dY, aX, aY;
-	u16 x, y, color;
+	u16 x, y;
 #ifdef NGPCRAFT
 	u32 acc; /* NgpCraft compound shifts require a virtual-register local. */
-	u16 *ty;
+	u8 *tb;
 #else
-	register u32 acc;	/* low16 = tile0, high16 = tile1 */
-	register u16 *ty;
+	register u32 acc;	/* low8 = 4px tile0, high8 = 4px tile1 */
+	register u8 *tb;
+	const u16 *t = track;
+#endif
+#ifdef CLANG
+	u32 tAddr = (u32)t;
+	u8 alignedTrack = ((tAddr & 0x3FFu) == 0);
 #endif
 
 	for (y = 1; y < 64; ++y)
@@ -147,23 +198,46 @@ void update()
 		startY = MODE7_DIVIDE(fn1Y, y) + near1Y;
 		dX = MODE7_DIVIDE(fn2X, y) + near2X - startX;
 		dY = MODE7_DIVIDE(fn2Y, y) + near2Y - startY;
-		ty = TILE_RAM + ((y >> 3) << 7) + (y & 7) + 8;
+		tb = (u8 *)(TILE_RAM + ((y >> 3) << 7) + (y & 7) + 8);
 
 		aX = startX << 7;
 		aY = startY << 7;
-		for (x = 0; x < 16; ++x, ty += 8)
 		{
-			acc = 0;
-			PIXEL_SHIFT
-			PIXEL_SHIFT
-			PIXEL_SHIFT
-			PIXEL_SHIFT
-			PIXEL_SHIFT
-			PIXEL_SHIFT
-			PIXEL_SHIFT
-			PIXEL
-			*ty = (u16)acc;
-			*(ty + DY) = (u16)(acc >> 16);
+			s32 eX = aX + (dX << 7) - dX;
+			s32 eY = aY + (dY << 7) - dY;
+#ifdef CLANG
+			if (alignedTrack && (((u32)aX | (u32)aY | (u32)eX | (u32)eY) & FMASK) == 0
+				&& (u32)(dX + 0x00800000) <= 0x01000000u
+				&& (u32)(dY + 0x00800000) <= 0x01000000u)
+			{
+				renderScanlineFast(tb, (u32)aX << 8, ((u32)aY << 2) + tAddr, (u32)dX << 8, (u32)dY << 2);
+				continue;
+			}
+#endif
+			if (((aX < 0 && eX < 0) || (aX >= 0x20000 && eX >= 0x20000)
+				|| (aY < 0 && eY < 0) || (aY >= 0x20000 && eY >= 0x20000))
+				&& (u32)(dX + 0x00800000) <= 0x01000000u
+				&& (u32)(dY + 0x00800000) <= 0x01000000u)
+			{
+				fillScanlineOOB((u16 *)tb);
+				continue;
+			}
+		}
+		aX <<= 8; aY <<= 8; dX <<= 8; dY <<= 8;
+		for (x = 0; x < 16; ++x, tb += 16)
+		{
+			PIXEL_FIRST
+			PIXEL_NEXT
+			PIXEL_NEXT
+			PIXEL_NEXT
+			tb[1] = (u8)acc;
+			tb[2049] = (u8)(acc >> 8);
+			PIXEL_FIRST
+			PIXEL_NEXT
+			PIXEL_NEXT
+			PIXEL_NEXT
+			tb[0] = (u8)acc;
+			tb[2048] = (u8)(acc >> 8);
 		}
 	}
 }
@@ -299,7 +373,7 @@ void main()
 
 	skyX = 0;
 
-	track = (u8*) TRACK_DATA;
+	track = (u16*) TRACK_DATA;
 
 	InitNGPC();
 
