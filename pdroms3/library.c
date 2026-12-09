@@ -366,19 +366,9 @@ void PrintString(u8 Plane, u8 Palette, u8 XPos, u8 YPos, const char * theString)
 //      XPos - X Position (0 to 255)
 //      YPos - Y Position (0 to 255)
 //////////////////////////////////////////////////////////////////////////////
-void SetSprite(u8 SpriteNo, u16 TileNo, u8 XPos, u8 YPos, u8 PaletteNo, u8 Ctrl)
-{
-   u16 *theSprite = (u16*)SPRITE_RAM;
-   u8  *theSpriteCol = SPRITE_COLOUR;
-
-   theSprite += (SpriteNo<<1);
-   theSpriteCol += SpriteNo;
-
-   *(theSprite++) = (((u16)Ctrl)<<8)|TileNo;
-   *(theSprite++) = (((u16)YPos)<<8)|XPos;
-
-   *theSpriteCol = PaletteNo;
-}
+#ifndef SET_SPRITE_INLINE
+SET_SPRITE_CODE
+#endif
 
 //////////////////////////////////////////////////////////////////////////////
 // SetSpritePosition
@@ -398,7 +388,7 @@ void SetSpritePosition(u8 SpriteNo, u8 XPos, u8 YPos)
 }
 
 #define RAND_MAX 32767
-volatile u32 RAND_RandomData;
+u32 RAND_RandomData;
 
 //////////////////////////////////////////////////////////////////////////////
 // SeedRandom
@@ -418,15 +408,14 @@ void SeedRandom(void)
    GetRandom(100);
 }
 
-
-
+#ifdef CLANG
+s32 C9H_mul32(s32 Value1, s32 Value2);
+#define Multiply32bit C9H_mul32
+#else
 // helper function as there is no 32bit multiply natively supported by
 // the compiler :-0
 s32 Multiply32bit(s32 Value1, s32 Value2)
 {
-#ifdef CLANG
-   return (s32)((u32)Value1 * (u32)Value2);
-#else
    __ASM("  LD      XWA, (XSP+4)");
    __ASM("  LD      XBC, (XSP+8)");
    __ASM("  LD		HL,QWA");
@@ -438,10 +427,9 @@ s32 Multiply32bit(s32 Value1, s32 Value2)
    __ASM("  LD		HL,0");
    __ASM("  MUL		XWA,BC");
    __ASM("  ADD		XHL,XWA");
-
    return __XHL;
-#endif
 }
+#endif
 
 //////////////////////////////////////////////////////////////////////////////
 // GetRandom

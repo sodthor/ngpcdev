@@ -6,6 +6,7 @@
 #include "flash.h"
 #include "music.h"
 #include "img.h"
+#include "struct_padding.h"
 
 #include "font.h"
 #include "front0.h"
@@ -87,6 +88,9 @@ typedef struct
 	u8 x,y,life;
 	s8 dx,dy;
 	u8 power;
+#if NGPC_RECORD_PADDING(6) > 0
+	u8 padding[NGPC_RECORD_PADDING(6)];
+#endif
 } SHOOT;
 
 typedef struct
@@ -116,7 +120,17 @@ typedef struct
 	u16		idx;
 	u8		type;
 	u8		wait;
+#if NGPC_RECORD_PADDING(10) > 0
+	u8 padding[NGPC_RECORD_PADDING(10)];
+#endif
 } ENEMY;
+
+#ifdef CLANG
+_Static_assert(sizeof(SHOOT) == 6 + NGPC_RECORD_PADDING(6), "SHOOT layout");
+_Static_assert(sizeof(ENEMY) == 10 + NGPC_RECORD_PADDING(10), "ENEMY layout");
+_Static_assert(__builtin_offsetof(ENEMY, idx) == 6, "ENEMY idx offset");
+_Static_assert(__builtin_offsetof(ENEMY, wait) == 9, "ENEMY wait offset");
+#endif
 
 u8		goback;
 ENTITY	player;
@@ -130,6 +144,13 @@ u8		nbb = 0;
 BONUS	bonus[4];
 u8		lastX,lastY,lastN;
 u8		boss;
+
+#ifdef SET_SPRITE_INLINE
+#ifndef CLANG
+__inline 
+#endif
+SET_SPRITE_CODE
+#endif
 
 void print(const char *s,u8 x,u8 y)
 {
@@ -806,22 +827,28 @@ void showSprites()
 	x = scr1_x;
 	for (i=0;i<nbe && boss==0;i++)
 	{
-		u8 xi = enmy[i].ent.x-8;
-		u8 yi = enmy[i].ent.y-8;
-		if ((xi+8>x)&&(xi<x+160))
+		/* Clip signed screen coordinates before converting to sprite bytes.
+		 * Y=248..255 represents -8..-1 while entering from the top.
+		 * Explicit arithmetic avoids compiler-dependent byte promotions. */
+		s16 xi = (s16)enmy[i].ent.x-8-(s16)x;
+		s16 yi = enmy[i].ent.y;
+		if (yi>=248)
+			yi-=256;
+		yi-=8;
+		if ((xi>-8)&&(xi<160))
 		{
-			if ((yi+8>0)&&(yi<152))
-				SetSprite(n++,t_enmy,(u8)(xi-x),yi,p_enmy+eImg[curEnmy].pi1[0],TOP_PRIO);
-			if ((yi+16>0)&&(yi+8<152))
-				SetSprite(n++,t_enmy+eImg[curEnmy].w,(u8)(xi-x),yi+8,p_enmy+eImg[curEnmy].pi1[eImg[curEnmy].w],TOP_PRIO);
+			if ((yi>-8)&&(yi<152))
+				SetSprite(n++,t_enmy,(u8)xi,(u8)yi,p_enmy+eImg[curEnmy].pi1[0],TOP_PRIO);
+			if ((yi>-16)&&(yi<144))
+				SetSprite(n++,t_enmy+eImg[curEnmy].w,(u8)xi,(u8)(yi+8),p_enmy+eImg[curEnmy].pi1[eImg[curEnmy].w],TOP_PRIO);
 		}
 		xi+=8;
-		if ((xi+8>x)&&(xi<x+160))
+		if ((xi>-8)&&(xi<160))
 		{
-			if ((yi+8>0)&&(yi<152))
-				SetSprite(n++,t_enmy+1,(u8)(xi-x),yi,p_enmy+eImg[curEnmy].pi1[1],TOP_PRIO);
-			if ((yi+16>0)&&(yi+8<152))
-				SetSprite(n++,t_enmy+1+eImg[curEnmy].w,(u8)(xi-x),yi+8,p_enmy+eImg[curEnmy].pi1[1+eImg[curEnmy].w],TOP_PRIO);
+			if ((yi>-8)&&(yi<152))
+				SetSprite(n++,t_enmy+1,(u8)xi,(u8)yi,p_enmy+eImg[curEnmy].pi1[1],TOP_PRIO);
+			if ((yi>-16)&&(yi<144))
+				SetSprite(n++,t_enmy+1+eImg[curEnmy].w,(u8)xi,(u8)(yi+8),p_enmy+eImg[curEnmy].pi1[1+eImg[curEnmy].w],TOP_PRIO);
 		}
 	}
 	if (boss)
