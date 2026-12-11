@@ -3,59 +3,11 @@ NAME = BOMBERMAN_LLVM
 
 # LLVM C compiler — works with clang-18 and clang-22. Override: make -f makefile.llvm CC=clang-22
 CC = clang-22
-OPT ?= -O1
-# Backend options: override individually with OPTION=true or OPTION=false.
-# Bank 3 and losing address-recurrence experiments remain off by default.
-USE_BANK3 ?= false
-TRUST_BIOS_WRAPPERS ?= true
-COMPARISON_CONJUNCTIONS ?= true
-NARROW_INTEGER_EXPRESSIONS ?= true
-NARROW_RANGE_COMPARISONS ?= false
-PACKED_BYTE_EXPRESSIONS ?= true
-AVAILABLE_POINTER_RELOADS ?= true
-BYTE_HOME_PACKING ?= true
-POINTER_REGIONS ?= true
-LOOP_ADDRESS_RECURRENCES ?= false
-OLD_INDEX_BACKEDGES ?= false
-LIVE_DERIVED_POINTERS ?= false
-SMALL_BLOCK_COPIES ?= true
-WORD_BLOCK_COPIES ?= true
-AVAILABLE_STACK_RELOADS ?= true
-SYMBOL_BASE_STORES ?= true
-DERIVED_POINTER_LIFETIMES ?= true
-PACKED_BYTE_CLEANUP ?= true
-MERGE_LOOP_CONTEXT ?= true
-SHARE_OCCUPIED_BANKS ?= true
-COALESCE_PHI_BANKS ?= true
-ALLOCATE_PHI_BANKS ?= true
-LOOP_PHI_BANKS ?= true
-COALESCE_PHI_SPILLS ?= true
-COST_GATE_ADDRESS_RECURRENCES ?= true
-BACKEND_JAVA_FLAGS = -Dngpc.useBank3=$(USE_BANK3) \
-	-Dngpc.trustBiosWrappers=$(TRUST_BIOS_WRAPPERS) \
-	-Dngpc.comparisonConjunctions=$(COMPARISON_CONJUNCTIONS) \
-	-Dngpc.narrowIntegerExpressions=$(NARROW_INTEGER_EXPRESSIONS) \
-	-Dngpc.narrowRangeComparisons=$(NARROW_RANGE_COMPARISONS) \
-	-Dngpc.packedByteExpressions=$(PACKED_BYTE_EXPRESSIONS) \
-	-Dngpc.availablePointerReloads=$(AVAILABLE_POINTER_RELOADS) \
-	-Dngpc.byteHomePacking=$(BYTE_HOME_PACKING) \
-	-Dngpc.pointerRegions=$(POINTER_REGIONS) \
-	-Dngpc.loopAddressRecurrences=$(LOOP_ADDRESS_RECURRENCES) \
-	-Dngpc.oldIndexBackedges=$(OLD_INDEX_BACKEDGES) \
-	-Dngpc.liveDerivedPointers=$(LIVE_DERIVED_POINTERS) \
-	-Dngpc.smallBlockCopies=$(SMALL_BLOCK_COPIES) \
-	-Dngpc.wordBlockCopies=$(WORD_BLOCK_COPIES) \
-	-Dngpc.availableStackReloads=$(AVAILABLE_STACK_RELOADS) \
-	-Dngpc.symbolBaseStores=$(SYMBOL_BASE_STORES) \
-	-Dngpc.derivedPointerLifetimes=$(DERIVED_POINTER_LIFETIMES) \
-	-Dngpc.packedByteCleanup=$(PACKED_BYTE_CLEANUP) \
-	-Dngpc.mergeLoopContext=$(MERGE_LOOP_CONTEXT) \
-	-Dngpc.shareOccupiedBanks=$(SHARE_OCCUPIED_BANKS) \
-	-Dngpc.coalescePhiBanks=$(COALESCE_PHI_BANKS) \
-	-Dngpc.allocatePhiBanks=$(ALLOCATE_PHI_BANKS) \
-	-Dngpc.loopPhiBanks=$(LOOP_PHI_BANKS) \
-	-Dngpc.coalescePhiSpills=$(COALESCE_PHI_SPILLS) \
-	-Dngpc.costGateAddressRecurrences=$(COST_GATE_ADDRESS_RECURRENCES)
+OPT ?= -O3 -DSET_SPRITE_INLINE
+# Backend optimizations are selected by the defaults of the Java backend (docs/BACKEND_OPTIONS.md).
+# To deviate, pass -Dngpc.<property>=<value> flags to both Java stages, for example:
+#   make -f makefile.llvm BACKEND_JAVA_FLAGS=-Dngpc.useBank3=true
+BACKEND_JAVA_FLAGS ?=
 
 all: ngpc.lcf $(NAME).ngp
 
@@ -70,10 +22,9 @@ LL = \
 	ngpc_linkkit/ngpc_linkkit.ll \
 	ngpc_linkkit/ngpc_linkkit_com.ll
 
-
-$(NAME).asm $(NAME).inc &: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
+$(NAME).asm $(NAME).inc: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
 	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler Ir2Tlcs900 $(LL) --auto-register-allocation -o $(NAME).asm --data-output $(NAME).inc
-	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler AsmOptimizer $(NAME).asm -v --pre-opt-output $(NAME).preopt.asm
+	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler AsmOptimizer $(NAME).asm -v --strip-comments --pre-opt-output $(NAME).preopt.asm
 
 ../transpiler/Ir2Tlcs900.class: ../transpiler/Ir2Tlcs900.java ../transpiler/BankRegisterConfig.java ../transpiler/PhiSpillCoalescer.java ../transpiler/AsmOptimizer.java ../transpiler/AsmPatterns.java ../transpiler/LoopRegisterAllocator.java ../transpiler/LoopRegisterAllocator.class
 	cd ../transpiler && javac Ir2Tlcs900.java
@@ -84,6 +35,14 @@ $(NAME).asm $(NAME).inc &: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/As
 ../transpiler/AsmOptimizer.class: ../transpiler/AsmOptimizer.java ../transpiler/BankRegisterConfig.java ../transpiler/AsmPatterns.java ../transpiler/AsmOptimizerQAllocation.java ../transpiler/AsmOptimizerBytePacking.java ../transpiler/AsmOptimizerPointerRegions.java ../transpiler/AsmOptimizerBooleanBranches.java ../transpiler/AsmOptimizerAddressReuse.java
 	cd ../transpiler && javac AsmOptimizer.java AsmPatterns.java
 
+ASSEMBLER ?= java
+ASM_FLAGS ?= -U
+
+../transpiler/Tlcs900Assembler.class: ../transpiler/Tlcs900Assembler.java
+	cd ../transpiler && javac Tlcs900Assembler.java
+
+# ASSEMBLER=asl selects the original Wine pipeline (asl + p2bin + shorten-jumps loop).
+ifeq ($(ASSEMBLER),asl)
 $(NAME).ngp: $(NAME).asm ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
 	@while :; do \
 		wine ./build.bat $(NAME) > .jump-warnings.log 2>&1 || { cat .jump-warnings.log; exit 1; }; \
@@ -92,6 +51,10 @@ $(NAME).ngp: $(NAME).asm ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimiz
 		[ "$$changed" -eq 0 ] && break; \
 	done
 	@rm -f .jump-warnings.log
+else
+$(NAME).ngp $(NAME).map &: $(NAME).asm $(NAME).inc ../transpiler/Tlcs900Assembler.class
+	java -cp ../transpiler Tlcs900Assembler $(ASM_FLAGS) -i ../asm --update-asm $(NAME).asm
+endif
 
 .c.ll:
 	$(CC) --target=arm-none-eabi -S $(OPT) -emit-llvm -DCLANG -I. -Wall $< -o $@
@@ -102,7 +65,13 @@ $(LL): makefile.llvm .llvm-flags
 llvm-force:
 
 .llvm-flags: llvm-force
-	@printf '%s\n' '$(CC) $(OPT)' | cmp -s - $@ || printf '%s\n' '$(CC) $(OPT)' > $@
+	@printf '%s\n' '$(CC) $(OPT) $(BACKEND_JAVA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(CC) $(OPT) $(BACKEND_JAVA_FLAGS)' > $@
 
 clean:
-	rm -f *.ll ngpc_linkkit/*.ll $(NAME).asm $(NAME).inc $(NAME).p $(NAME).ngp ../transpiler/AsmOptimizer.class .llvm-flags
+	rm -f *.ll ngpc_linkkit/*.ll $(NAME).asm $(NAME).inc $(NAME).p $(NAME).ngp $(NAME).map ../transpiler/AsmOptimizer.class .llvm-flags
+
+# Real link functions on two simulated consoles with a deterministic BIOS COM service.
+.PHONY: test-link
+test-link: $(NAME).ngp
+	cd ../transpiler && javac sim/bomberman/BombermanLinkTest.java
+	java -cp ../transpiler sim.bomberman.BombermanLinkTest $(NAME).ngp $(NAME).map

@@ -365,16 +365,9 @@ void PrintString(u8 Plane, u8 Palette, u8 XPos, u8 YPos, const char * theString)
 //      XPos - X Position (0 to 255)
 //      YPos - Y Position (0 to 255)
 //////////////////////////////////////////////////////////////////////////////
-void SetSprite(u16 SpriteNo, u16 TileNo, u16 XPos, u16 YPos, u8 PaletteNo, u16 Ctrl)
-{
-   u16 *theSprite = ((u16*) SPRITE_RAM) + (SpriteNo<<1);
-   u8  *theSpriteCol = SPRITE_COLOUR + SpriteNo;
-
-   *(theSprite++) = (Ctrl<<8)|TileNo;
-   *theSprite = (YPos<<8)|XPos;
-
-   *theSpriteCol = PaletteNo;
-}
+#ifndef SET_SPRITE_INLINE
+SET_SPRITE_CODE
+#endif
 
 //////////////////////////////////////////////////////////////////////////////
 // SetSpritePosition
@@ -384,10 +377,10 @@ void SetSprite(u16 SpriteNo, u16 TileNo, u16 XPos, u16 YPos, u8 PaletteNo, u16 C
 //      XPos - X Position (0 to 255)
 //      YPos - Y Position (0 to 255)
 //////////////////////////////////////////////////////////////////////////////
-void __inline SetSpritePosition(u16 SpriteNo, u16 XPos, u16 YPos)
+void SetSpritePosition(u8 SpriteNo, u8 XPos, u8 YPos)
 {
    u16 * theSprite = ((u16*) SPRITE_RAM) + (SpriteNo << 1) + 1;
-   *theSprite = (YPos<<8)|XPos;
+   *theSprite = ((u16)YPos<<8)|XPos;
 }
 
 #define RAND_MAX 32767

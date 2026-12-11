@@ -236,9 +236,17 @@ const SOD_IMG presents[2] =
     PRESENT1_ID
 };
 
+#ifdef SET_SPRITE_INLINE
+#ifndef CLANG
+__inline
+#endif
+SET_SPRITE_CODE
+#endif
+
 void loadPresentGfx()
 {
-    u16 i,j,k,l,t,ii;
+    u16 i,j,k,l,t;
+    u8 ii;
     u16 *p0 = TILE_RAM;
     u16 *p2 = SCROLL_2_PALETTE;
     u16 *p3 = SPRITE_PALETTE;
@@ -275,7 +283,7 @@ void loadPresentGfx()
     }
 
     for (ii=0;ii<lives;ii++)
-        SetSprite(ii,t+11,(lvl&1) ? 144-ii*10 : 4+ii*10,140,0,TOP_PRIO);
+        SetSprite(ii,t+11,(u8)((lvl&1) ? 144-ii*10 : 4+ii*10),140,0,TOP_PRIO);
 }
 
 void loadLoseGfx()
@@ -564,12 +572,12 @@ void updateBoard()
     }
 }
 
-u8 setSprite(u16 idx,u16 i)
+u8 setSprite(u8 idx,u8 i)
 {
     u16 n0,n1,t0,t1;
-    u16 x = chars[i].x-scr_x;
-    u16 y = chars[i].y-scr_y;
-    u16 flag = TOP_PRIO;
+    u8 x = chars[i].x-scr_x;
+    u8 y = chars[i].y-scr_y;
+    u8 flag = TOP_PRIO;
 
     n0 = (chars[i].anim<<1);
 
@@ -625,20 +633,20 @@ u8 setSprite(u16 idx,u16 i)
     {
         if (enmy_img[lvl].h>2)
         {
-            SetSprite(idx++,t0                        ,x  ,y-8,8+enmy_img[lvl].pi1[n0]                        ,flag);
-            SetSprite(idx++,t1                        ,x+8,y-8,8+enmy_img[lvl].pi1[n1]                        ,flag);
-            SetSprite(idx++,t0+enmy_img[lvl].w        ,x  ,y  ,8+enmy_img[lvl].pi1[n0+enmy_img[lvl].w]        ,flag);
-            SetSprite(idx++,t1+enmy_img[lvl].w        ,x+8,y  ,8+enmy_img[lvl].pi1[n1+enmy_img[lvl].w]        ,flag);
-            SetSprite(idx++,t0+(enmy_img[lvl].w<<1)    ,x  ,y+8,8+enmy_img[lvl].pi1[n0+(enmy_img[lvl].w<<1)]    ,flag);
-            SetSprite(idx  ,t1+(enmy_img[lvl].w<<1)    ,x+8,y+8,8+enmy_img[lvl].pi1[n1+(enmy_img[lvl].w<<1)]    ,flag);
+            SetSprite(idx++,t0                        ,x        ,(u8)(y-8),8+enmy_img[lvl].pi1[n0]                        ,flag);
+            SetSprite(idx++,t1                        ,(u8)(x+8),(u8)(y-8),8+enmy_img[lvl].pi1[n1]                        ,flag);
+            SetSprite(idx++,t0+enmy_img[lvl].w        ,x        ,y        ,8+enmy_img[lvl].pi1[n0+enmy_img[lvl].w]        ,flag);
+            SetSprite(idx++,t1+enmy_img[lvl].w        ,(u8)(x+8),y        ,8+enmy_img[lvl].pi1[n1+enmy_img[lvl].w]        ,flag);
+            SetSprite(idx++,t0+(enmy_img[lvl].w<<1)    ,x        ,(u8)(y+8),8+enmy_img[lvl].pi1[n0+(enmy_img[lvl].w<<1)]    ,flag);
+            SetSprite(idx  ,t1+(enmy_img[lvl].w<<1)    ,(u8)(x+8),(u8)(y+8),8+enmy_img[lvl].pi1[n1+(enmy_img[lvl].w<<1)]    ,flag);
             return 6;
         }
         else
         {
-            SetSprite(idx++,t0                        ,x  ,y    ,8+enmy_img[lvl].pi1[n0]                        ,flag);
-            SetSprite(idx++,t1                        ,x+8,y    ,8+enmy_img[lvl].pi1[n1]                        ,flag);
-            SetSprite(idx++,t0+enmy_img[lvl].w        ,x  ,y+8,8+enmy_img[lvl].pi1[n0+enmy_img[lvl].w]        ,flag);
-            SetSprite(idx  ,t1+enmy_img[lvl].w        ,x+8,y+8,8+enmy_img[lvl].pi1[n1+enmy_img[lvl].w]        ,flag);
+            SetSprite(idx++,t0                        ,x        ,y        ,8+enmy_img[lvl].pi1[n0]                        ,flag);
+            SetSprite(idx++,t1                        ,(u8)(x+8),y        ,8+enmy_img[lvl].pi1[n1]                        ,flag);
+            SetSprite(idx++,t0+enmy_img[lvl].w        ,x        ,(u8)(y+8),8+enmy_img[lvl].pi1[n0+enmy_img[lvl].w]        ,flag);
+            SetSprite(idx  ,t1+enmy_img[lvl].w        ,(u8)(x+8),(u8)(y+8),8+enmy_img[lvl].pi1[n1+enmy_img[lvl].w]        ,flag);
             return 4;
         }
     }
@@ -648,9 +656,9 @@ u8 setSprite(u16 idx,u16 i)
 void setMainSprite(u8 n,u8 i,u8 duel)
 {
     u16 n0,n1,t0,t1;
-    u16 x = chars[i].x-scr_x;
-    u16 y = chars[i].y-scr_y;
-    u16 mask = 0;
+    u8 x = chars[i].x-scr_x;
+    u8 y = chars[i].y-scr_y;
+    u8 mask = 0;
 
     if (chars[i].alive==1)
     {
@@ -714,21 +722,21 @@ void setMainSprite(u8 n,u8 i,u8 duel)
     t1=n1+256;
     i = i>0 ? PERSO_NPALS1+PERSO_NPALS2 : 0;
 
-    SetSprite(n++,t0              ,x  ,y-8,i+PERSO_PALIDX1[n0]              ,mask);
-    SetSprite(n++,t1              ,x+8,y-8,i+PERSO_PALIDX1[n1]              ,mask);
-    SetSprite(n++,t0+PERSO_WIDTH  ,x  ,y  ,i+PERSO_PALIDX1[n0+PERSO_WIDTH]  ,mask);
-    SetSprite(n++,t1+PERSO_WIDTH  ,x+8,y  ,i+PERSO_PALIDX1[n1+PERSO_WIDTH]  ,mask);
-    SetSprite(n++,t0+2*PERSO_WIDTH,x  ,y+8,i+PERSO_PALIDX1[n0+2*PERSO_WIDTH],mask);
-    SetSprite(n++,t1+2*PERSO_WIDTH,x+8,y+8,i+PERSO_PALIDX1[n1+2*PERSO_WIDTH],mask);
+    SetSprite(n++,t0              ,x        ,(u8)(y-8),i+PERSO_PALIDX1[n0]              ,mask);
+    SetSprite(n++,t1              ,(u8)(x+8),(u8)(y-8),i+PERSO_PALIDX1[n1]              ,mask);
+    SetSprite(n++,t0+PERSO_WIDTH  ,x        ,y        ,i+PERSO_PALIDX1[n0+PERSO_WIDTH]  ,mask);
+    SetSprite(n++,t1+PERSO_WIDTH  ,(u8)(x+8),y        ,i+PERSO_PALIDX1[n1+PERSO_WIDTH]  ,mask);
+    SetSprite(n++,t0+2*PERSO_WIDTH,x        ,(u8)(y+8),i+PERSO_PALIDX1[n0+2*PERSO_WIDTH],mask);
+    SetSprite(n++,t1+2*PERSO_WIDTH,(u8)(x+8),(u8)(y+8),i+PERSO_PALIDX1[n1+2*PERSO_WIDTH],mask);
 
     t0+=(PERSO_TILES>>1);
     t1+=(PERSO_TILES>>1);
-    SetSprite(n++,t0              ,x  ,y-8,i+PERSO_NPALS1+PERSO_PALIDX2[n0]              ,mask);
-    SetSprite(n++,t1              ,x+8,y-8,i+PERSO_NPALS1+PERSO_PALIDX2[n1]              ,mask);
-    SetSprite(n++,t0+PERSO_WIDTH  ,x  ,y  ,i+PERSO_NPALS1+PERSO_PALIDX2[n0+PERSO_WIDTH]  ,mask);
-    SetSprite(n++,t1+PERSO_WIDTH  ,x+8,y  ,i+PERSO_NPALS1+PERSO_PALIDX2[n1+PERSO_WIDTH]  ,mask);
-    SetSprite(n++,t0+2*PERSO_WIDTH,x  ,y+8,i+PERSO_NPALS1+PERSO_PALIDX2[n0+2*PERSO_WIDTH],mask);
-    SetSprite(n  ,t1+2*PERSO_WIDTH,x+8,y+8,i+PERSO_NPALS1+PERSO_PALIDX2[n1+2*PERSO_WIDTH],mask);
+    SetSprite(n++,t0              ,x        ,(u8)(y-8),i+PERSO_NPALS1+PERSO_PALIDX2[n0]              ,mask);
+    SetSprite(n++,t1              ,(u8)(x+8),(u8)(y-8),i+PERSO_NPALS1+PERSO_PALIDX2[n1]              ,mask);
+    SetSprite(n++,t0+PERSO_WIDTH  ,x        ,y        ,i+PERSO_NPALS1+PERSO_PALIDX2[n0+PERSO_WIDTH]  ,mask);
+    SetSprite(n++,t1+PERSO_WIDTH  ,(u8)(x+8),y        ,i+PERSO_NPALS1+PERSO_PALIDX2[n1+PERSO_WIDTH]  ,mask);
+    SetSprite(n++,t0+2*PERSO_WIDTH,x        ,(u8)(y+8),i+PERSO_NPALS1+PERSO_PALIDX2[n0+2*PERSO_WIDTH],mask);
+    SetSprite(n  ,t1+2*PERSO_WIDTH,(u8)(x+8),(u8)(y+8),i+PERSO_NPALS1+PERSO_PALIDX2[n1+2*PERSO_WIDTH],mask);
 }
 
 void getData()
@@ -1447,7 +1455,8 @@ void youWin()
 
 void game()
 {
-    u16 i,j,n,t,s;
+    u16 i,j,t,s;
+    u8 n;
 
     lives = 3;
     score = 0;
@@ -1481,7 +1490,7 @@ void game()
             if (!boss)
             {
                 for (i=0;i<lives;i++)
-                    SetSprite(n++,t+11,i*10,1,15,TOP_PRIO);
+                    SetSprite(n++,t+11,(u8)(i*10),1,15,TOP_PRIO);
                 if (mn<3 || ds<4 || ms<30)
                 {
                     SetSprite(n++,t+mn,126,0,15,TOP_PRIO);
@@ -1492,7 +1501,7 @@ void game()
                 s = score;
                 for (j=0;j<4;j++)
                 {
-                    SetSprite(n++,t+(s%10),150-j*8,143,15,TOP_PRIO);
+                    SetSprite(n++,t+(s%10),(u8)(150-j*8),143,15,TOP_PRIO);
                     s/=10;
                 }
             }
@@ -1503,11 +1512,11 @@ void game()
                 {
                     if (boss)
                     {
-                        setMainSprite(n,i,0);
+                        setMainSprite(n,(u8)i,0);
                         n+=12;
                     }
                     else
-                        n+=setSprite(n,i);
+                        n+=setSprite(n,(u8)i);
                 }
             }
             if (n==j && curmap[7][7]!=31) // Open exit door
@@ -1613,7 +1622,8 @@ void __interrupt myVBLinterrupt()
 
 u8 menu()
 {
-    u16 i,j,k,l,x,y;
+    u16 i,j,k,l;
+    u8 x,y;
     s16 dl = 2, seed = 0;
 
     loadMenuGfx();
@@ -1626,20 +1636,20 @@ u8 menu()
     l = 0;
     do
     {
-        y = 46+i*16;
+        y = (u8)(46+i*16);
         k = FONT0_TILES+BKGD_TILES+1;
         l += dl;
         if (l==4 || l==0)
             dl = -dl;
-        SetSprite(0,l+k                ,x  ,y  ,CURSOR_PALIDX1[l],TOP_PRIO);
-        SetSprite(1,l+k+1              ,x+8,y  ,CURSOR_PALIDX1[l+1],TOP_PRIO);
-        SetSprite(2,l+k+CURSOR_WIDTH   ,x  ,y+8,CURSOR_PALIDX1[l+CURSOR_WIDTH],TOP_PRIO);
-        SetSprite(3,l+k+CURSOR_WIDTH+1 ,x+8,y+8,CURSOR_PALIDX1[l+CURSOR_WIDTH+1],TOP_PRIO);
+        SetSprite(0,l+k                ,x        ,y        ,CURSOR_PALIDX1[l],TOP_PRIO);
+        SetSprite(1,l+k+1              ,(u8)(x+8),y        ,CURSOR_PALIDX1[l+1],TOP_PRIO);
+        SetSprite(2,l+k+CURSOR_WIDTH   ,x        ,(u8)(y+8),CURSOR_PALIDX1[l+CURSOR_WIDTH],TOP_PRIO);
+        SetSprite(3,l+k+CURSOR_WIDTH+1 ,(u8)(x+8),(u8)(y+8),CURSOR_PALIDX1[l+CURSOR_WIDTH+1],TOP_PRIO);
         k+=(CURSOR_TILES>>1);
-        SetSprite(4,l+k                ,x  ,y  ,CURSOR_NPALS1+CURSOR_PALIDX2[l],TOP_PRIO);
-        SetSprite(5,l+k+1              ,x+8,y  ,CURSOR_NPALS1+CURSOR_PALIDX2[l+1],TOP_PRIO);
-        SetSprite(6,l+k+CURSOR_WIDTH   ,x  ,y+8,CURSOR_NPALS1+CURSOR_PALIDX2[l+CURSOR_WIDTH],TOP_PRIO);
-        SetSprite(7,l+k+CURSOR_WIDTH+1 ,x+8,y+8,CURSOR_NPALS1+CURSOR_PALIDX2[l+CURSOR_WIDTH+1],TOP_PRIO);
+        SetSprite(4,l+k                ,x        ,y        ,CURSOR_NPALS1+CURSOR_PALIDX2[l],TOP_PRIO);
+        SetSprite(5,l+k+1              ,(u8)(x+8),y        ,CURSOR_NPALS1+CURSOR_PALIDX2[l+1],TOP_PRIO);
+        SetSprite(6,l+k+CURSOR_WIDTH   ,x        ,(u8)(y+8),CURSOR_NPALS1+CURSOR_PALIDX2[l+CURSOR_WIDTH],TOP_PRIO);
+        SetSprite(7,l+k+CURSOR_WIDTH+1 ,(u8)(x+8),(u8)(y+8),CURSOR_NPALS1+CURSOR_PALIDX2[l+CURSOR_WIDTH+1],TOP_PRIO);
 
         j = JOYPAD;
 
