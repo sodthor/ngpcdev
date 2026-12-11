@@ -5,23 +5,29 @@ import java.util.regex.*;
 final class AsmOptimizerQAllocation {
     private AsmOptimizerQAllocation() {}
     private static final List<String> PAIRS = List.of("bc", "de", "wa", "hl", "ix", "iy", "iz");
-    private static String core(String s) { return s.split(";", 2)[0].strip().toLowerCase(Locale.ROOT); }
+    private static final Pattern PATTERN_Q_REG = Pattern.compile("q(wa|bc|de|hl|ix|iy|iz)([0-3]?)");
+    private static final Pattern PATTERN_WORD_NAME = Pattern.compile("(?<![\\w.$])[a-z][a-z0-9]*(?![\\w.$])");
+    private static final Pattern PATTERN_PUSH_WORD = Pattern.compile("push \\w+");
+    private static final Pattern PATTERN_XSP_SLOT = Pattern.compile("\\(xsp\\+(\\d+)\\)");
+    private static String core(String s) { return AsmPatterns.coreLower(s); }
     private static Pattern token(String s) {
         return Pattern.compile("(?<![\\w.$])" + Pattern.quote(s) + "(?![\\w.$])", Pattern.CASE_INSENSITIVE);
     }
     // Independent alias map: extending generic registerBytes would implicitly
     // enable unrelated optimizations on Q operands, which this pass must not do.
     static Set<String> lanes(String reg) {
-        Matcher q = Pattern.compile("q(wa|bc|de|hl|ix|iy|iz)([0-3]?)").matcher(reg);
-        if (q.matches()) {
-            String bank = q.group(2).isEmpty() ? "0" : q.group(2);
-            return Set.of(q.group(1) + bank + ":2", q.group(1) + bank + ":3");
+        if (reg.startsWith("q")) {
+            Matcher q = PATTERN_Q_REG.matcher(reg);
+            if (q.matches()) {
+                String bank = q.group(2).isEmpty() ? "0" : q.group(2);
+                return Set.of(q.group(1) + bank + ":2", q.group(1) + bank + ":3");
+            }
         }
         return AsmPatterns.registerBytes(reg);
     }
     private static Set<String> touched(String s) {
         var result = new HashSet<String>();
-        Matcher names = Pattern.compile("(?<![\\w.$])[a-z][a-z0-9]*(?![\\w.$])").matcher(s);
+        Matcher names = PATTERN_WORD_NAME.matcher(s);
         while (names.find()) result.addAll(lanes(names.group()));
         result.addAll(AsmPatterns.operandBytes(s)); // implicit MUL/DIV wide lanes
         return result;
@@ -35,17 +41,20 @@ final class AsmOptimizerQAllocation {
     private static List<String> run(List<String> lines, boolean ordinary) {
         var out = new ArrayList<>(lines);
         if (!lines.contains(AsmPatterns.BANK_ZERO_ABI)) return out;
+        Map<String, Integer> totalTokenLines = null;
+        Set<String> tokenScratch = new HashSet<>();
         for (int start = out.size() - 1; start >= 0; start--) {
-            if (!core(out.get(start)).matches("_[\\w.$]+:")) continue;
+            if (!AsmPatterns.isGlobalLabelRaw(out.get(start))) continue;
             int end = start + 1;
-            while (end < out.size() && !core(out.get(end)).matches("_[\\w.$]+:")
+            while (end < out.size() && !AsmPatterns.isGlobalLabelRaw(out.get(end))
                     && !out.get(end).startsWith(AsmOptimizer.PROTECTED_END) && !core(out.get(end)).equals("end")) end++;
             List<Integer> positions = new ArrayList<>(); List<String> code = new ArrayList<>();
-            for (int i = start + 1; i < end; i++) if (!core(out.get(i)).isEmpty()) {
-                positions.add(i); code.add(core(out.get(i)));
+            for (int i = start + 1; i < end; i++) {
+                String c = core(out.get(i));
+                if (!c.isEmpty()) { positions.add(i); code.add(c); }
             }
             int saves = 0;
-            while (saves < code.size() && code.get(saves).matches("push \\w+")) saves++;
+            while (saves < code.size() && PATTERN_PUSH_WORD.matcher(code.get(saves)).matches()) saves++;
             int last = code.size() - 1, restore = last - saves;
             if (saves == 0 || restore <= saves || !code.get(last).equals("ret")) continue;
             boolean safe = true;
@@ -62,12 +71,21 @@ final class AsmOptimizerQAllocation {
                 safe &= release.equals("add xsp, " + frame) || frame <= 8 && release.equals("inc " + frame + ", xsp");
             }
             Set<String> labels = new HashSet<>();
-            for (int i = body; i < bodyEnd; i++) if (code.get(i).endsWith(":")) safe &= labels.add(code.get(i).replaceFirst(":$", ""));
-            for (String label : labels) {
-                Pattern ref = token(label);
-                long local = code.stream().filter(s -> ref.matcher(s).find()).count();
-                long total = out.stream().filter(s -> ref.matcher(core(s)).find()).count();
-                safe &= local == total;
+            for (int i = body; i < bodyEnd; i++) if (code.get(i).endsWith(":")) safe &= labels.add(code.get(i).substring(0, code.get(i).length() - 1));
+            if (safe && !labels.isEmpty()) {
+                if (totalTokenLines == null) totalTokenLines = AsmPatterns.countIdentLines(out, true);
+                Map<String, Integer> localTokenLines = new HashMap<>();
+                for (String s : code) AsmPatterns.addIdentTokensOnLine(s, true, localTokenLines, 1, tokenScratch);
+                for (String label : labels) {
+                    if (AsmPatterns.isAllIdentChars(label)) {
+                        if (localTokenLines.getOrDefault(label, 0) != totalTokenLines.getOrDefault(label, 0)) { safe = false; break; }
+                    } else {
+                        Pattern ref = token(label);
+                        long local = code.stream().filter(s -> ref.matcher(s).find()).count();
+                        long total = out.stream().filter(s -> ref.matcher(core(s)).find()).count();
+                        if (local != total) { safe = false; break; }
+                    }
+                }
             }
             int savedBytes = 0;
             Set<String> savedLanes = new HashSet<>();
@@ -105,6 +123,7 @@ final class AsmOptimizerQAllocation {
             if (!safe) continue;
             if (ordinary) {
                 allocateOrdinaryHomes(out, positions, code, saves, last, body, bodyEnd, savedLanes);
+                totalTokenLines = null;
                 continue;
             }
             Set<Integer> removed = new HashSet<>(); Set<String> usedQ = new HashSet<>();
@@ -137,7 +156,10 @@ final class AsmOptimizerQAllocation {
                     removed.add(positions.get(bankSave)); removed.add(positions.get(last - 1 - bankSave)); usedQ.add(q); break;
                 }
             }
-            for (int i = end - 1; i > start; i--) if (removed.contains(i)) AsmPatterns.removeInstruction(out, i);
+            if (!removed.isEmpty()) {
+                for (int i = end - 1; i > start; i--) if (removed.contains(i)) AsmPatterns.removeInstruction(out, i);
+                totalTokenLines = null;
+            }
         }
         return out;
     }

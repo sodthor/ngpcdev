@@ -54,8 +54,7 @@ public final class AsmOptimizerLoopContextTest {
                     "_start:","\tpushw 1234","\tcall _probe","\tadd xsp, 2","\tld xwa, 0","\tld xhl, 0","\tcp wa, 0","\tret"));
                 var body=fixture(reg,low);code.addAll(v==0?body:AsmOptimizer.mergeTerminalLoopContext(body));code.add("\tend");
                 String n=reg+v;Files.write(dir.resolve(n+".asm"),code);
-                AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",n+".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",n+".p",n+".bin");
+                Tlcs900Assembler.assembleBin(dir, n);
                 binaries[v]=Files.readAllBytes(dir.resolve(n+".bin"));
             }
             for(int seed=0;seed<128;seed++) {

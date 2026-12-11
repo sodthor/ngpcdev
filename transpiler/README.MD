@@ -1,3 +1,22 @@
+# Optional bank-3 allocation
+
+The backend switches default inside the Java backend; the LLVM makefiles only
+forward `BACKEND_JAVA_FLAGS` to both Java stages.
+See [docs/BACKEND_OPTIONS.md](docs/BACKEND_OPTIONS.md) for the option table.
+
+Pass `-Dngpc.useBank3=true` to **both** Java commands (`Ir2Tlcs900` and
+`AsmOptimizer`), before the main class name. The default is `false`.
+The six LLVM ROM makefiles forward it through `BACKEND_JAVA_FLAGS` and record it
+in their rebuild stamps. For example:
+
+```sh
+make -C /home/i51314/ngpc/src/mode7 -f makefile.llvm BACKEND_JAVA_FLAGS=-Dngpc.useBank3=true
+```
+
+This extends alternate-bank allocation with BC3/DE3/HL3/WA3, without changing the
+current-bank-zero ABI. See [docs/BANK3_ALLOCATION.md](docs/BANK3_ALLOCATION.md)
+for preservation rules, regression coverage and the MODE7 performance regression.
+
 # LLVM-to-TLCS-900/H Transpiler
 
 Build Neo Geo Pocket Color ROMs from C using Clang, a Java LLVM-IR backend,
@@ -5,7 +24,11 @@ and the AS cross-assembler.
 
 This is a project-oriented backend, not a complete implementation of LLVM IR
 or a drop-in replacement for every cc900 feature. Existing ports include
-MODE7, Bomberman, SAMPLE_2, and MIX.
+MODE7, Bomberman, SAMPLE_2, MIX, PDROMS3, PDROMS4, and XENON.
+
+The [optimizer genericity audit](docs/OPTIMIZER_GENERICITY.md) documents active
+register-role patterns, target/ABI constraints, and historical MODE7-specific
+windows deliberately excluded from production optimization.
 
 ## 1. Build pipeline
 
@@ -52,7 +75,7 @@ The existing makefiles are intended to run under Linux/WSL with:
   `stddef96.inc`, `HARDWARE.INC`, and `SYSTEM.INC`.
 - The project's existing headers, assets, build.bat, and build prerequisites.
 
-MODE7's experimental grouped targets require GNU Make 4.3 or newer.
+Grouped targets in MODE7 and the PDROMS builds require GNU Make 4.3 or newer.
 
 Run builds from the game directory, not from the transpiler directory.
 
@@ -90,6 +113,9 @@ Output ROM names:
 | bomberman | BOMBERMAN.ngp |
 | SAMPLE_2 | SAMPLE.ngp |
 | mix | MIX.ngp |
+| pdroms3 | PDROMS3.ngp |
+| pdroms4 | PDROMS401.ngp |
+| xenon | XENON.ngp |
 
 Missing or outdated backend classes are compiled automatically by the
 makefiles.
@@ -106,17 +132,275 @@ Current project defaults:
 | Project | CC | OPT |
 | --- | --- | --- |
 | MODE7 | clang-22 | -O3 |
-| Bomberman | clang-22 | -O3 |
+| Bomberman | clang-22 | -O3 -DSET_SPRITE_INLINE |
 | SAMPLE_2 | clang-22 | -O1 |
-| MIX | clang-22 | -O3 |
+| MIX | clang-22 | -O1 |
+| PDROMS3 | clang-22 | -O3 -DSET_SPRITE_INLINE |
+| PDROMS4 | clang-22 | -O3 |
+| XENON | clang-22 | -O1 |
 
 The makefiles track changes to `CC` and `OPT` in `.llvm-flags`, causing the
 LLVM IR to be rebuilt when those settings change.
+
+PDROMS3 also records its extra Clang flags, BIOS-wrapper setting and backend
+optimization switches in that stamp. A changed backend switch triggers
+regeneration, rather than silently retaining assembly from different settings.
 
 A higher Clang optimization level does not necessarily produce faster
 TLCS-900/H code. Preserve the project's default unless testing a change.
 
 ## 4. makefile.llvm variables and targets
+
+All six normal LLVM build paths now use Java backend helpers, with no Python
+compilation steps. MODE7 affine range-check versioning runs generically inside
+`LoopRegisterAllocator`; PDROMS3 padding metadata uses `StructPaddingConfig`. The Make-exposed isolated validation targets
+also use Java drivers. See [Java build preparation](docs/JAVA_BUILD_PREPARATION.md)
+for commands, parity checks, dependencies and remaining external tools.
+
+### PDROMS3 recommended build
+
+```sh
+make -C /home/i51314/ngpc/src/pdroms3 -f makefile.llvm
+make -C /home/i51314/ngpc/src/pdroms3 -f makefile.llvm validate-sprite-emission
+```
+
+The default is **O3 with `SET_SPRITE_INLINE` and ordinary Clang inlining**.
+The measured generic winners are the defaults of the Java backend, so the
+makefiles pass nothing to the Java stages.
+
+All 25 backend switches are Java system properties with the defaults below,
+shared by every project and by direct `Ir2Tlcs900` / `AsmOptimizer` runs. To
+deviate, pass `-Dngpc.<name>=<value>` through `BACKEND_JAVA_FLAGS`; Make forwards
+it to both stages and records it in `.llvm-flags`. (Properties go before the
+Java main class when invoking Java directly.)
+
+| Java property (`-D`) | Default | Purpose |
+| --- | --- | --- |
+| `ngpc.useBank3` | `false` | Optional bank-3 allocation; preservation checks apply. |
+| `ngpc.trustBiosWrappers` | `true` | Trusted project BIOS-wrapper contracts. |
+| `ngpc.comparisonConjunctions` | `true` | Supported single-use comparison conjunction lowering. |
+| `ngpc.narrowIntegerExpressions` | `true` | Interval-proven closed integer-expression narrowing. |
+| `ngpc.narrowRangeComparisons` | `false` | Optional range-comparison narrowing. |
+| `ngpc.packedByteExpressions` | `true` | Packed-byte expression selection. |
+| `ngpc.availablePointerReloads` | `true` | Proven private-pointer reload elimination, including alias-write barriers. |
+| `ngpc.byteHomePacking` | `true` | Pack independent byte homes and release pointer registers. |
+| `ngpc.pointerRegions` | `true` | Local pointer caching with dead-register or saved-register allocation. |
+| `ngpc.loopAddressRecurrences` | `false` | Experimental address induction with cost admission. |
+| `ngpc.oldIndexBackedges` | `false` | Optional old-index copy/backedge folding. |
+| `ngpc.liveDerivedPointers` | `false` | Experimental live derived-pointer handling. |
+| `ngpc.smallBlockCopies` | `true` | Nonvolatile constant 6–32-byte memcpy lowering. |
+| `ngpc.wordBlockCopies` | `true` | Use LDIRW for even small-copy lengths, BC = bytes/2. |
+| `ngpc.availableStackReloads` | `true` | Remove proven repeated private-stack reads. |
+| `ngpc.forwardStackStores` | `true` | Forward a private-stack store to a later straight-line reload through a free register. |
+| `ngpc.rotateLoopBackedges` | `true` | Turn `jr cc, exit; jr head` loop latches into one taken conditional back edge. |
+| `ngpc.comparisonChains` | `true` | Lower AND/OR trees of three or more single-use comparisons as compare-and-branch chains. |
+| `ngpc.sinkConstantGeps` | `true` | Sink single-use constant-offset GEPs to their load/store so they need no home. |
+| `ngpc.byteResidentAlu` | `true` | Use 8-bit register/stack ALU operands instead of 16-bit HL round trips for byte ops. |
+| `ngpc.packedShiftedBytes` | `true` | Select byte lanes for `(X << 8) or (Y & 255)` word packing. |
+| `ngpc.packedByteLaneLoads` | `true` | Load packed high/low bytes directly instead of through H. |
+| `ngpc.displacementFolding` | `true` | Fold a dead pointer's `add`/`inc`/`dec` into the following access displacement. |
+| `ngpc.repeatedRegisterCopies` | `true` | Late removal of repeated register copies, including bank registers. |
+| `ngpc.separatedCompareOperands` | `true` | Compare directly against stack operands loaded only for the compare. |
+| `ngpc.lateDerivedTemporaries` | `true` | Late derived-pointer temporary folding, admitting bank-register bases. |
+| `ngpc.loopFlagPaths` | `true` | Allocated-loop flag/scratch liveness across byte counters, back edges and void-return exits. |
+| `ngpc.symbolBaseStores` | `true` | Available symbolic-base and relative-offset stores. |
+| `ngpc.derivedPointerLifetimes` | `true` | Lifetime-aware private derived-pointer cleanup. |
+| `ngpc.packedByteCleanup` | `true` | Late packed-byte cleanup. |
+| `ngpc.mergeLoopContext` | `true` | Merge supported loop register contexts. |
+| `ngpc.shareOccupiedBanks` | `true` | Proven sharing of occupied bank homes. |
+| `ngpc.coalescePhiBanks` | `true` | Coalesce compatible PHI bank homes. |
+| `ngpc.allocatePhiBanks` | `true` | Allocate eligible PHI values to bank homes. |
+| `ngpc.loopPhiBanks` | `true` | Eligible loop PHI bank residency. |
+| `ngpc.coalescePhiSpills` | `true` | Coalesce proven compatible PHI spill slots. |
+| `ngpc.costGateAddressRecurrences` | `true` | Reject recurrence proposals with losing modeled cost. |
+
+Other PDROMS3 build variables:
+
+| Make variable | Default | Purpose |
+| --- | --- | --- |
+| `EXTRA_CFLAGS` | empty | Extra Clang flags, e.g. `-fno-inline` in isolated direct-call fixtures. |
+| `STRUCT_PADDING` | `true` | Opt-in backend layout experiment, currently selected by this project. |
+| `STRUCT_PADDING_MAX_SIZE` | `16` | Maximum final padded record size. |
+| `STRUCT_PADDING_MAX_BYTES` | `7` | Maximum added padding bytes per record. |
+
+`OPT=-O3 -DSET_SPRITE_INLINE` activates the project's sprite macro. The spelling
+has **no trailing underscore**; `SET_SPRITE_INLINE_` does not activate it.
+Overriding `OPT=-O3` removes that macro from the build.
+
+For a differential build, override individual switches, for example:
+
+```sh
+make -C /home/i51314/ngpc/src/pdroms3 -f makefile.llvm \
+  BACKEND_JAVA_FLAGS="-Dngpc.packedByteExpressions=false"
+```
+
+Direct Java invocations (`Ir2Tlcs900`, `AsmOptimizer`) use the same defaults
+without any `-Dngpc.*` property, so a standalone run matches a makefile build.
+Pass `-Dngpc.<name>=false` (or `=true` for the opt-in ones) only to deviate.
+See [PDROMS LLVM builds](docs/PDROMS_LLVM_BUILD.md) for build details.
+
+### Current PDROMS3 measurements and limits
+
+**Historical backward-scroll regression:** private-pointer reload elimination
+was reported to corrupt scroll-plane tiles.
+A missing second-operand register-write barrier for shifts/SCC has been fixed
+and regression tests added. Corrected-enabled/disabled simulator ROMs pass 64
+backward-scroll cases and 96 fillLine differential cases; the gameplay suite
+also passes. The corrected pass is enabled by default (`ngpc.availablePointerReloads`).
+Hardware backward scrolling remains unverified; simulator validation is not a
+hardware guarantee.
+
+Experimental [byte-home packing](docs/BYTE_HOME_PACKING.md) can pack independent
+byte values into one ordinary pair and cache private pointers in the released
+register. It is enabled by default (`ngpc.byteHomePacking`): branch-local register saves
+plus removal of the redundant original pair save improve enemy compaction
+1.70% in matched seeded simulator candidates and save 38 modeled cycles on
+non-compacting calls in those historical fixtures. Other project defaults vary.
+
+Experimental [local pointer registers](docs/POINTER_REGIONS.md) extend this to
+dead-register-first allocation and profitable borrowing of live registers with
+nested local saves. It is enabled by default (`ngpc.pointerRegions`); matched enemy compaction
+improves 1.30% and the candidate private frame shrinks from 40 to 32 bytes.
+Derived pointer-temporary folding now removes repeated source/destination
+spills within that copy region using the existing bases; a subsequent matched
+compaction differential improves 16.29%, with no further frame shrink.
+
+[Loop pointer homes and field-offset folding](docs/LOOP_POINTER_HOMES.md) let
+loop-accessed GEP pointers own callee-saved registers, fold constant field offsets
+into `(xR+d)` operands, schedule comparisons next to their branch/select and branch
+directly on materialized conditions. Always on; PDROMS3 `enemiesMove` -14.5%.
+
+[Private-stack reload availability](docs/AVAILABLE_STACK_RELOADS.md) now removes
+repeated reads into unchanged register lanes across disjoint private stores.
+It runs last, is enabled by default, and excludes arbitrary pointer/global/MMIO
+and incoming-argument loads.
+
+[Symbolic-base store reuse](docs/SYMBOL_BASE_STORES.md) reuses an available
+address for absolute stores and folds dead flag-neutral address increments into
+relative offsets, including initialization store runs.
+
+[Small block copies](docs/SMALL_BLOCK_COPIES.md) preserve nonvolatile constant
+LLVM memcpy operations of 6–32 bytes and lower them to balanced `LDIRB` regions
+instead of expanding them into scalar pointer temporaries. Even byte counts
+use `LDIRW` with half the count.
+
+[Struct-padding experiment](docs/STRUCT_PADDING_EXPERIMENT.md) compares isolated
+SHOOT 6→8 and ENEMY 10→16 layouts with explicit layout-aware test fixtures;
+PDROMS3 currently selects `STRUCT_PADDING=true`; other projects do not expose
+this layout experiment. `STRUCT_PADDING_MAX_SIZE=16` and `STRUCT_PADDING_MAX_BYTES=7` cap the
+final record size and additional bytes respectively.
+
+Current numbers (2026-12-10, default backend options, `PDROMS3.ngp` against the
+rebuilt `PDROMS3_CC900.ngp`/`.map` in the project). The CC900 ROM is the project's
+`makefile` O3 build without sprite inlining and without struct padding (ENEMY=10,
+SHOOT=6 bytes); LLVM is built with `-O3 -DSET_SPRITE_INLINE` and ENEMY=16, SHOOT=8
+padding. This compares the two selected production builds, not identical layout
+options.
+
+| ROM | Bytes |
+| --- | ---: |
+| `PDROMS3_CC900.ngp` | 1,496,153 |
+| `PDROMS3.ngp` (LLVM) | 1,426,483 (-4.66%) |
+
+`Pdroms3CodegenBench` (36 interior states and all 1,280 sprite/color bytes identical):
+
+| Mean renderer metric | CC900 O3 | LLVM recommended build |
+| --- | ---: | ---: |
+| Modeled cycles | 58,410.2 | 50,970.7 (-12.74%) |
+| Instructions | 2,590.4 | 2,251.3 (-13.09%) |
+| Stack bytes read | 1,046.3 | 617.1 (-41.02%) |
+| Stack bytes written | 505.3 | 542.6 (+7.39%) |
+| Instruction bytes fetched | 7,308.2 | 6,420.2 (-12.15%) |
+
+`Pdroms3EnemiesMoveBench bench` (18 scenarios of 1/4/8 enemies; total
+289,325 -> 283,429 cycles, **-2.04%**):
+
+| Enemies | Straight | Curve | Curve, all fire | Waiting | First removed |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | +20.4% | +9.1% | +3.6% | +6.8% | -1.8% |
+| 4 | +3.8% | -3.9% | -2.2% | -11.7% | +7.7% |
+| 8 | +0.5% | -6.4% | -3.2% | -15.4% | +8.2% |
+
+Remaining gaps are one-enemy calls (13-register prologue/epilogue) and the
+compaction path (padded 16-byte record copy).
+
+`Pdroms3LoadDiagnostic -Dngpc.fullFrame=true`, twelve shots per bank, all six work
+stages (per-stage state equality passes for every case). "Work" includes VBL
+handler cycles:
+
+| Enemies | CC900 work | LLVM work | Change | VBLs CC900 / LLVM |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 161,833 | 160,277 | -0.96% | 2 / 2 |
+| 4 | 222,466 | 188,677 | -15.19% | 3 / 2 |
+| 5 | 241,572 | 197,828 | -18.11% | 3 / 2 |
+| 8 | 287,558 | 213,964 | -25.59% | 3 / 3 |
+
+The savings come from `shootsMove` (-27% to -39%) and `showSprites` (-6% to -10%).
+`playerMove`, `bonusMove` and `scrollLevel` are slower in relative terms (for
+example `playerMove` 576 -> 1,815 cycles) but cost under 4,000 cycles per call;
+they have not been investigated. Use matching ROM/map pairs and record flags; do
+not substitute the discarded, output-mismatching CC900 inline experiment as a
+valid baseline.
+
+These are simulator-modeled costs, not physical hardware timing. The six-stage
+deadline diagnostic models VBL dispatch and a final wait, but not exact polling,
+audio/timer behavior or every firing/explosion-heavy scenario. General loop
+pointer residency is still experimental: tested unguarded recurrences regressed,
+and the cost guard rejects them in the current PDROMS3 build (`ngpc.loopAddressRecurrences`
+stays off by default).
+
+Implementation and validation notes:
+
+- [Comparison conjunctions](docs/COMPARISON_CONJUNCTIONS.md)
+- [Closed integer narrowing](docs/CLOSED_INTEGER_NARROWING.md)
+- [Available pointer reloads](docs/AVAILABLE_POINTER_RELOADS.md)
+- [Packed expressions and frame diagnostics](docs/PACKED_EXPRESSIONS_AND_FRAME_DIAGNOSTIC.md)
+- [Address recurrence cost admission](docs/ADDRESS_RECURRENCE_COST_GATE.md)
+
+### Recent generic ASM passes (no extra Make switch)
+
+These passes run through `AsmOptimizer`; their safety proofs remain mandatory:
+
+- [Movement cleanup](docs/MOVEMENT_CLEANUP.md): proven unread call-frame stores,
+  register-bound counter-copy forwarding and ordinary comparison-source folding.
+  Current measured enemiesMove gains are small (0.41% curve, 0.55% all-fire).
+  Final-only pointer reload cleanup adds a further 0.86% curve improvement,
+  retaining the existing straight-movement folds; it uses `AVAILABLE_POINTER_RELOADS`.
+
+- [Stack-base derived pointers](docs/STACK_BASE_DERIVED_POINTERS.md), including
+  initial base-relative memory access and dead INC removal.
+- [Separated stack-byte copies](docs/SEPARATED_BYTE_COPIES.md), which unblock
+  pointer cleanup and the existing high-byte word-OR fold.
+- [Comparison boolean branches](docs/COMPARISON_BOOLEAN_BRANCHES.md), separate
+  from LLVM-IR `COMPARISON_CONJUNCTIONS` lowering.
+- [Register-indexed symbolic address reuse](docs/REGISTER_INDEXED_ADDRESS_REUSE.md).
+  Conservative reuse has no additional demonstrated production enemiesMove match.
+- [Six-ROM build/simulator validation](docs/SIX_ROM_ASM_VALIDATION.md). This records
+  a particular snapshot, not validation of every subsequent opt-in experiment.
+
+### Guarded-cache experiments (default-off Java properties)
+
+These are **not** among the 25 backend switches above or recommended defaults. They
+remain experimental; successful correctness fixtures do not establish speedups.
+
+| Java property | Default | Status |
+| --- | --- | --- |
+| `ngpc.guardedAddressReuse` | `false` | Stack key/address cache; matched curve path regressed 1.90%, rejected as a default optimization. |
+| `ngpc.registerGuardedAddressReuse` | `false` | Register key/address cache; no production enemiesMove match has been demonstrated. |
+| `ngpc.borrowGuardedAddressHomes` | `false` | Optional saved register homes; requires register-guard option and complete lane/stack proofs. Still no demonstrated production match. |
+
+For a standalone ASM experiment (writes only the requested scratch output):
+
+```sh
+java -Dngpc.registerGuardedAddressReuse=true -Dngpc.borrowGuardedAddressHomes=true \
+  -cp /home/i51314/ngpc/src/transpiler AsmOptimizer \
+  /tmp/candidate-input.asm /tmp/candidate-output.asm
+```
+
+This direct invocation does not inherit project `BACKEND_JAVA_FLAGS`; supply
+any other selected properties explicitly. Do not replace the Make flag block
+just to enable these experiments. See [stack guarded reuse](docs/GUARDED_ADDRESS_REUSE.md)
+and [register guarded reuse/borrowing](docs/REGISTER_GUARDED_ADDRESS_REUSE.md).
 
 ### Variables
 
@@ -126,14 +410,15 @@ TLCS-900/H code. Preserve the project's default unless testing a change.
 | `CC` | Clang executable. Override on the make command line. |
 | `OPT` | Clang optimization options; normally a single `-O` level. |
 | `LL` | LLVM IR inputs corresponding to the project's C translation units. |
-| `ALLOCATED_NAME` | MODE7-only experimental output basename; defaults to MODE7_ALLOCATED. |
 
 When adding a C translation unit, add its `.ll` output to `LL`. Preserve
 subdirectory names, as the Bomberman and MIX makefiles do.
 
 These makefiles do not expose a general `CFLAGS`, `LDFLAGS`, or
 `TRANSPILER_FLAGS` interface. Additional include directories, defines, or
-backend options must be added to the relevant recipe.
+backend options must use the relevant recipe or explicitly exposed variables.
+PDROMS3 exposes `EXTRA_CFLAGS`; all six projects forward the 25 backend switches
+through `BACKEND_JAVA_FLAGS`.
 
 ### Targets
 
@@ -142,8 +427,10 @@ backend options must be added to the relevant recipe.
 | `all` | Default build, including the project's declared prerequisites and ROM. |
 | `clean` | Remove the generated files listed by that project's clean recipe. |
 | `bench` | MODE7: run the default ROM's motion benchmark with renderer verification. |
-| `allocated` | MODE7: build the separate experimental register-allocation ROM. |
-| `bench-allocated` | MODE7: benchmark and verify that experimental ROM. |
+| `validate` | MODE7: isolated differential rendering validation (`JavaRomValidation mode7`). |
+| `validate-optimizer` | MIX: isolated preopt/optimized gameplay validation. |
+| `validate-sprite-emission` | PDROMS3: isolated direct-call gameplay/sprite validation. |
+| `test` | PDROMS3/PDROMS4: declared startup/ISR and project-specific checks. |
 
 The clean recipes differ between projects; do not assume they remove every
 generated map, include, listing, or diagnostic file.
@@ -441,17 +728,10 @@ See the existing linkkit wrappers for examples.
 
 ## 8. Experimental register allocation
 
-MODE7 provides separate outputs:
-
-```sh
-make -f makefile.llvm allocated
-make -f makefile.llvm bench-allocated
-```
-
-These select update and generate MODE7_ALLOCATED outputs without overwriting
-the default ROM.
-
-For another supported function, add the option to the translator invocation:
+The current makefiles use automatic register-allocation selection through
+`--auto-register-allocation`. They do not expose the historical MODE7
+`allocated` / `bench-allocated` targets. To test explicitly selected supported
+functions, use an isolated translator invocation with a separate output name:
 
 ```sh
 java -cp ../transpiler Ir2Tlcs900 main.ll library.ll \
@@ -469,8 +749,9 @@ Restrictions include calls inside the region, volatile/atomic accesses,
 variable shifts, signed comparisons, unsupported pointer forms, and SSA
 values escaping the region. ISR and raw-assembly functions are not supported.
 
-Selected functions carry named protection fences. Legacy assembly passes
-continue outside those functions, but must not rewrite their protected bodies.
+Selected functions carry named protection fences. Legacy passes stay outside
+them; explicitly dispatched generic global passes can run inside supported
+fenced functions under their own safety proofs (see the genericity audit).
 Do not remove the markers or fences.
 
 The allocator is opt-in because support is incomplete and performance is
@@ -499,6 +780,7 @@ From the same directory:
 
 ```sh
 java -cp "$classes" Ir2Tlcs900CorrectnessTest
+java -cp "$classes" AsmOptimizerGenericTest
 java -cp "$classes" AsmOptimizerAddressTest
 java -cp "$classes" AsmOptimizerDeadSpillTest
 java -cp "$classes" AsmOptimizerColorBitTest
@@ -529,7 +811,36 @@ java -cp "$classes" sim.mode7.Mode7MotionBench \
   ../mode7/MODE7.ngp ../mode7/MODE7.map --verify
 ```
 
-The simulator also includes Bomberman, SAMPLE_2, and MIX-specific checks.
+### PDROMS3 renderer and high-load checks
+
+The recommended inline ROM may omit standalone API symbols required by older
+direct-call tests. Use `validate-sprite-emission` to build and test an isolated
+O3/no-inline fixture without replacing the production ROM.
+
+For exact ROM/map comparisons, from `/home/i51314/ngpc/src/transpiler`:
+
+```sh
+java -cp "$classes" sim.tests.Pdroms3CodegenBench \
+  /absolute/path/to/baseline.ngp /absolute/path/to/baseline.map \
+  /home/i51314/ngpc/src/pdroms3/PDROMS3.ngp \
+  /home/i51314/ngpc/src/pdroms3/PDROMS3.map
+
+java -cp "$classes" sim.tests.Pdroms3LoadDiagnostic \
+  /absolute/path/to/baseline.ngp /absolute/path/to/baseline.map \
+  /home/i51314/ngpc/src/pdroms3/PDROMS3.ngp \
+  /home/i51314/ngpc/src/pdroms3/PDROMS3.map
+```
+
+Replace the baseline paths with an output-correct ROM/map pair. The renderer
+benchmark requires output equivalence; the load diagnostic checks seeded
+projectile/enemy/render stages at up to sixteen shots per bank. Add
+`-Dngpc.fullFrame=true` **before the class name** to execute all six work stages
+and model periodic VBL interrupts and the final wait. These seeded diagnostics
+do not cover all gameplay paths or establish hardware FPS.
+
+The simulator also includes Bomberman, SAMPLE_2, MIX and PDROMS4-specific checks.
+XENON has a lock-step comparison against its cc900 ROM; see
+[docs/XENON_LLVM_BUILD.md](docs/XENON_LLVM_BUILD.md).
 
 Simulator cycle counts are comparative estimates, not guaranteed hardware
 timings. Validate timing-sensitive graphics, interrupts, audio, and link

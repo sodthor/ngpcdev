@@ -117,18 +117,22 @@ final class AsmOptimizerBooleanBranches {
             var lanes=AsmPatterns.registerBytes(r);
             if(lanes.size()!=1||not.isEmpty())continue;
             int at=i+1,copies=0;
+            var storedBytes=new HashSet<String>();
             for(;at<out.size()&&copies<=4;at++) {
                 String text=core(out.get(at));
                 if(text.isEmpty())continue;
                 var n=AsmPatterns.parse(out.get(at));
                 if(!n.op().equals("ld")||!n.right().equals(r)
                         ||!Collections.disjoint(AsmPatterns.registerBytes(n.left()),lanes))break;
+                if(n.left().matches("\\(xsp\\+\\d+\\)"))storedBytes.add(n.left());
                 copies++;
             }
             if(at>=out.size())continue;
             var test=AsmPatterns.parse(out.get(at));
             boolean isTest=test.left().equals(r)&&(test.op().matches("or|and")&&test.right().equals(r)
                 ||test.op().equals("cp")&&AsmOptimizer.parseAsmImmediate(test.right()).orElse(-1)==0);
+            isTest |= test.op().equals("cpb") && storedBytes.contains(test.left())
+                && AsmOptimizer.parseAsmImmediate(test.right()).orElse(-1)==0;
             if(!isTest)continue;
             int branchAt=at+1;
             while(branchAt<out.size()&&core(out.get(branchAt)).isEmpty())branchAt++;

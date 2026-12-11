@@ -82,8 +82,7 @@ public final class AsmOptimizerHighByteWordOrTest {
                 code.addAll(variant == 0 ? input : AsmPatterns.foldHighByteWordOr(input)); code.add("\tend");
                 String name = "or" + executions + variant;
                 Files.write(dir.resolve(name + ".asm"), code);
-                AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             for (int seed : new int[]{0, 1, 255}) {

@@ -117,8 +117,7 @@ public final class AsmOptimizerFinalSaveTest {
                     var code = new ArrayList<>(List.of("\tcpu 93C141", "\tmaxmode on", "\torg 0200000h"));
                     code.addAll(v == 0 ? input : AsmPatterns.removeUnusedRegisterSaves(input)); code.add("\tend");
                     String name = reg + nested + v; Files.write(dir.resolve(name + ".asm"), code);
-                    AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                    AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                    Tlcs900Assembler.assembleBin(dir, name);
                     binary[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
                 }
                 require(binary[1].length < binary[0].length, "smaller encoding");
@@ -137,8 +136,7 @@ public final class AsmOptimizerFinalSaveTest {
                 var code = new ArrayList<>(List.of("\tcpu 93C141", "\tmaxmode on", "\torg 0200000h"));
                 code.addAll(v == 0 ? input : AsmPatterns.removeUnusedRegisterSaves(input)); code.add("\tend");
                 String name = "call" + nested + v; Files.write(dir.resolve(name + ".asm"), code);
-                AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binaries[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             require(binaries[1].length < binaries[0].length, "call-aware encoding");

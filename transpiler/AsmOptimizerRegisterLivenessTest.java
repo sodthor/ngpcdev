@@ -18,6 +18,10 @@ public final class AsmOptimizerRegisterLivenessTest {
         return lines;
     }
     public static void main(String[] args) throws Exception {
+        if (Arrays.asList(args).contains("--stack-source")) {
+            stackSourceChecks(Arrays.asList(args).contains("--execution"));
+            return;
+        }
         for (String escape : List.of("\tlda xhl, xsp+4", "\tld xhl, xsp", "\tcall _reader")) {
             List<String> input = fixture("\tld wa, 32", "\tld (xsp+4), wa", escape,
                 "\tld wa, 40", "\tld (xsp+4), wa", "\tld wa, (xsp+4)");
@@ -111,7 +115,7 @@ public final class AsmOptimizerRegisterLivenessTest {
             "_caller:", "\tpushw 7", "\tcall _test", "\tadd xsp, 2", "\tret",
             "_test:", "\tpush xbc1", "\tpush ix", "\tadd xsp, -8",
             "\tld wa, (xsp+18)", "\tld rbc1, wa", "\tld ix, wa", "\tld (xsp+0), wa",
-            "\tld wa, 1", "\tld (xsp+2), wa", "\tld wa, rbc1", "\tcp wa, 0", "\tpushw 1", "\tld wa, (xsp+20)",
+            "\tld wa, 1", "\tld (xsp+2), wa", "\tld wa, rbc1", "\tcp wa, 0", "\tpushw 1", "\tld wa, (xsp+20)", "\tld (xsp+4), wa",
             "\tcall _leaf", "\tadd xsp, 2", "\tld wa, (xsp+18)", "\tadd xsp, 8",
             "\tpop ix", "\tpop xbc1", "\tret", "_leaf:", "\tld wa, 0", "\tret"));
         List<String> clean = AsmPatterns.cleanupRegisterValuesAndSaves(module);
@@ -404,6 +408,7 @@ public final class AsmOptimizerRegisterLivenessTest {
         List<String> laterRead = new ArrayList<>(stackRoundtrip);
         laterRead.add(laterRead.indexOf("\tld (xsp+42), xhl"), "\tld xwa, (xsp+42)");
         require(AsmPatterns.foldDeadStackRoundtrips(laterRead).equals(laterRead), "stack value read before overwrite");
+        stackSourceChecks(Arrays.asList(args).contains("--execution"));
         if (Arrays.asList(args).contains("--execution")) {
             executionChecks(module);
             List<String> arithmetic = fixture("\tpush xbc2", "\tld wa, 5", "\textz xwa", "\tld xde, 2",
@@ -482,6 +487,76 @@ public final class AsmOptimizerRegisterLivenessTest {
         System.out.println("AsmOptimizerRegisterLivenessTest: PASS (" + checks + " checks)");
     }
 
+    static void stackSourceChecks(boolean execution) throws Exception {
+        List<String> sourceRoundtrip = fixture("\tadd xsp, -8", "\tld (xsp+6), l",
+            "\tld wa, rde2", "\tor wa, 01800h", "\tld (08828h), wa",
+            "\tldw (0882ah), 04828h", "\tld a, (xsp+6)", "\tld (08c0ah), a",
+            "\tldb (xsp+6), 0", "\tadd xsp, 8");
+        List<String> sourceFold = AsmPatterns.foldDeadStackRoundtrips(sourceRoundtrip);
+        require(sourceFold.contains("\tld a, l") && !sourceFold.contains("\tld (xsp+6), l")
+            && !sourceFold.contains("\tld a, (xsp+6)"), "forward surviving source at the reload");
+        require(sourceFold.indexOf("\tld a, l") > sourceFold.indexOf("\tldw (0882ah), 04828h"),
+            "destination remains unchanged until original reload");
+        for (String barrier : List.of("\tld l, 0", "\tld hl, 0", "\tld xhl, 0", "\tld rl0, 0",
+                "\tinc 1, hl", "\tsla 1, l", "\tscc Z, l", "\tmul hl, bc",
+                "\tld b, (xsp+6)", "\tld (xsp+6), b", "\tld wa, (xsp+5)",
+                "\tcall _opaque", "\tpush wa",
+                "\tadd xsp, 2", "\tldf 1", ".Lother:")) {
+            List<String> blocked = new ArrayList<>(sourceRoundtrip);
+            blocked.add(5, barrier);
+            require(AsmPatterns.foldDeadStackRoundtrips(blocked).contains("\tld (xsp+6), l"),
+                "source forwarding barrier " + barrier);
+        }
+        List<String> sourceReadAgain = new ArrayList<>(sourceRoundtrip);
+        sourceReadAgain.add(sourceReadAgain.indexOf("\tldb (xsp+6), 0"), "\tld b, (xsp+6)");
+        require(AsmPatterns.foldDeadStackRoundtrips(sourceReadAgain).equals(sourceReadAgain),
+            "source-forwarded stack byte must not have a later reader");
+        List<String> noOverwrite = new ArrayList<>(sourceRoundtrip);
+        noOverwrite.remove("\tldb (xsp+6), 0");
+        require(AsmPatterns.foldDeadStackRoundtrips(noOverwrite).equals(noOverwrite), "require stack overwrite");
+        List<String> escapedSource = new ArrayList<>(sourceRoundtrip);
+        escapedSource.add(3, "\tlda xix, xsp+6");
+        require(AsmPatterns.foldDeadStackRoundtrips(escapedSource).equals(escapedSource), "source frame escape");
+        List<String> unmarkedSource = new ArrayList<>(sourceRoundtrip);
+        unmarkedSource.remove(0);
+        require(AsmPatterns.foldDeadStackRoundtrips(unmarkedSource).equals(unmarkedSource), "source forwarding requires ABI");
+        List<String> protectedSource = new ArrayList<>(sourceRoundtrip);
+        protectedSource.add(1, AsmOptimizer.PROTECTED_BEGIN);
+        protectedSource.add(AsmOptimizer.PROTECTED_END);
+        require(AsmPatterns.foldDeadStackRoundtrips(protectedSource).equals(protectedSource), "protected source forwarding");
+        List<String> pointerAfterReload = new ArrayList<>(sourceRoundtrip);
+        pointerAfterReload.add(pointerAfterReload.indexOf("\tldb (xsp+6), 0"), "\tld a, (xhl+1)");
+        require(AsmPatterns.foldDeadStackRoundtrips(pointerAfterReload).contains("\tld a, l"),
+            "unescaped private frame does not alias pointer reads after reload");
+        List<String> noPrivateFrame = new ArrayList<>(pointerAfterReload);
+        noPrivateFrame.remove("\tadd xsp, -8");
+        noPrivateFrame.remove("\tadd xsp, 8");
+        require(AsmPatterns.foldDeadStackRoundtrips(noPrivateFrame).equals(noPrivateFrame),
+            "non-frame memory remains a barrier without private local proof");
+        for (String register : List.of("l", "hl", "xhl")) {
+            String destination = register.equals("l") ? "a" : register.equals("hl") ? "wa" : "xwa";
+            List<String> wideSource = fixture("\tadd xsp, -8", "\tld (xsp+0), " + register,
+                "\tld " + destination + ", 0", "\tld (08828h), " + destination,
+                "\tld " + destination + ", (xsp+0)", "\tld (xsp+0), " + register, "\tadd xsp, 8");
+            require(AsmPatterns.foldDeadStackRoundtrips(wideSource).contains("\tld " + destination + ", " + register),
+                "source-forwarded byte/word/dword " + register);
+        }
+        if (execution) {
+            Path dir = Files.createTempDirectory("stack-source-forwarding-");
+            byte[] before = AsmOptimizerOldIndexTest.assemble(dir, "before", sourceRoundtrip);
+            byte[] after = AsmOptimizerOldIndexTest.assemble(dir, "after", sourceFold);
+            for (int seed = 0; seed < 256; seed++) {
+                var original = AsmOptimizerBytePackingTest.execute(before, seed);
+                var optimized = AsmOptimizerBytePackingTest.execute(after, seed);
+                require(original.state().equals(optimized.state()), "source forwarding registers/flags/RAM");
+                require(original.writes().equals(optimized.writes()), "source forwarding device write width/value/order");
+                require(optimized.cycles() < original.cycles(), "source forwarding reduces cycles");
+            }
+            System.out.println("Stack source forwarding assembled: PASS (512 executions; artifacts " + dir + ")");
+        }
+        System.out.println("Stack source forwarding: PASS");
+    }
+
     private static void executionChecks(List<String> module) throws Exception {
         List<String> original = new ArrayList<>(module);
         original.add(original.indexOf("\tadd xsp, 8"), "\tld (04000h), wa");
@@ -498,8 +573,7 @@ public final class AsmOptimizerRegisterLivenessTest {
             assembly.addAll(variant == 0 ? original : optimized);
             assembly.add("\tend");
             Files.write(dir.resolve(name + ".asm"), assembly);
-            run(dir, Path.of("../../as/bin/asl.exe").toAbsolutePath().normalize().toString(), name + ".asm");
-            run(dir, Path.of("../../as/bin/p2bin.exe").toAbsolutePath().normalize().toString(), "-r", "$-$", name + ".p", name + ".bin");
+            Tlcs900Assembler.assembleBin(dir, name);
             binaries[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
         }
         for (int seed = 0; seed < 16; seed++) {

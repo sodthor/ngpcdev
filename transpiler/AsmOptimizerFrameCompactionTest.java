@@ -85,8 +85,7 @@ public final class AsmOptimizerFrameCompactionTest {
                 if (variant == 1) require(!body.equals(input), "assembled compaction applied");
                 code.addAll(body); code.add("\tend"); String name = "frame" + executions + variant;
                 Files.write(dir.resolve(name + ".asm"), code);
-                AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binaries[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             for (int seed : new int[]{0, 1, 255, 65535, -1}) {

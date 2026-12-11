@@ -50,13 +50,7 @@ public final class AsmOptimizerMemoryCounterTest {
                 asm.addAll(variant == 0 ? body : AsmPatterns.foldByteMemoryCounters(body));
                 asm.add("\tend");
                 Files.write(dir.resolve(name + ".asm"), asm);
-                for (String tool : List.of("asl.exe", "p2bin.exe")) {
-                    List<String> command = new ArrayList<>(List.of("wine", Path.of("../../as/bin", tool).toAbsolutePath().normalize().toString()));
-                    command.addAll(tool.equals("asl.exe") ? List.of(name + ".asm") : List.of("-r", "$-$", name + ".p", name + ".bin"));
-                    Path log = dir.resolve("command.log");
-                    Process p = new ProcessBuilder(command).directory(dir.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
-                    if (p.waitFor() != 0) throw new AssertionError(Files.readString(log));
-                }
+                Tlcs900Assembler.assembleBin(dir, name);
                 bins[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             for (int value = 0; value < 256; value++) for (int flags : new int[]{0, 255}) {

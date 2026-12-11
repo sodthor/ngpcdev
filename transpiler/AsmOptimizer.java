@@ -26,11 +26,12 @@ public class AsmOptimizer {
         }
 
         String inputPath = null, outputPath = null, preOptOutput = null;
-        boolean verbose = false, dryRun = false;
+        boolean verbose = false, dryRun = false, stripComments = false;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
             if ("-v".equals(a))          { verbose = true; }
             else if ("--dry-run".equals(a)) { dryRun = true; verbose = true; }
+            else if ("--strip-comments".equals(a)) { stripComments = true; }
             else if ("--pre-opt-output".equals(a) && i + 1 < args.length) { preOptOutput = args[++i]; }
             else if (inputPath == null)  { inputPath = a; }
             else if (outputPath == null) { outputPath = a; }
@@ -46,6 +47,7 @@ public class AsmOptimizer {
         }
 
         lines = runPasses(lines, verbose);
+        if (stripComments) lines = compactAssemblyBlankLines(stripExplanatoryComments(lines));
 
         int after = lines.size();
         if (verbose) {
@@ -58,6 +60,45 @@ public class AsmOptimizer {
         }
     }
 
+    static List<String> stripExplanatoryComments(List<String> lines) {
+        var out = new ArrayList<String>();
+        for (String line : lines) {
+            String trimmed = line.stripLeading();
+            if (trimmed.startsWith("; register-bank-abi:") || trimmed.startsWith("; function-abi:")
+                    || trimmed.equals("; experimental-loop-register-allocation")
+                    || trimmed.startsWith(PROTECTED_BEGIN) || trimmed.startsWith(PROTECTED_END)
+                    || trimmed.startsWith("; struct-padding")) {
+                out.add(line);
+                continue;
+            }
+            char quote = 0;
+            int comment = -1;
+            for (int i = 0; i < line.length(); i++) {
+                char c = line.charAt(i);
+                if (quote != 0) { if (c == quote) quote = 0; }
+                else if (c == '\'' || c == '"') quote = c;
+                else if (c == ';') { comment = i; break; }
+            }
+            if (comment < 0) out.add(line);
+            else if (!line.substring(0, comment).isBlank()) out.add(line.substring(0, comment).stripTrailing());
+        }
+        return out;
+    }
+
+    static List<String> compactAssemblyBlankLines(List<String> lines) {
+        var out = new ArrayList<String>();
+        for (int i = 0; i < lines.size(); i++) {
+            if (!lines.get(i).isBlank()) { out.add(lines.get(i)); continue; }
+            int next = i + 1;
+            while (next < lines.size() && lines.get(next).isBlank()) next++;
+            if (!out.isEmpty() && next < lines.size()
+                    && (lines.get(next).strip().matches("_[\\w.$]+:")
+                        || lines.get(next).startsWith(PROTECTED_BEGIN))) out.add("");
+            i = next - 1;
+        }
+        return out;
+    }
+
     static List<String> runPasses(List<String> lines, boolean verbose) {
         if (lines.contains("; experimental-loop-register-allocation") && protectedFunctions(lines).isEmpty()) {
             System.err.println("[AsmOptimizer] old experimental output without function fences: leaving unchanged");
@@ -66,21 +107,24 @@ public class AsmOptimizer {
         if (!protectedFunctions(lines).isEmpty())
             System.err.println("[AsmOptimizer] optimizing legacy code and global passes inside experimental functions");
         // global=true includes fenced functions; locality alone does not establish semantic safety.
-        record Pass(String name, java.util.function.UnaryOperator<List<String>> fn, boolean global) {
-            Pass(String name, java.util.function.UnaryOperator<List<String>> fn) { this(name, fn, false); }
+        // functionLocal=true marks strictly intra-procedural passes that never inspect other functions.
+        record Pass(String name, java.util.function.UnaryOperator<List<String>> fn, boolean global, boolean functionLocal) {
+            Pass(String name, java.util.function.UnaryOperator<List<String>> fn) { this(name, fn, false, false); }
+            Pass(String name, java.util.function.UnaryOperator<List<String>> fn, boolean global) { this(name, fn, global, false); }
         }
         List<Pass> passes = List.of(
             new Pass("scheduleIndependentAddressComputations", AsmPatterns::scheduleIndependentAddressComputations, true),
             new Pass("removeUnreferencedLabels[1]",  AsmOptimizer::removeUnreferencedLabels),
-            new Pass("peepholeEliminate",            AsmOptimizer::peepholeEliminate, true),
-            new Pass("eliminateRedundantRegReload",  AsmOptimizer::eliminateRedundantRegReload),
-            new Pass("foldAddSubToIncDec",           linesForPass -> foldAddSubToIncDec(linesForPass, false)),
-            new Pass("foldImmLoadThroughAcc",        AsmOptimizer::foldImmLoadThroughAcc),
-            new Pass("eliminateDeadWaZeroBeforeExtz",AsmOptimizer::eliminateDeadWaZeroBeforeExtz),
-            new Pass("eliminateUnreadPrivateStores", AsmOptimizer::eliminateUnreadPrivateStores),
-            new Pass("eliminateRedundantXorWW",      AsmOptimizer::eliminateRedundantXorWW),
-            new Pass("eliminateByteMasksBeforeExtz", AsmOptimizer::eliminateByteMasksBeforeExtz),
-            new Pass("simplifyByteMaskChains", AsmPatterns::simplifyByteMaskChains, true),
+            new Pass("peepholeEliminate",            AsmOptimizer::peepholeEliminate, true, true),
+            new Pass("eliminateRedundantRegReload",  AsmOptimizer::eliminateRedundantRegReload, false, true),
+            new Pass("foldAddSubToIncDec",           linesForPass -> foldAddSubToIncDec(linesForPass, false), false, true),
+            new Pass("foldImmLoadThroughAcc",        AsmOptimizer::foldImmLoadThroughAcc, false, true),
+            new Pass("eliminateDeadWaZeroBeforeExtz",AsmOptimizer::eliminateDeadWaZeroBeforeExtz, false, true),
+            new Pass("eliminateUnreadPrivateStores", AsmOptimizer::eliminateUnreadPrivateStores, false, true),
+            new Pass("eliminateRedundantXorWW",      AsmOptimizer::eliminateRedundantXorWW, false, true),
+            new Pass("eliminateClearsBeforeCalleeClear", AsmOptimizer::eliminateClearsBeforeCalleeClear, true),
+            new Pass("eliminateByteMasksBeforeExtz", AsmOptimizer::eliminateByteMasksBeforeExtz, false, true),
+            new Pass("simplifyByteMaskChains", AsmPatterns::simplifyByteMaskChains, true, true),
             // mergeConsecutiveShifts: RE-ENABLED. Collapses runs of same-reg shifts
             // into minimal count-1..16 instructions (0=>16 nibble, emitted as literal 16;
             // asl rejects a literal 0). The earlier revert was an implementation defect:
@@ -88,90 +132,226 @@ public class AsmOptimizer {
             // the same two instrs and never merged, while the single-instr `sra 16` form
             // DOES render correctly on real MODE7 hardware (confirmed by hand-merge).
             // Flags are guarded dead before merging. See memory asl-shift-count-write-16-not-0.
-            new Pass("mergeConsecutiveShifts",       AsmOptimizer::mergeConsecutiveShifts),
+            new Pass("mergeConsecutiveShifts",       AsmOptimizer::mergeConsecutiveShifts, false, true),
             // Historical track/color/bounds windows are intentionally not run:
             // their exact game sequence is not a liveness or aliasing proof.
-            new Pass("foldRestoredSingleBitTests", AsmPatterns::foldRestoredSingleBitTests),
-            new Pass("removeRedundantExtz",          AsmOptimizer::removeRedundantExtz),
-            new Pass("foldReloadIntoAluMemOperand",  AsmOptimizer::foldReloadIntoAluMemOperand),
-            new Pass("foldPushImmediate",            AsmOptimizer::foldPushImmediate),
-            new Pass("simplifyZeroCompareBranches",  AsmOptimizer::simplifyZeroCompareBranches),
-            new Pass("foldStackLoadMovePairs",       AsmOptimizer::foldStackLoadMovePairs, true),
-            new Pass("removeRedundantOrAfterAnd",    AsmOptimizer::removeRedundantOrAfterAndForZeroBranch),
+            new Pass("foldRestoredSingleBitTests", AsmPatterns::foldRestoredSingleBitTests, false, true),
+            new Pass("removeRedundantExtz",          AsmOptimizer::removeRedundantExtz, false, true),
+            new Pass("foldReloadIntoAluMemOperand",  AsmOptimizer::foldReloadIntoAluMemOperand, false, true),
+            new Pass("foldPushImmediate",            AsmOptimizer::foldPushImmediate, false, true),
+            new Pass("simplifyZeroCompareBranches",  AsmOptimizer::simplifyZeroCompareBranches, false, true),
+            new Pass("foldStackLoadMovePairs",       AsmOptimizer::foldStackLoadMovePairs, true, true),
+            new Pass("removeRedundantOrAfterAnd",    AsmOptimizer::removeRedundantOrAfterAndForZeroBranch, false, true),
             new Pass("removeUnreferencedLabels[2]",  AsmOptimizer::removeUnreferencedLabels),
-            new Pass("eliminateRedundantRegLoads",   AsmOptimizer::eliminateRedundantRegLoads),
-            new Pass("removeUnusedFrame",            AsmOptimizer::removeUnusedFrame),
-            new Pass("foldAluRegisterRoundtrip",  AsmOptimizer::foldXhlAccumulatorRoundtrip, true),
-            new Pass("eliminateRegisterRoundtrip",   AsmOptimizer::eliminateRegisterRoundtrip, true),
-            new Pass("foldAluReloadRoundtrip",      AsmOptimizer::foldXhlLoadAddRoundtrip, true),
-            new Pass("foldSpillReloadAdd",           AsmOptimizer::foldSpillReloadAdd, true),
-            new Pass("foldImmediateAluStore",       AsmOptimizer::foldXhlImmAddToMem, true),
-            new Pass("invertCondJumpPair",           AsmOptimizer::invertCondJumpPair, true),
-            new Pass("eliminateUnreadPrivateStores[2]", AsmOptimizer::eliminateUnreadPrivateStores),
-            new Pass("eliminateOverwrittenSpills", AsmOptimizer::eliminateOverwrittenSpills),
-            new Pass("forwardPhiAccumulators", AsmOptimizer::forwardPhiAccumulators),
-            new Pass("rescheduleAccumulatorCoordinates", AsmOptimizer::rescheduleAccumulatorCoordinates),
-            new Pass("eliminateOverwrittenSpills[2]", AsmOptimizer::eliminateOverwrittenSpills),
-            new Pass("foldShiftedWordSubtract", AsmOptimizer::foldShiftedWordSubtract),
-            new Pass("fuseZeroExtendedByteLoads", AsmOptimizer::fuseZeroExtendedByteLoads),
-            new Pass("foldDirectLoadCopies", AsmOptimizer::foldDirectLoadCopies, true),
-            new Pass("foldSavedByteAddress", AsmOptimizer::foldSavedByteAddress, true),
+            new Pass("eliminateRedundantRegLoads",   AsmOptimizer::eliminateRedundantRegLoads, false, true),
+            new Pass("removeUnusedFrame",            AsmOptimizer::removeUnusedFrame, false, true),
+            new Pass("foldAluRegisterRoundtrip",  AsmOptimizer::foldXhlAccumulatorRoundtrip, true, true),
+            new Pass("eliminateRegisterRoundtrip",   AsmOptimizer::eliminateRegisterRoundtrip, true, true),
+            new Pass("foldAluReloadRoundtrip",      AsmOptimizer::foldXhlLoadAddRoundtrip, true, true),
+            new Pass("foldSpillReloadAdd",           AsmOptimizer::foldSpillReloadAdd, true, true),
+            new Pass("foldImmediateAluStore",       AsmOptimizer::foldXhlImmAddToMem, true, true),
+            new Pass("invertCondJumpPair",           AsmOptimizer::invertCondJumpPair, true, true),
+            new Pass("eliminateUnreadPrivateStores[2]", AsmOptimizer::eliminateUnreadPrivateStores, false, true),
+            new Pass("eliminateOverwrittenSpills", AsmOptimizer::eliminateOverwrittenSpills, false, true),
+            new Pass("forwardPhiAccumulators", AsmOptimizer::forwardPhiAccumulators, false, true),
+            new Pass("rescheduleAccumulatorCoordinates", AsmOptimizer::rescheduleAccumulatorCoordinates, false, true),
+            new Pass("eliminateOverwrittenSpills[2]", AsmOptimizer::eliminateOverwrittenSpills, false, true),
+            new Pass("foldShiftedWordSubtract", AsmOptimizer::foldShiftedWordSubtract, false, true),
+            new Pass("fuseZeroExtendedByteLoads", AsmOptimizer::fuseZeroExtendedByteLoads, false, true),
+            new Pass("foldDirectLoadCopies", AsmOptimizer::foldDirectLoadCopies, true, true),
+            new Pass("foldSavedByteAddress", AsmOptimizer::foldSavedByteAddress, true, true),
             new Pass("cleanupRegisterValuesAndSaves", AsmPatterns::cleanupRegisterValuesAndSaves, true),
             new Pass("removeUnusedIndexSaves", AsmOptimizer::removeUnusedIndexSaves, true),
             new Pass("promoteAllocatedFrameSlots", AsmOptimizer::promoteAllocatedFrameSlots, true),
             new Pass("compactAllocatedFrames[post-promotion]", AsmOptimizer::compactAllocatedFrames, true),
-            new Pass("foldComputedRegisterCopies", AsmOptimizer::foldComputedRegisterCopies, true),
-            new Pass("layoutPhiCopyBranches", AsmOptimizer::layoutPhiCopyBranches, true),
-            new Pass("foldMasksThroughLogicalShifts", AsmPatterns::foldMasksThroughLogicalShifts, true),
-            new Pass("narrowZeroExtendedByteShifts", AsmPatterns::narrowZeroExtendedByteShifts, true),
-            new Pass("foldByteLoadsToHighLanes", AsmPatterns::foldByteLoadsToHighLanes, true),
-            new Pass("foldHighByteWordOr", AsmPatterns::foldHighByteWordOr, true),
+            new Pass("foldComputedRegisterCopies", AsmOptimizer::foldComputedRegisterCopies, true, true),
+            new Pass("layoutPhiCopyBranches", AsmOptimizer::layoutPhiCopyBranches, true, true),
+            new Pass("foldMasksThroughLogicalShifts", AsmPatterns::foldMasksThroughLogicalShifts, true, true),
+            new Pass("narrowZeroExtendedByteShifts", AsmPatterns::narrowZeroExtendedByteShifts, true, true),
+            new Pass("foldByteLoadsToHighLanes", AsmPatterns::foldByteLoadsToHighLanes, true, true),
+            new Pass("foldHighByteWordOr", AsmPatterns::foldHighByteWordOr, true, true),
             new Pass("foldComparisonBooleanBranches", AsmOptimizerBooleanBranches::run, true),
-            new Pass("branchOnMaterializedCondition", AsmOptimizerBooleanBranches::branchOnSetCondition, true),
+            new Pass("branchOnMaterializedCondition", AsmOptimizerBooleanBranches::branchOnSetCondition, true, true),
             new Pass("reuseRegisterIndexedSymbolAddresses", AsmOptimizerAddressReuse::run, true),
-            new Pass("foldPackedByteStackOr", AsmPatterns::foldPackedByteStackOr, true),
-            new Pass("foldByteMemoryCounters", AsmPatterns::foldByteMemoryCounters, true),
+            new Pass("foldPackedByteStackOr", AsmPatterns::foldPackedByteStackOr, true, true),
+            new Pass("foldByteMemoryCounters", AsmPatterns::foldByteMemoryCounters, true, true),
             // Late allocation/address/mask passes expose dead lanes after the
             // earlier cleanup. Reuse its own fixed point rather than leaving
             // dead normalizations/reloads for a second standalone invocation.
             new Pass("cleanupRegisterValuesAndSaves[final]", AsmPatterns::cleanupRegisterValuesAndSaves, true),
-            new Pass("foldAddSubToIncDec[final]", AsmOptimizer::foldAddSubToIncDec, true),
+            new Pass("foldAddSubToIncDec[final]", AsmOptimizer::foldAddSubToIncDec, true, true),
             new Pass("selectHighWordCopies", AsmPatterns::selectHighWordCopies, true),
-            new Pass("selectFlagDeadMasks", AsmPatterns::selectFlagDeadMasks, true),
+            new Pass("selectFlagDeadMasks", AsmPatterns::selectFlagDeadMasks, true, true),
             new Pass("removeUnusedRegisterSaves[final]", AsmPatterns::removeUnusedRegisterSaves, true),
             new Pass("eliminateCallPrivateStores", AsmPatterns::eliminateCallPrivateStores, true),
             new Pass("cleanupRegisterValuesAndSaves[call-frames]", AsmPatterns::cleanupRegisterValuesAndSaves, true),
             new Pass("foldByteReturnCopies", AsmPatterns::foldByteReturnCopies, true),
             new Pass("allocateFreeOrdinaryRegisters", AsmOptimizerQAllocation::allocateOrdinary, true),
+            new Pass("foldDirectLoadCopies[post-alloc]", AsmOptimizer::foldDirectLoadCopies, true, true),
+            new Pass("foldCommutativeAluIntoReg", AsmPatterns::foldCommutativeAluIntoReg, true, true),
             new Pass("packByteHomesAndPointerRegions", AsmOptimizerBytePacking::run, true),
             new Pass("allocateLocalPointerRegions", AsmOptimizerPointerRegions::run, true),
             new Pass("allocateFreeQWords", AsmOptimizerQAllocation::run, true),
             // Frame recognizers must see the original allocation/cleanup pairs.
-            new Pass("mergeConsecutiveImmediateOps", AsmOptimizer::mergeConsecutiveImmediateOps, true),
-            new Pass("forwardOrdinaryBankCopySources", AsmPatterns::forwardOrdinaryBankCopySources, true),
+            new Pass("mergeConsecutiveImmediateOps", AsmOptimizer::mergeConsecutiveImmediateOps, true, true),
+            new Pass("forwardOrdinaryBankCopySources", AsmPatterns::forwardOrdinaryBankCopySources, true, true),
             new Pass("foldImmediateBankCopies", AsmPatterns::foldImmediateBankCopies, true),
-            new Pass("eliminateAvailableRegisterCopies[final]", AsmPatterns::eliminateAvailableRegisterCopies, true),
-            new Pass("eliminateAvailableStackReloads[final]", AsmPatterns::eliminateAvailableStackReloads, true),
+            new Pass("eliminateAvailableRegisterCopies[final]", AsmPatterns::eliminateAvailableRegisterCopies, true, true),
+            new Pass("eliminateAvailableStackReloads[final]", AsmPatterns::eliminateAvailableStackReloads, true, true),
+            new Pass("forwardStackStoresToFreeRegisters", AsmPatterns::forwardStackStoresToFreeRegisters, true, true),
+            new Pass("foldDerivedTemporaries[late]", AsmOptimizerPointerRegions::foldDerivedTemporariesLate, true),
             new Pass("foldSymbolBaseStores[final]", AsmPatterns::foldSymbolBaseStores, true),
+            new Pass("foldSingleUseSymbolOffsets", AsmPatterns::foldSingleUseSymbolOffsets, true),
             new Pass("eliminateUnreadCallFrameStores[final]", AsmPatterns::eliminateUnreadCallFrameStores, true),
             new Pass("foldRegisterBoundCounterCopies[final]", AsmPatterns::foldRegisterBoundCounterCopies, true),
             new Pass("foldCompareRegisterCopies[final]", AsmPatterns::foldCompareRegisterCopies, true),
-            new Pass("eliminateLatePointerReloads[final]", AsmPatterns::eliminateLatePointerReloads, true)
+            new Pass("eliminateLatePointerReloads[final]", AsmPatterns::eliminateLatePointerReloads, true),
+            new Pass("foldImmediateMemoryStores[final]", AsmPatterns::foldImmediateMemoryStores, true),
+            new Pass("foldDeadStackRoundtrips[final]", AsmPatterns::foldDeadStackRoundtrips, true, true),
+            new Pass("rematerializeByteIndexedPointers", AsmPatterns::rematerializeByteIndexedPointers, true),
+            new Pass("foldNarrowingShiftCopies", AsmPatterns::foldNarrowingShiftCopies, true),
+            new Pass("mergeSeparatedStackAdjustments", AsmPatterns::mergeSeparatedStackAdjustments, true),
+            new Pass("foldCopyThroughDeadTemporary", AsmPatterns::foldCopyThroughDeadTemporary, true),
+            new Pass("foldByteCopyThroughDeadTemporary", AsmPatterns::foldByteCopyThroughDeadTemporary, true),
+            new Pass("eliminateAvailableRegisterCopies[after-byte-copies]", AsmPatterns::eliminateAvailableRegisterCopies, true, true),
+            new Pass("eliminateClearsBeforeCalleeClear[final]", AsmOptimizer::eliminateClearsBeforeCalleeClear, true),
+            new Pass("foldDirectAndSwappedCompares", AsmPatterns::foldDirectAndSwappedCompares, true),
+            new Pass("forwardStackStoresToFreeRegisters[after-compares]", AsmPatterns::forwardStackStoresToFreeRegisters, true, true),
+            new Pass("hoistCommonBranchAddress", AsmOptimizerAddressReuse::hoistCommonBranchAddress, true),
+            new Pass("foldLoadIntoImmediateCompare", AsmPatterns::foldLoadIntoImmediateCompare, true),
+            new Pass("foldInPlaceCounterIncrements", AsmPatterns::foldInPlaceCounterIncrements, true),
+            new Pass("strengthReduceStridedZeroLoops", AsmPatterns::strengthReduceStridedZeroLoops, true),
+            new Pass("foldAdjacentStackReloads", AsmPatterns::foldAdjacentStackReloads, true, true),
+            new Pass("foldAbsolutePointerStores", AsmPatterns::foldAbsolutePointerStores, true),
+            new Pass("eliminateDeadByteMasks", AsmPatterns::eliminateDeadByteMasks, true),
+            new Pass("foldAddSubToIncDec[cfg]", linesForPass -> foldAddSubToIncDec(linesForPass, true, true), true, true),
+            new Pass("foldPackedByteLaneLoads", AsmPatterns::foldPackedByteLaneLoads, true),
+            new Pass("foldImmediateAddIntoDisplacement", AsmPatterns::foldImmediateAddIntoDisplacement, true),
+            new Pass("eliminateRedundantLoads[late]", linesForPass -> Boolean.parseBoolean(System.getProperty("ngpc.repeatedRegisterCopies", "true"))
+                ? AsmPatterns.eliminateRedundantLoads(linesForPass) : new ArrayList<>(linesForPass), true, true),
+            new Pass("eliminateRepeatedRegisterCopies", AsmPatterns::eliminateRepeatedRegisterCopies, true, true),
+            new Pass("eliminateDeadPrivateStackStores", AsmPatterns::eliminateDeadPrivateStackStores, true),
+            new Pass("eliminateDeadZeroExtensions[late]", AsmPatterns::eliminateDeadZeroExtensions, true),
+            new Pass("narrowLocalRegisterSaves", AsmPatterns::narrowLocalRegisterSaves, true, true),
+            new Pass("eliminateDeadRegisterCopies[final]", AsmPatterns::eliminateDeadRegisterCopies, true),
+            new Pass("shrinkWrapEarlyExits", AsmOptimizer::shrinkWrapEarlyExits, true),
+            new Pass("selectTier2Instructions", AsmPatterns::selectTier2Instructions, true),
+            new Pass("branchOnMaterializedCondition[late]", AsmOptimizerBooleanBranches::branchOnSetCondition, true, true),
+            new Pass("strengthReduceAffineLoopAddresses", AsmPatterns::strengthReduceAffineLoopAddresses, true),
+            new Pass("rerollVramInitializationStores", AsmPatterns::rerollVramInitializationStores, true),
+            new Pass("foldPushRegistersAndStack", AsmPatterns::foldPushRegistersAndStack, true, true),
+            new Pass("rotateLoopBackedges", AsmOptimizer::rotateLoopBackedges, true, true),
+            new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls)
         );
 
-        for (Pass p : passes) {
+        boolean timePasses = Boolean.getBoolean("ngpc.timePasses");
+        boolean parallelOpt = Boolean.parseBoolean(System.getProperty("ngpc.parallelOpt", "true"));
+        for (int idx = 0; idx < passes.size(); ) {
+            Pass p = passes.get(idx);
+            if (parallelOpt && p.functionLocal() && lines.size() >= 1000) {
+                int endIdx = idx + 1;
+                while (endIdx < passes.size() && passes.get(endIdx).functionLocal()) endIdx++;
+                FunctionSplit split = splitFunctions(lines);
+                if (split != null && split.functions().size() >= 2) {
+                    int batchLen = endIdx - idx;
+                    List<Pass> batch = passes.subList(idx, endIdx);
+                    long t0 = timePasses ? System.nanoTime() : 0L;
+                    int beforeAll = lines.size();
+                    List<String> headerMarkers = split.headerMarkers();
+                    int markerCount = headerMarkers.size();
+                    List<List<String>> optimized = split.functions().parallelStream().map(chunk -> {
+                        boolean isFenced = !chunk.isEmpty() && chunk.get(0).startsWith(PROTECTED_BEGIN);
+                        List<String> cur = new ArrayList<>(chunk.size() + markerCount);
+                        cur.addAll(headerMarkers);
+                        cur.addAll(chunk);
+                        for (Pass bp : batch) {
+                            if (isFenced && !bp.global()) continue;
+                            cur = bp.fn().apply(cur);
+                        }
+                        return cur.subList(markerCount, cur.size());
+                    }).toList();
+                    lines = split.reassemble(optimized);
+                    if (timePasses) {
+                        long ms = (System.nanoTime() - t0) / 1_000_000L;
+                        if (ms >= 20) System.err.printf("[time] %5d ms  [parallel x%d: %s..%s] (%d -> %d)%n",
+                            ms, batchLen, batch.get(0).name(), batch.get(batchLen - 1).name(), beforeAll, lines.size());
+                    }
+                    if (verbose && lines.size() != beforeAll) {
+                        System.err.printf("[AsmOptimizer] %-40s %d → %d (-%d)%n",
+                            batch.get(0).name() + (batchLen > 1 ? ".." + batch.get(batchLen - 1).name() : ""),
+                            beforeAll, lines.size(), beforeAll - lines.size());
+                    }
+                    idx = endIdx;
+                    continue;
+                }
+            }
             int before = lines.size();
+            long t0 = timePasses ? System.nanoTime() : 0L;
             lines = p.name().startsWith("removeUnreferencedLabels")
                 ? removeLabelsOutsideProtected(lines, p.fn())
                 : p.global()
                     ? p.fn().apply(lines)
                     : optimizeUnprotected(lines, p.fn());
+            if (timePasses) {
+                long ms = (System.nanoTime() - t0) / 1_000_000L;
+                if (ms >= 20) System.err.printf("[time] %5d ms  %-44s (%d -> %d)%n", ms, p.name(), before, lines.size());
+            }
             if (verbose && lines.size() != before) {
                 System.err.printf("[AsmOptimizer] %-40s %d → %d (-%d)%n",
                         p.name(), before, lines.size(), before - lines.size());
             }
+            idx++;
         }
         return lines;
+    }
+
+    record FunctionSplit(List<String> preamble, List<List<String>> functions, List<String> epilogue, List<String> headerMarkers) {
+        List<String> reassemble(List<List<String>> optimized) {
+            int total = preamble.size() + epilogue.size();
+            for (List<String> fn : optimized) total += fn.size();
+            List<String> out = new ArrayList<>(total);
+            out.addAll(preamble);
+            for (List<String> fn : optimized) out.addAll(fn);
+            out.addAll(epilogue);
+            return out;
+        }
+    }
+
+    static FunctionSplit splitFunctions(List<String> lines) {
+        int n = lines.size();
+        List<Integer> boundaries = new ArrayList<>();
+        boolean inFence = false;
+        int epilogueStart = n;
+        for (int i = 0; i < n; i++) {
+            String line = lines.get(i);
+            if (!inFence) {
+                if (line.startsWith(PROTECTED_BEGIN)) {
+                    boundaries.add(i);
+                    inFence = true;
+                } else if (AsmPatterns.isGlobalLabelRaw(line)) {
+                    boundaries.add(i);
+                } else if (AsmPatterns.coreLower(line).equals("end")) {
+                    epilogueStart = i;
+                    break;
+                }
+            } else if (line.startsWith(PROTECTED_END)) {
+                inFence = false;
+            }
+        }
+        if (inFence || boundaries.size() < 2) return null;
+        int firstStart = boundaries.get(0);
+        List<String> preamble = lines.subList(0, firstStart);
+        List<String> markers = new ArrayList<>(2);
+        if (lines.contains(AsmPatterns.BANK_ZERO_ABI)) markers.add(AsmPatterns.BANK_ZERO_ABI);
+        if (lines.contains("; experimental-loop-register-allocation")) markers.add("; experimental-loop-register-allocation");
+        List<List<String>> functions = new ArrayList<>(boundaries.size());
+        for (int b = 0; b < boundaries.size(); b++) {
+            int from = boundaries.get(b);
+            int to = b + 1 < boundaries.size() ? boundaries.get(b + 1) : epilogueStart;
+            functions.add(lines.subList(from, to));
+        }
+        List<String> epilogue = lines.subList(epilogueStart, n);
+        return new FunctionSplit(preamble, functions, epilogue, markers);
     }
 
     static final String PROTECTED_BEGIN = "; experimental-register-function-begin ";
@@ -200,14 +380,15 @@ public class AsmOptimizer {
      */
     static List<String> forwardAllocatedCounters(List<String> lines) {
         List<String> out = new ArrayList<>(lines);
-        List<String> module = lines.stream().map(l -> l.split(";", 2)[0].strip()).filter(l -> !l.isEmpty()).toList();
+        List<String> module = lines.stream().map(AsmPatterns::stripComment).filter(l -> !l.isEmpty()).toList();
+        Map<String, Integer> moduleTokenLines = AsmPatterns.countIdentLines(module, false);
         List<ProtectedFunction> functions = protectedFunctions(lines);
         for (int fi = functions.size() - 1; fi >= 0; fi--) {
             ProtectedFunction function = functions.get(fi);
             List<Integer> positions = new ArrayList<>();
             List<String> code = new ArrayList<>();
             for (int i = function.start + 1; i < function.end - 1; i++) {
-                String core = out.get(i).split(";", 2)[0].strip();
+                String core = AsmPatterns.stripComment(out.get(i));
                 if (!core.isEmpty()) { positions.add(i); code.add(core); }
             }
             int frameLine = 1, saves = 0;
@@ -217,7 +398,7 @@ public class AsmOptimizer {
             int end = code.size() - saves - 2;
             if (!frame.matches() || end <= frameLine || !code.get(end).equals("add xsp, " + frame.group(1))) continue;
             int bytes = Integer.parseInt(frame.group(1));
-            Map<Integer, Integer> depths = contextDepths(code, frameLine + 1, end, module);
+            Map<Integer, Integer> depths = contextDepths(code, frameLine + 1, end, module, moduleTokenLines);
             if (depths == null) continue;
             Pattern copy = Pattern.compile("ld xwa, (x(?:bc|de|hl|ix|iy|iz))");
             for (int i = end - 7; i > frameLine; i--) {
@@ -581,15 +762,37 @@ public class AsmOptimizer {
         return live[Math.min(at, n)] != 0;
     }
 
+    private static final Pattern PATTERN_CTX_BAD_REG = Pattern.compile("\\b(?:sr|rfp|f|sp|qsp)\\b");
+    private static final Pattern PATTERN_CTX_ALLOWED = Pattern.compile("(?:ld|lda|add|sub|adc|sbc|and|or|xor|cp|sla|srl|sra|extz|exts|bit|scc|inc|dec|divs|push|pop|jr|jrl) .+");
+    private static final Pattern PATTERN_CTX_XSP_SLOT = Pattern.compile("\\(xsp\\+\\d+\\)");
+    private static final Pattern PATTERN_CTX_XSP_ADJ = Pattern.compile("(?:add xsp, -?\\d+|(?:inc|dec) \\d+, xsp)");
+    private static final Pattern PATTERN_CTX_PUSH = Pattern.compile("(push|pop) (\\w+)");
+    private static final Pattern PATTERN_CTX_ADJUST = Pattern.compile("add xsp, (-?\\d+)|(?:inc|dec) (\\d+), xsp");
+    private static final Pattern PATTERN_CTX_BRANCH = Pattern.compile("(?:jr|jrl) (?:(\\w+),\\s*)?(\\.[\\w.$]+)");
+
     private static Map<Integer, Integer> contextDepths(List<String> code, int first, int end, List<String> module) {
+        return contextDepths(code, first, end, module, AsmPatterns.countIdentLines(module, false));
+    }
+
+    private static Map<Integer, Integer> contextDepths(List<String> code, int first, int end, List<String> module,
+            Map<String, Integer> moduleTokenLines) {
         Map<String, Integer> labels = new HashMap<>();
         for (int i = first; i <= end; i++)
             if (code.get(i).endsWith(":")) labels.put(code.get(i).substring(0, code.get(i).length() - 1), i);
-        for (String label : labels.keySet()) {
-            Pattern reference = Pattern.compile("(?<![\\w.$])" + Pattern.quote(label) + "(?![\\w.$])");
-            long local = code.subList(first, end).stream().filter(l -> reference.matcher(l).find()).count();
-            long total = module.stream().filter(l -> reference.matcher(l).find()).count();
-            if (local != total) return null; // extra entry or address escape outside the function
+        if (!labels.isEmpty()) {
+            Map<String, Integer> localTokenLines = AsmPatterns.countIdentLines(code.subList(first, end), false);
+            for (String label : labels.keySet()) {
+                if (AsmPatterns.isAllIdentChars(label)) {
+                    int local = localTokenLines.getOrDefault(label, 0);
+                    int total = moduleTokenLines.getOrDefault(label, 0);
+                    if (local != total) return null;
+                } else {
+                    Pattern reference = Pattern.compile("(?<![\\w.$])" + Pattern.quote(label) + "(?![\\w.$])");
+                    long local = code.subList(first, end).stream().filter(l -> reference.matcher(l).find()).count();
+                    long total = module.stream().filter(l -> reference.matcher(l).find()).count();
+                    if (local != total) return null; // extra entry or address escape outside the function
+                }
+            }
         }
         Map<Integer, Integer> depths = new HashMap<>();
         ArrayDeque<int[]> work = new ArrayDeque<>();
@@ -603,26 +806,27 @@ public class AsmOptimizer {
             if (previous != null) { if (previous != delta) return null; else continue; }
             String instruction = code.get(i);
             if (instruction.endsWith(":")) { work.add(new int[]{i + 1, delta}); continue; }
-            if (instruction.matches(".*\\b(?:sr|rfp|f|sp|qsp)\\b.*")) return null;
+            if (PATTERN_CTX_BAD_REG.matcher(instruction).find()) return null;
             if (instruction.startsWith("lda ") && instruction.contains("xsp")) return null;
             if (instruction.startsWith("call ")) {
                 if (!divisionFallbackAt(code, i - 3) || !divisionPreservesBank(module)
                         || !divisionUsesPrivateStack(module)) return null;
-            } else if (!instruction.matches("(?:ld|lda|add|sub|adc|sbc|and|or|xor|cp|sla|srl|sra|extz|exts|bit|scc|inc|dec|divs|push|pop|jr|jrl) .+")) return null;
-            if (instruction.replaceAll("\\(xsp\\+\\d+\\)", "").contains("xsp")
-                    && !instruction.matches("(?:add xsp, -?\\d+|(?:inc|dec) \\d+, xsp)")) return null;
-            Matcher push = Pattern.compile("(push|pop) (\\w+)").matcher(instruction);
+            } else if (!PATTERN_CTX_ALLOWED.matcher(instruction).matches()) return null;
+            if (instruction.contains("xsp")
+                    && PATTERN_CTX_XSP_SLOT.matcher(instruction).replaceAll("").contains("xsp")
+                    && !PATTERN_CTX_XSP_ADJ.matcher(instruction).matches()) return null;
+            Matcher push = PATTERN_CTX_PUSH.matcher(instruction);
             if (push.matches()) {
                 int width = contextRegisterBytes(push.group(2));
                 if (width == 0) return null;
                 delta += push.group(1).equals("push") ? -width : width;
             }
-            Matcher adjust = Pattern.compile("add xsp, (-?\\d+)|(?:inc|dec) (\\d+), xsp").matcher(instruction);
+            Matcher adjust = PATTERN_CTX_ADJUST.matcher(instruction);
             if (adjust.matches()) delta += adjust.group(1) != null ? Integer.parseInt(adjust.group(1))
                 : Integer.parseInt(adjust.group(2)) * (instruction.startsWith("dec ") ? -1 : 1);
             if (delta > 0) return null;
-            Matcher branch = Pattern.compile("(?:jr|jrl) (?:(\\w+),\\s*)?(\\.[\\w.$]+)").matcher(instruction);
             if (instruction.startsWith("jr")) {
+                Matcher branch = PATTERN_CTX_BRANCH.matcher(instruction);
                 if (!branch.matches() || !labels.containsKey(branch.group(2))) return null;
                 work.add(new int[]{labels.get(branch.group(2)), delta});
                 if (branch.group(1) == null) continue;
@@ -634,15 +838,16 @@ public class AsmOptimizer {
 
     private static List<String> rewriteAllocatedContexts(List<String> lines, boolean compact) {
         List<String> out = new ArrayList<>(lines);
-        List<String> module = lines.stream().map(l -> l.split(";", 2)[0].strip())
+        List<String> module = lines.stream().map(AsmPatterns::stripComment)
             .filter(l -> !l.isEmpty()).toList();
+        Map<String, Integer> moduleTokenLines = AsmPatterns.countIdentLines(module, false);
         List<ProtectedFunction> functions = protectedFunctions(lines);
         for (int fi = functions.size() - 1; fi >= 0; fi--) {
             ProtectedFunction function = functions.get(fi);
             List<Integer> positions = new ArrayList<>();
             List<String> code = new ArrayList<>();
             for (int i = function.start + 1; i < function.end - 1; i++) {
-                String core = out.get(i).split(";", 2)[0].strip();
+                String core = AsmPatterns.stripComment(out.get(i));
                 if (!core.isEmpty()) { positions.add(i); code.add(core); }
             }
             List<String> saved = new ArrayList<>();
@@ -673,7 +878,7 @@ public class AsmOptimizer {
                 if (body.stream().noneMatch(l -> alias.matcher(l).find())) unused.add(reg);
             }
             if (!compact && unused.isEmpty()) continue;
-            Map<Integer, Integer> depth = contextDepths(code, frameLine + 1, end, module);
+            Map<Integer, Integer> depth = contextDepths(code, frameLine + 1, end, module, moduleTokenLines);
             if (depth == null) continue;
             boolean balanced = true;
             // Relocating XSP can change flags from any stack adjustment, not
@@ -750,15 +955,16 @@ public class AsmOptimizer {
     // unchanged; new callee saves do not shift locals below the outer frame.
     static List<String> promoteAllocatedFrameSlots(List<String> lines) {
         List<String> out = new ArrayList<>(lines);
-        List<String> module = lines.stream().map(l -> l.split(";", 2)[0].strip())
+        List<String> module = lines.stream().map(AsmPatterns::stripComment)
                 .filter(l -> !l.isEmpty()).toList();
+        Map<String, Integer> moduleTokenLines = AsmPatterns.countIdentLines(module, false);
         List<ProtectedFunction> functions = protectedFunctions(lines);
         for (int fi = functions.size() - 1; fi >= 0; fi--) {
             ProtectedFunction function = functions.get(fi);
             List<String> code = new ArrayList<>();
             List<Integer> positions = new ArrayList<>();
             for (int i = function.start + 1; i < function.end; i++) {
-                String core = out.get(i).split(";", 2)[0].strip();
+                String core = AsmPatterns.stripComment(out.get(i));
                 if (!core.isEmpty()) { code.add(core); positions.add(i); }
             }
             if (code.size() < 4 || !code.get(code.size() - 1).equals("ret")) continue;
@@ -776,7 +982,7 @@ public class AsmOptimizer {
             for (int i = 0; i < saved.size(); i++) mirrored &= code.get(end + 1 + i)
                     .equals("pop " + saved.get(saved.size() - 1 - i));
             if (!mirrored) continue;
-            Map<Integer, Integer> depths = contextDepths(code, frameLine + 1, end, module);
+            Map<Integer, Integer> depths = contextDepths(code, frameLine + 1, end, module, moduleTokenLines);
             if (depths == null) continue;
             List<String> free = new ArrayList<>();
             for (String bank : BankRegisterConfig.extend(List.of("xwa2", "xbc2", "xhl2", "xde2", "xwa1", "xbc1", "xhl1", "xde1"))) {
@@ -1914,6 +2120,40 @@ public class AsmOptimizer {
     }
 
     static OptionalLong parseAsmImmediate(String s) {
+        int len = s.length();
+        int start = 0;
+        while (start < len && s.charAt(start) <= ' ') start++;
+        while (len > start && s.charAt(len - 1) <= ' ') len--;
+        if (start == len) return OptionalLong.empty();
+        boolean neg = false;
+        char c0 = s.charAt(start);
+        if (c0 == '-') {
+            neg = true;
+            start++;
+            if (start == len) return OptionalLong.empty();
+            c0 = s.charAt(start);
+        }
+        int radix = 10;
+        if (c0 == '0' && start + 1 < len && (s.charAt(start + 1) == 'x' || s.charAt(start + 1) == 'X')) {
+            radix = 16;
+            start += 2;
+            if (start == len) return OptionalLong.empty();
+        } else if (len - start >= 2 && (s.charAt(len - 1) == 'h' || s.charAt(len - 1) == 'H')) {
+            radix = 16;
+            len--;
+        } else if (c0 < '0' || c0 > '9') {
+            if (c0 != '+') return OptionalLong.empty();
+        }
+        for (int i = start; i < len; i++) {
+            char c = s.charAt(i);
+            if (i == start && (c == '+' || c == '-')) continue;
+            if (radix == 10) {
+                if (c < '0' || c > '9') return OptionalLong.empty();
+            } else {
+                boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!hex) return OptionalLong.empty();
+            }
+        }
         try { return OptionalLong.of(parseSignedImm(s)); }
         catch (NumberFormatException e) { return OptionalLong.empty(); }
     }
@@ -2040,17 +2280,46 @@ public class AsmOptimizer {
 
     /** The byte and wider logical operations agree on Z but can differ on S/P/H. */
     static boolean flagsDeadOnBranchSuccessors(List<String> lines, int branch, String target) {
+        int[] range = enclosingFunctionRange(lines, branch);
+        List<String> slice = lines.subList(range[0], range[1]);
+        Map<String, Integer> labels = collectLocalLabels(slice);
+        Integer destination = labels.get(target.toLowerCase(Locale.ROOT));
+        if (destination == null) return false;
+        return flagsDeadFromStarts(slice, labels, List.of(branch - range[0] + 1, destination));
+    }
+
+    /** True when every path after index overwrites all flags before any flag read. */
+    static boolean flagsDeadAfterInstruction(List<String> lines, int index) {
+        int[] range = enclosingFunctionRange(lines, index);
+        List<String> slice = lines.subList(range[0], range[1]);
+        return flagsDeadFromStarts(slice, collectLocalLabels(slice), List.of(index - range[0] + 1));
+    }
+
+    private static int[] enclosingFunctionRange(List<String> lines, int index) {
+        int start = index;
+        while (start >= 0 && !lines.get(start).split(";", 2)[0].strip().matches("_[\\w.$]+:")) start--;
+        if (start < 0) return new int[]{0, lines.size()};
+        int end = index + 1;
+        while (end < lines.size()) {
+            String core = lines.get(end).split(";", 2)[0].strip();
+            if (core.matches("_[\\w.$]+:") || core.equalsIgnoreCase("end")) break;
+            end++;
+        }
+        return new int[]{start, end};
+    }
+
+    private static Map<String, Integer> collectLocalLabels(List<String> lines) {
         Map<String, Integer> labels = new HashMap<>();
         for (int i = 0; i < lines.size(); i++) {
             String t = lines.get(i).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
             if (t.endsWith(":")) labels.put(t.substring(0, t.length() - 1), i);
         }
-        Integer destination = labels.get(target.toLowerCase(Locale.ROOT));
-        if (destination == null) return false;
-        ArrayDeque<Integer> work = new ArrayDeque<>();
+        return labels;
+    }
+
+    private static boolean flagsDeadFromStarts(List<String> lines, Map<String, Integer> labels, List<Integer> starts) {
+        ArrayDeque<Integer> work = new ArrayDeque<>(starts);
         Set<Integer> seen = new HashSet<>();
-        work.add(branch + 1);
-        work.add(destination);
         while (!work.isEmpty()) {
             int i = work.removeFirst();
             if (i >= lines.size() || seen.size() > 1000) return false;
@@ -2058,10 +2327,21 @@ public class AsmOptimizer {
             String t = lines.get(i).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
             if (t.isEmpty() || t.startsWith(".") && t.endsWith(":")) {
                 work.add(i + 1);
-            } else if (t.matches("(?:cp|add|sub|and|or|xor)\\s+.+")) {
-                // All flags potentially changed by the removed OR are now overwritten.
-            } else if (t.matches("(?:ld|lda|extz|inc|dec)\\s+.+") && !t.matches(".*\\b(?:sr|f|rfp)\\b.*")) {
+            } else if (t.matches("(?:cp[bw]?|add[bw]?|sub[bw]?|and|or|xor)\\s+.+")
+                    || t.matches("(?:sla|sra|srl|sll)\\s+(?:1[0-6]|[1-9]),\\s*.+")) {
+                // All flags potentially changed are now overwritten.
+            } else if (t.matches("(?:ld[bw]?|lda|extz|exts|inc|dec|pushw?|pop)\\s+.+")
+                    && !t.matches(".*\\b(?:sr|f|rfp|af)\\b.*")) {
                 work.add(i + 1);
+            } else if (t.startsWith("bit ")) {
+                int j = i + 1;
+                while (j < lines.size() && lines.get(j).split(";", 2)[0].strip().isEmpty()) j++;
+                if (j >= lines.size()) return false;
+                Matcher zBranch = Pattern.compile("(?:jr|jrl|jp)\\s+(?:z|nz),\\s*([.\\w$]+)").matcher(
+                    lines.get(j).split(";", 2)[0].strip().toLowerCase(Locale.ROOT));
+                if (!zBranch.matches() || !labels.containsKey(zBranch.group(1))) return false;
+                work.add(j + 1);
+                work.add(labels.get(zBranch.group(1)));
             } else {
                 Matcher jump = Pattern.compile("(?:jr|jrl|jp)\\s+([.\\w$]+)").matcher(t);
                 if (!jump.matches() || !labels.containsKey(jump.group(1))) return false;
@@ -2069,6 +2349,330 @@ public class AsmOptimizer {
             }
         }
         return true;
+    }
+
+    /** Hoist zero-dependency early-exit guards ahead of prologue pushes and frame
+     * allocation in VOID_SCRATCH_ABI functions, preserving exact memory effects and
+     * verifying that the main path does not consume flags from the hoisted guard. */
+    static List<String> shrinkWrapEarlyExits(List<String> lines) {
+        var out = new ArrayList<>(lines);
+        if (!lines.contains(AsmPatterns.BANK_ZERO_ABI)) return out;
+        String allText = String.join("\n", out);
+        for (int start = out.size() - 1; start >= 0; start--) {
+            String header = out.get(start).split(";", 2)[0].strip();
+            if (!header.matches("_[\\w.$]+:")) continue;
+            int end = start + 1;
+            while (end < out.size() && !out.get(end).split(";", 2)[0].strip().matches("_[\\w.$]+:")
+                    && !out.get(end).split(";", 2)[0].strip().equalsIgnoreCase("end")) end++;
+            boolean voidScratch = false;
+            for (int k = start + 1; k < end; k++) {
+                String raw = out.get(k).strip();
+                if (raw.equals(AsmPatterns.VOID_SCRATCH_ABI)) voidScratch = true;
+                if (!raw.split(";", 2)[0].isBlank()) break;
+            }
+            if (!voidScratch) continue;
+            var pos = new ArrayList<Integer>();
+            var code = new ArrayList<AsmPatterns.Instruction>();
+            for (int k = start + 1; k < end; k++) {
+                String c = out.get(k).split(";", 2)[0].strip();
+                if (c.isEmpty() || c.toLowerCase(Locale.ROOT).matches("[\\w.$]+\\s+(?:equ|eval)\\s+.+")) continue;
+                pos.add(k); code.add(AsmPatterns.parse(out.get(k)));
+            }
+            int saves = 0, savedBytes = 0;
+            var savedLanes = new HashSet<String>();
+            while (saves < code.size() && code.get(saves).op().equals("push")
+                    && AsmPatterns.registerBytes(code.get(saves).left()).size() >= 2) {
+                var lb = AsmPatterns.registerBytes(code.get(saves).left());
+                savedLanes.addAll(lb);
+                savedBytes += lb.size();
+                saves++;
+            }
+            int last = code.size() - 1;
+            if (last <= 2 * saves || !code.get(last).equals(new AsmPatterns.Instruction("ret", "", ""))) continue;
+            boolean mirrored = true;
+            for (int k = 0; k < saves; k++)
+                if (!code.get(last - 1 - k).equals(new AsmPatterns.Instruction("pop", code.get(k).left(), ""))) mirrored = false;
+            if (!mirrored) continue;
+            int body = saves, epilogueEnd = last - saves;
+            int frame = 0;
+            if (body < epilogueEnd && code.get(body).op().equals("add")
+                    && code.get(body).left().equals("xsp") && code.get(body).right().matches("-\\d+")) {
+                frame = Integer.parseInt(code.get(body).right().substring(1));
+                epilogueEnd--;
+                if (epilogueEnd <= body || !(code.get(epilogueEnd).equals(
+                        new AsmPatterns.Instruction("add", "xsp", Integer.toString(frame)))
+                        || (frame <= 8 && code.get(epilogueEnd).equals(
+                            new AsmPatterns.Instruction("inc", Integer.toString(frame), "xsp"))))) continue;
+                body++;
+            } else if (body < epilogueEnd && code.get(body).op().equals("dec")
+                    && code.get(body).right().equals("xsp") && code.get(body).left().matches("[1-8]")) {
+                frame = Integer.parseInt(code.get(body).left());
+                epilogueEnd--;
+                if (epilogueEnd <= body || !(code.get(epilogueEnd).equals(
+                        new AsmPatterns.Instruction("add", "xsp", Integer.toString(frame)))
+                        || code.get(epilogueEnd).equals(
+                            new AsmPatterns.Instruction("inc", Integer.toString(frame), "xsp")))) continue;
+                body++;
+            }
+            if (saves == 0 && frame == 0) continue;
+            // Reject any extra ret inside body.
+            boolean midRet = false;
+            for (int k = body; k < epilogueEnd; k++)
+                if (code.get(k).op().matches("ret|reti|retd")) { midRet = true; break; }
+            if (midRet || body + 2 >= epilogueEnd) continue;
+
+            // Shape B: ld a, (_sym) ; [ld R_copy, a] ; or a, a ; jr/jrl NZ|Z, .Lmain ; ldb (xsp+K), IMM ; jr/jrl .Lexit ; .Lmain:
+            // where .Lexit: ld a, (xsp+K) ; ld (_sym2), a ; [add xsp, frame] ; pop... ; ret
+            int k = body;
+            var load = code.get(k);
+            if (saves >= 2 && load.op().equals("ld") && load.left().equals("a") && load.right().matches("\\(_[\\w.$]+(?:\\+\\d+)?\\)")) {
+                int copyIdx = -1;
+                int afterLoad = k + 1;
+                if (afterLoad < epilogueEnd && code.get(afterLoad).op().equals("ld")
+                        && code.get(afterLoad).right().equals("a")
+                        && ((AsmPatterns.registerBytes(code.get(afterLoad).left()).size() == 1
+                                && !code.get(afterLoad).left().equals("a")
+                                && savedLanes.containsAll(AsmPatterns.registerBytes(code.get(afterLoad).left())))
+                            || (frame > 0 && AsmPatterns.stackMemory(code.get(afterLoad).left())
+                                && Integer.parseInt(code.get(afterLoad).left().substring(5, code.get(afterLoad).left().length() - 1)) < frame))) {
+                    copyIdx = afterLoad;
+                    afterLoad++;
+                }
+                if (afterLoad + 4 < epilogueEnd
+                        && code.get(afterLoad).equals(new AsmPatterns.Instruction("or", "a", "a"))
+                        && code.get(afterLoad + 1).op().matches("jr|jrl")
+                        && code.get(afterLoad + 1).left().matches("z|nz")
+                        && !code.get(afterLoad + 1).right().isEmpty()
+                        && parseAsmImmediate(code.get(afterLoad + 2).right()).isPresent()
+                        && code.get(afterLoad + 3).op().matches("jr|jrl")
+                        && code.get(afterLoad + 3).right().isEmpty()
+                        && code.get(afterLoad + 4).op().equals(code.get(afterLoad + 1).right() + ":")) {
+                    var initOp = code.get(afterLoad + 2);
+                    long initImm = parseAsmImmediate(initOp.right()).getAsLong();
+                    boolean stackSlotInit = initOp.op().equals("ldb") && AsmPatterns.stackMemory(initOp.left());
+                    int regInitBytes = initOp.op().equals("ld") ? AsmPatterns.registerBytes(initOp.left()).size() : 0;
+                    boolean regSlotInit = (regInitBytes == 1 || regInitBytes == 2)
+                        && savedLanes.containsAll(AsmPatterns.registerBytes(initOp.left()))
+                        && initImm >= 0 && initImm <= 255;
+                    String slot = initOp.left();
+                    String exitLbl = code.get(afterLoad + 3).left();
+                    boolean epilogueLoadMatches = epilogueEnd - 3 > afterLoad + 4
+                        && ((stackSlotInit && code.get(epilogueEnd - 2).equals(new AsmPatterns.Instruction("ld", "a", slot)))
+                            || (regSlotInit && code.get(epilogueEnd - 2).equals(
+                                new AsmPatterns.Instruction("ld", regInitBytes == 1 ? "a" : "wa", slot))));
+                    if ((stackSlotInit || regSlotInit) && epilogueLoadMatches
+                            && code.get(epilogueEnd - 3).op().equals(exitLbl + ":")
+                            && code.get(epilogueEnd - 1).op().equals("ld")
+                            && code.get(epilogueEnd - 1).right().equals("a")
+                            && code.get(epilogueEnd - 1).left().matches("\\(_[\\w.$]+(?:\\+\\d+)?\\)")) {
+                        if (flagsDeadAfterInstruction(out.subList(start, end), pos.get(afterLoad + 4) - start)) {
+                            String rawLoadSrc = out.get(pos.get(k)).split(";", 2)[0].strip();
+                            rawLoadSrc = rawLoadSrc.substring(rawLoadSrc.indexOf(',') + 1).strip();
+                            String rawImm = out.get(pos.get(afterLoad + 2)).split(";", 2)[0].strip();
+                            rawImm = rawImm.substring(rawImm.indexOf(',') + 1).strip();
+                            String rawStoreDst = out.get(pos.get(epilogueEnd - 1)).split(";", 2)[0].strip();
+                            rawStoreDst = rawStoreDst.substring(rawStoreDst.indexOf(' ') + 1, rawStoreDst.indexOf(',')).strip();
+                            String cc = code.get(afterLoad + 1).left().toUpperCase(Locale.ROOT);
+                            String enterLbl = ".Lsw_enter_" + start;
+                            while (allText.contains(enterLbl)) enterLbl += "_";
+                            allText += "\n" + enterLbl;
+                            String guard = "\tld a, " + rawLoadSrc + "\n"
+                                + "\tor a, a\n"
+                                + "\tjr " + cc + ", " + enterLbl + "\n"
+                                + "\tldb " + rawStoreDst + ", " + rawImm + "\n"
+                                + "\tret\n"
+                                + enterLbl + ":\n"
+                                + out.get(pos.get(0));
+                            out.set(pos.get(0), guard);
+                            out.set(pos.get(k), AsmPatterns.emit(out.get(pos.get(k)), "; shrink-wrapped early-exit guard"));
+                            for (int r = afterLoad; r <= afterLoad + 3; r++)
+                                out.set(pos.get(r), AsmPatterns.emit(out.get(pos.get(r)), "; shrink-wrapped early-exit"));
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Shape A: cpb/cpw (_sym), imm ; jr/jrl cc, .Lexit  where .Lexit: is directly at epilogueEnd.
+            if (saves >= 2 && (code.get(body).op().matches("cpb|cpw")
+                        && code.get(body).left().matches("\\(_[\\w.$]+(?:\\+\\d+)?\\)")
+                        && parseAsmImmediate(code.get(body).right()).isPresent())
+                    && code.get(body + 1).op().matches("jr|jrl")
+                    && !code.get(body + 1).right().isEmpty()
+                    && epilogueEnd - 1 > body + 1
+                    && code.get(epilogueEnd - 1).op().equals(code.get(body + 1).right() + ":")
+                    && flagsDeadAfterInstruction(out.subList(start, end), pos.get(body + 1) - start)) {
+                String inv = switch (code.get(body + 1).left()) {
+                    case "z" -> "NZ"; case "nz" -> "Z";
+                    case "c", "ult" -> "NC"; case "nc", "uge" -> "C";
+                    case "ule" -> "UGT"; case "ugt" -> "ULE";
+                    case "lt" -> "GE"; case "ge" -> "LT";
+                    case "le" -> "GT"; case "gt" -> "LE";
+                    default -> null;
+                };
+                if (inv != null) {
+                    String rawGuard = out.get(pos.get(body)).split(";", 2)[0].strip();
+                    String enterLbl = ".Lsw_enter_" + start;
+                    while (allText.contains(enterLbl)) enterLbl += "_";
+                    allText += "\n" + enterLbl;
+                    String prefix = "\t" + rawGuard + "\n"
+                        + "\tjr " + inv + ", " + enterLbl + "\n"
+                        + "\tret\n"
+                        + enterLbl + ":\n"
+                        + out.get(pos.get(0));
+                    out.set(pos.get(0), prefix);
+                    out.set(pos.get(body), AsmPatterns.emit(out.get(pos.get(body)), "; shrink-wrapped early-exit guard"));
+                    out.set(pos.get(body + 1), AsmPatterns.emit(out.get(pos.get(body + 1)), "; shrink-wrapped early-exit branch"));
+                    continue;
+                }
+            }
+
+            // Shape C: pure xwa/xhl incoming-arg guard ending in `jr/jrl cc, .Lexit` where `.Lexit:` is at epilogueEnd.
+            if (epilogueEnd - 1 > body + 1 && code.get(epilogueEnd - 1).op().endsWith(":")) {
+                String exitLbl = code.get(epilogueEnd - 1).op().substring(0, code.get(epilogueEnd - 1).op().length() - 1);
+                int brIdx = -1;
+                boolean pure = true;
+                int maxGuard = Math.min(epilogueEnd - 1, body + 6);
+                for (int g = body; g < maxGuard; g++) {
+                    var gn = code.get(g);
+                    if (gn.op().matches("jr|jrl") && !gn.right().isEmpty() && gn.right().equals(exitLbl)) {
+                        brIdx = g;
+                        break;
+                    }
+                    String gCore = out.get(pos.get(g)).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+                    if (gCore.endsWith(":") || !AsmPatterns.dataflowInstruction(gn, gCore)
+                            || !gn.op().matches("ld|or|and|xor|add|sub|cp|extz|exts|sla|sra|srl|bit")
+                            || !gn.left().matches("a|w|wa|xwa|l|h|hl|xhl")) {
+                        pure = false; break;
+                    }
+                    var used = AsmPatterns.operandBytes(gCore);
+                    for (String b : used) {
+                        if (!b.startsWith("wa0:") && !b.startsWith("hl0:")) { pure = false; break; }
+                    }
+                    if (!pure) break;
+                    if (gCore.contains("xsp")) {
+                        String stripped = gCore.replaceAll("\\(xsp\\+\\d+\\)", "");
+                        if (stripped.contains("xsp")) { pure = false; break; }
+                        Matcher ms = Pattern.compile("\\(xsp\\+(\\d+)\\)").matcher(gCore);
+                        while (ms.find()) {
+                            int off = Integer.parseInt(ms.group(1));
+                            if (off < frame + savedBytes + 4) { pure = false; break; }
+                        }
+                        if (!pure) break;
+                    }
+                }
+                if (pure && brIdx > body && flagsDeadAfterInstruction(out.subList(start, end), pos.get(brIdx) - start)) {
+                    String retCc = switch (code.get(brIdx).left()) {
+                        case "z" -> "Z"; case "nz" -> "NZ";
+                        case "c", "ult" -> "C"; case "nc", "uge" -> "NC";
+                        case "ule" -> "ULE"; case "ugt" -> "UGT";
+                        case "lt" -> "LT"; case "ge" -> "GE";
+                        case "le" -> "LE"; case "gt" -> "GT";
+                        default -> null;
+                    };
+                    if (retCc != null) {
+                        int delta = frame + savedBytes;
+                        StringBuilder prefix = new StringBuilder();
+                        for (int g = body; g < brIdx; g++) {
+                            String gRaw = out.get(pos.get(g)).split(";", 2)[0].strip();
+                            Matcher ms = Pattern.compile("\\((xsp)\\+(\\d+)\\)", Pattern.CASE_INSENSITIVE).matcher(gRaw);
+                            StringBuffer sb = new StringBuffer();
+                            while (ms.find()) {
+                                int newOff = Integer.parseInt(ms.group(2)) - delta;
+                                ms.appendReplacement(sb, "(" + ms.group(1) + "+" + newOff + ")");
+                            }
+                            ms.appendTail(sb);
+                            prefix.append('\t').append(sb).append('\n');
+                        }
+                        prefix.append("\tret ").append(retCc).append('\n').append(out.get(pos.get(0)));
+                        out.set(pos.get(0), prefix.toString());
+                        for (int g = body; g <= brIdx; g++)
+                            out.set(pos.get(g), AsmPatterns.emit(out.get(pos.get(g)), "; shrink-wrapped early-exit"));
+                    }
+                }
+            }
+        }
+        var flat = new ArrayList<String>();
+        for (String s : out) flat.addAll(Arrays.asList(s.split("\n", -1)));
+        return flat;
+    }
+
+    /** Replace CALL _sym with 3-byte PC-relative CALR _sym when _sym is uniquely
+     * defined in the same file and a conservative byte upper bound guarantees ±32 KB range. */
+    static List<String> shortenLocalCalls(List<String> lines) {
+        var out = new ArrayList<>(lines);
+        Map<String, Integer> defs = new HashMap<>();
+        Set<String> duplicates = new HashSet<>();
+        for (int i = 0; i < out.size(); i++) {
+            String core = out.get(i).split(";", 2)[0].strip();
+            if (core.matches("_[\\w.$]+:")) {
+                String name = core.substring(0, core.length() - 1).toLowerCase(Locale.ROOT);
+                if (defs.put(name, i) != null) duplicates.add(name);
+            }
+        }
+        if (defs.isEmpty()) return out;
+        int[] maxBytes = new int[out.size()];
+        for (int i = 0; i < out.size(); i++) maxBytes[i] = conservativeInstructionBytes(out.get(i));
+        for (int i = 0; i < out.size(); i++) {
+            String core = out.get(i).split(";", 2)[0].strip();
+            Matcher m = Pattern.compile("(?i)^call\\s+(_[\\w.$]+)$").matcher(core);
+            if (!m.matches()) continue;
+            String rawTarget = m.group(1);
+            String key = rawTarget.toLowerCase(Locale.ROOT);
+            if (duplicates.contains(key) || !defs.containsKey(key)) continue;
+            int target = defs.get(key);
+            int lo = Math.min(i, target), hi = Math.max(i, target);
+            int bound = 0;
+            boolean ok = true;
+            for (int k = lo; k <= hi; k++) {
+                if (maxBytes[k] < 0) { ok = false; break; }
+                bound += maxBytes[k];
+                if (bound > 30000) { ok = false; break; }
+            }
+            if (!ok) continue;
+            out.set(i, AsmPatterns.emit(out.get(i), "calr " + rawTarget));
+        }
+        return out;
+    }
+
+    /** Strictly conservative upper bound on encoded bytes for a single assembly line,
+     * or -1 for directives/includes/unknown forms whose size cannot be bounded. */
+    private static int conservativeInstructionBytes(String raw) {
+        String core = raw.split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+        if (core.isEmpty() || core.endsWith(":")) return 0;
+        if (core.matches("(?:cpu|maxmode|end)\\b.*")
+                || core.matches("[\\w.$]+\\s+(?:equ|eval)\\s+.+")
+                || core.matches("(?:ramdb|ramdw|ramdd|rambuf)\\b.*")) return 0;
+        Matcher data = Pattern.compile("^(db|dw|dd)\\s+(.+)$").matcher(core);
+        if (data.matches()) {
+            String rest = data.group(2);
+            if (rest.contains("\"") || rest.contains("'") || rest.contains("dup")) return -1;
+            int elem = data.group(1).equals("db") ? 1 : data.group(1).equals("dw") ? 2 : 4;
+            return rest.split(",").length * elem;
+        }
+        AsmPatterns.Instruction n = AsmPatterns.parse(core);
+        String op = n.op();
+        if (op.matches("ret|reti|nop|halt|rcf|scf|ccf|zcf|incf|decf")) return 2;
+        if (op.equals("jr")) return 2;
+        if (op.matches("jrl|calr|djnz|retd")) return 3;
+        if (op.matches("call|jp")) return 4;
+        if (op.matches("push|pop")) {
+            return n.left().matches("(?:x?(?:wa|bc|de|hl|ix|iy|iz)|sr|af|a|f)") ? 2 : 6;
+        }
+        if (op.equals("pushw")) return 3;
+        if (op.matches("ldir[bw]?|lddr[bw]?|ldi[bw]?|ldd[bw]?")) return 3;
+        if (op.equals("lda")) return 6;
+        if (op.matches("(?:ld|add|sub|cp|inc|dec|and|or|xor)[bw]")) return 8;
+        if (op.matches("ldl|ldc")) return 8;
+        if (op.matches("ld|add|sub|adc|sbc|and|or|xor|cp|inc|dec|sla|sra|srl|sll|rlc|rrc|rl|rr|extz|exts|neg|cpl|scc|bit|res|set|chg|mul|muls|div|divs|ex|swap|daa|ei|di|ldf|swi")) {
+            if (core.contains("(")) return 6;
+            if (op.matches("extz|exts|neg|cpl|daa|swap|ei|di|ldf|swi")) return 3;
+            if (op.matches("inc|dec|sla|sra|srl|sll|rlc|rrc|rl|rr|scc")) return 4;
+            boolean hasImm = !n.right().isEmpty() && AsmPatterns.registerBytes(n.right()).isEmpty();
+            if (!hasImm) return 3;
+            return n.left().startsWith("x") ? 7 : 5;
+        }
+        return -1;
     }
 
     // =========================================================================
@@ -2150,6 +2754,10 @@ public class AsmOptimizer {
     }
 
     private static List<String> foldAddSubToIncDec(List<String> lines, boolean expanded) {
+        return foldAddSubToIncDec(lines, expanded, false);
+    }
+
+    static List<String> foldAddSubToIncDec(List<String> lines, boolean expanded, boolean cfg) {
         Pattern pLabel = Pattern.compile("^[.\\w].*:.*$");
         List<String> out = new ArrayList<>(lines);
         for (int i = 0; i < out.size(); i++) {
@@ -2174,7 +2782,8 @@ public class AsmOptimizer {
             if (delta >= (1L << (bits - 1))) delta -= 1L << bits;
             if (delta == 0 || delta < -8 || delta > 8) continue;
             // Check affected flags dead after this instruction
-            if (!flagsAreDeadAfterLine(out, i, pLabel)) continue;
+            if (!flagsAreDeadAfterLine(out, i, pLabel)
+                    && !(cfg && flagsDeadAfterInstruction(out, i))) continue;
             out.set(i, AsmPatterns.emit(line, (delta > 0 ? "inc" : "dec") + " " + Math.abs(delta) + ", " + reg));
         }
         return out;
@@ -2540,6 +3149,45 @@ public class AsmOptimizer {
     // =========================================================================
     static List<String> eliminateRedundantXorWW(List<String> lines) {
         return AsmPatterns.eliminateRepeatedByteZeroes(lines);
+    }
+
+    /** A matching unconditional clear at callee entry kills both the byte and
+     * flags. Do not infer this from ABI clobbers (which are not read-before-write guarantees). */
+    static List<String> eliminateClearsBeforeCalleeClear(List<String> lines) {
+        var entries = new HashMap<String, AsmPatterns.Instruction>();
+        var duplicates = new HashSet<String>();
+        for (int i = 0; i < lines.size(); i++) {
+            String label = lines.get(i).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+            if (!label.matches("_[\\w.$]+:")) continue;
+            String name = label.substring(0, label.length() - 1);
+            int next = i + 1;
+            while (next < lines.size() && lines.get(next).split(";", 2)[0].isBlank()) next++;
+            if (next < lines.size() && entries.putIfAbsent(name, AsmPatterns.parse(lines.get(next))) != null)
+                duplicates.add(name);
+        }
+        var out = new ArrayList<>(lines);
+        for (int i = 0; i < out.size(); i++) {
+            var clear = AsmPatterns.parse(out.get(i));
+            if (!clear.op().equals("xor") || !clear.left().equals(clear.right())
+                    || AsmPatterns.registerBytes(clear.left()).size() != 1) continue;
+            var lanes = AsmPatterns.registerBytes(clear.left());
+            for (int j = i + 1; j < out.size(); j++) {
+                String core = out.get(j).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+                if (core.isEmpty()) continue;
+                var n = AsmPatterns.parse(core);
+                if (n.op().equals("call")) {
+                    if (n.right().isEmpty() && !duplicates.contains(n.left()) && clear.equals(entries.get(n.left())))
+                        out.set(i, "");
+                    break;
+                }
+                if (!AsmPatterns.dataflowInstruction(n, core)
+                        || !Collections.disjoint(AsmPatterns.operandBytes(core), lanes)) break;
+                if (n.op().equals("ld") || n.op().equals("nop")) continue;
+                if (n.op().equals("pushw") && parseAsmImmediate(n.left()).isPresent()) continue;
+                break;
+            }
+        }
+        return out;
     }
 
     private static List<String> legacyRedundantXorWW(List<String> lines) {
@@ -5473,6 +6121,44 @@ public class AsmOptimizer {
             return copies > 0 && core.matches("(?:jr|jrl) \\.Lbb_\\w+") ? i : -1;
         }
         return -1;
+    }
+
+    /** jr cc, X ; jr Y (Y a backward label) -> jrl !cc, Y ; jrl X: the loop
+     * back edge becomes one taken conditional branch. */
+    static List<String> rotateLoopBackedges(List<String> lines) {
+        if (!Boolean.parseBoolean(System.getProperty("ngpc.rotateLoopBackedges", "true"))) return new ArrayList<>(lines);
+        Pattern pCond = Pattern.compile("^(\\s+)(?:jrl?)\\s+(\\w+),\\s*(\\.L[\\w$]+)\\s*$", Pattern.CASE_INSENSITIVE);
+        Pattern pUncond = Pattern.compile("^(\\s+)(?:jrl?)\\s+(\\.L[\\w$]+)\\s*$", Pattern.CASE_INSENSITIVE);
+        Map<String, String> negate = new HashMap<>();
+        String[][] pairs = {{"c","nc"},{"z","nz"},{"eq","ne"},{"m","p"},{"mi","pl"},{"ov","nov"},{"pe","po"},
+            {"gt","le"},{"ge","lt"},{"ugt","ule"},{"uge","ult"}};
+        for (String[] p : pairs) { negate.put(p[0], p[1]); negate.put(p[1], p[0]); }
+        List<String> out = new ArrayList<>(lines);
+        Map<String, Integer> labelAt = new HashMap<>();
+        int fnStart = 0;
+        for (int i = 0; i < out.size(); i++) {
+            String core = out.get(i).split(";", 2)[0].strip();
+            if (core.matches("_[\\w.$]+:")) { labelAt.clear(); fnStart = i; continue; }
+            if (core.matches("\\.L[\\w$]+:")) { labelAt.put(core.substring(0, core.length() - 1), i); continue; }
+            Matcher mc = pCond.matcher(out.get(i).split(";", 2)[0]);
+            if (!mc.matches()) continue;
+            String neg = negate.get(mc.group(2).toLowerCase(Locale.ROOT));
+            if (neg == null) continue;
+            int j = i + 1;
+            while (j < out.size() && out.get(j).split(";", 2)[0].isBlank()) j++;
+            if (j >= out.size()) continue;
+            Matcher mu = pUncond.matcher(out.get(j).split(";", 2)[0]);
+            if (!mu.matches()) continue;
+            String back = mu.group(2), exit = mc.group(3);
+            Integer at = labelAt.get(back);
+            if (at == null || at < fnStart || back.equals(exit)) continue;
+            int k = j + 1;
+            while (k < out.size() && out.get(k).split(";", 2)[0].isBlank()) k++;
+            if (k < out.size() && out.get(k).split(";", 2)[0].strip().equals(exit + ":")) continue;
+            out.set(i, mc.group(1) + "jrl " + neg + ", " + back);
+            out.set(j, mu.group(1) + "jrl " + exit);
+        }
+        return out;
     }
 
     static List<String> invertCondJumpPair(List<String> lines) {

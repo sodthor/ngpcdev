@@ -73,8 +73,7 @@ public final class AsmOptimizerPointerSpillTest {
                 body.addAll(end, List.of("\tld xiz, 0", "\tld (xsp+8), xiz", "\tld (xsp+16), xiz"));
                 code.addAll(body); code.add("\tend"); String name = p + variant;
                 Files.write(dir.resolve(name + ".asm"), code);
-                AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             for (int seed : new int[]{0, 1, 255, 65535, -1}) for (int flags : new int[]{0, 1, 0xff}) {

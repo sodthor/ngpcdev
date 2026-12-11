@@ -128,7 +128,7 @@ final class AsmOptimizerBytePacking {
     static List<String> run(List<String> lines) {
         var out=new ArrayList<>(lines);
         if(!lines.contains(AsmPatterns.BANK_ZERO_ABI)
-                ||!Boolean.parseBoolean(System.getProperty("ngpc.byteHomePacking","false")))return out;
+                ||!Boolean.parseBoolean(System.getProperty("ngpc.byteHomePacking","true")))return out;
         for(int start=out.size()-1;start>=0;start--) {
             if(!core(out.get(start)).matches("_[\\w.$]+:"))continue;
             int end=start+1;

@@ -42,8 +42,7 @@ public final class AsmOptimizerRepeatedCopyTest {
                     var assembly = new ArrayList<>(List.of("\tcpu 93C141", "\tmaxmode on", "\torg 0200000h"));
                     assembly.addAll(v == 0 ? code : AsmPatterns.eliminateAvailableRegisterCopies(code)); assembly.add("\tend");
                     String name = bank + inverse + value + v; Files.write(dir.resolve(name + ".asm"), assembly);
-                    AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                    AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                    Tlcs900Assembler.assembleBin(dir, name);
                     binaries[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
                 }
                 require(binaries[1].length < binaries[0].length, "smaller encoding");

@@ -86,8 +86,7 @@ public final class AsmOptimizerOldIndexTest {
     static byte[] assemble(Path dir, String name, List<String> body) throws Exception {
         var code=new ArrayList<>(List.of("\tcpu 93C141","\tmaxmode on","\torg 0200000h"));
         code.addAll(body);code.add("\tend");Files.write(dir.resolve(name+".asm"),code);
-        AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",name+".asm");
-        AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",name+".p",name+".bin");
+        Tlcs900Assembler.assembleBin(dir, name);
         return Files.readAllBytes(dir.resolve(name+".bin"));
     }
     private static void assembled() throws Exception {

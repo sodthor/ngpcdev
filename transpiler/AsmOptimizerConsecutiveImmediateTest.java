@@ -89,8 +89,7 @@ public final class AsmOptimizerConsecutiveImmediateTest {
                         code.addAll(v == 0 ? input : output); code.add("\tend");
                         String name = "pair" + fixture + "v" + v;
                         Files.write(dir.resolve(name + ".asm"), code);
-                        AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                        AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                        Tlcs900Assembler.assembleBin(dir, name);
                         binaries[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
                     }
                     require(binaries[1].length < binaries[0].length, "smaller encoding");

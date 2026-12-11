@@ -22,11 +22,11 @@ public final class AsmOptimizerSeparatedByteCopyTest {
     }
     public static void main(String[] args) throws Exception {
         var raw=fixture();var output=AsmOptimizer.runPasses(raw,false);
-        require(output.stream().anyMatch(s->s.startsWith("\tpush xde")),"pointer promoted with callee save");
-        require(output.contains("\tld (xde+0), a"),"direct promoted store");
+        require(output.stream().noneMatch(s->s.startsWith("\tpush xde")||s.startsWith("\tpop xde")),"rematerialized pointer needs no callee save");
+        require(output.contains("\tld xhl, 08c00h") && output.contains("\tld l, (xsp+4)"),"rematerialize page-indexed pointer");
         require(output.contains("\tld (xhl+0), wa") && output.contains("\tld (xhl+2), wa"),"base-relative stores");
-        require(output.contains("\tld w, (xsp+14)"),"byte forwarded with rebased incoming argument");
-        require(output.contains("\tld wa, (xsp+10)") && output.contains("\tor w, (xsp+18)"),
+        require(output.contains("\tld w, (xsp+10)"),"byte forwarded with rebased incoming argument");
+        require(output.contains("\tld wa, (xsp+6)") && output.contains("\tor w, (xsp+14)"),
             "high-byte OR stays folded after frame removal");
         require(output.stream().noneMatch(s->s.matches("\\s*ld \\(xsp\\+.*")),"no local spills");
         require(output.stream().noneMatch(s->s.equals("\tld w, h")),"no H copy");

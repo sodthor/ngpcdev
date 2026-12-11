@@ -47,6 +47,7 @@ public final class AsmOptimizerGenericTest {
         return values;
     }
     public static void main(String[] args) throws Exception {
+        AsmOptimizerRegisterLivenessTest.stackSourceChecks(false);
         AsmOptimizerUnreadCallFrameTest.main(new String[0]);
         AsmOptimizerLatePointerReloadTest.main(new String[0]);
         AsmOptimizerBranchDerivedPointerTest.main(new String[0]);
@@ -63,6 +64,8 @@ public final class AsmOptimizerGenericTest {
         AsmOptimizerStackReloadTest.main(new String[0]);
         AsmOptimizerAvailableStackReloadTest.main(new String[0]);
         AsmOptimizerSymbolBaseStoreTest.main(new String[0]);
+        AsmOptimizerSymbolOffsetsTest.main(new String[0]);
+        AsmOptimizerImmediateMemoryStoreTest.main(new String[0]);
         Ir2Tlcs900SmallBlockCopyTest.main(new String[0]);
         AsmOptimizerShiftMaskTest.main(new String[0]);
         AsmOptimizerByteLaneTest.main(new String[0]);

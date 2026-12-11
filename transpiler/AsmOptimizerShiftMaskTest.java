@@ -154,8 +154,7 @@ public final class AsmOptimizerShiftMaskTest {
                 code.addAll(variant == 0 ? body : shape == 4 ? AsmOptimizer.mergeConsecutiveShifts(body) : fold(body));
                 code.addAll(List.of("\tret", "\tend"));
                 Files.write(dir.resolve(name + ".asm"), code);
-                run(dir, "asl.exe", name + ".asm");
-                run(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             for (int value = 0; value < 256; value++) for (int flags : new int[]{0, 0xff})

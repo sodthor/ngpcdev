@@ -55,6 +55,38 @@ public final class AsmOptimizerByteLaneTest {
         var pipeline = new ArrayList<String>(List.of(AsmPatterns.BANK_ZERO_ABI, "_arbitrary_packer:", AsmPatterns.VOID_SCRATCH_ABI));
         pipeline.addAll(body("wa", "(xsp+4)"));
         require(AsmOptimizer.runPasses(pipeline, false).contains("\tld w, (xsp+4)"), "pipeline enabled");
+        // Word stack load shifted left by 8 feeds foldHighByteWordOr too.
+        for (String word : List.of("wa", "bc", "de", "hl")) {
+            var wordShift = List.of("\tld " + word + ", (xsp+4)", "\tsla 8, " + word, "\tor " + word + ", (xsp+6)", "\tret");
+            var folded = AsmPatterns.foldByteLoadsToHighLanes(wordShift);
+            require(folded.equals(List.of("\tld " + word.substring(0, 1) + ", (xsp+4)",
+                "\tld " + word.substring(1) + ", 0", "\tor " + word + ", (xsp+6)", "\tret")), "word shift " + word);
+            require(AsmPatterns.foldByteLoadsToHighLanes(folded).equals(folded), "word shift idempotence");
+            var liveFlags = List.of("\tld " + word + ", (xsp+4)", "\tsla 8, " + word, "\tjr Z, .Luse", "\tret");
+            require(AsmPatterns.foldByteLoadsToHighLanes(liveFlags).equals(liveFlags), "word shift live flags");
+            var nonStack = List.of("\tld " + word + ", (xhl)", "\tsla 8, " + word, "\tor " + word + ", (xsp+6)", "\tret");
+            require(AsmPatterns.foldByteLoadsToHighLanes(nonStack).equals(nonStack), "word shift non-stack");
+        }
+        var wordOrCombined = List.of(AsmPatterns.BANK_ZERO_ABI, "_combine:",
+            "\tld wa, (xsp+18)", "\tsla 8, wa", "\tor wa, (xsp+10)", "\txor a, a", "\tret");
+        var combinedOut = AsmPatterns.foldHighByteWordOr(AsmPatterns.foldByteLoadsToHighLanes(wordOrCombined));
+        require(combinedOut.contains("\tld wa, (xsp+10)") && combinedOut.contains("\tor w, (xsp+18)"),
+            "word shift + high-byte word OR: " + combinedOut);
+        if (args.length > 0 && args[0].equals("--assemble")) {
+            var dir = Files.createTempDirectory("word-high-lane-");
+            var probe = List.of(AsmPatterns.BANK_ZERO_ABI, "_probe:",
+                "\tadd xsp, -8", "\tld (xsp+4), bc", "\tld (xsp+6), de",
+                "\tld wa, (xsp+4)", "\tsla 8, wa", "\tor wa, (xsp+6)",
+                "\txor b, b", "\tadd xsp, 8", "\tret");
+            var probeOpt = AsmPatterns.foldHighByteWordOr(AsmPatterns.foldByteLoadsToHighLanes(probe));
+            byte[] a = AsmOptimizerOldIndexTest.assemble(dir, "before", probe);
+            byte[] b = AsmOptimizerOldIndexTest.assemble(dir, "after", probeOpt);
+            for (int v : new int[]{0, 1, 0xff, 0x100, 0x1234, 0x80ff, 0xffff}) {
+                var ra = AsmOptimizerAddressSchedulingTest.execute(a, v, 0);
+                var rb = AsmOptimizerAddressSchedulingTest.execute(b, v, 0);
+                require(ra.state().equals(rb.state()) && rb.cycles() < ra.cycles(), "word shift assembled " + v);
+            }
+        }
         packedChecks();
         if (args.length > 0 && args[0].equals("--assemble")) { assembled(); packedAssembled(); }
         System.out.println("AsmOptimizerByteLaneTest: PASS (" + checks + " checks)");
@@ -153,8 +185,7 @@ public final class AsmOptimizerByteLaneTest {
                     code.addAll(variant == 0 ? input : AsmPatterns.foldByteLoadsToHighLanes(input));
                     code.add("\tend");
                     Files.write(dir.resolve(name + ".asm"), code);
-                    run(dir, "asl.exe", name + ".asm");
-                    run(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                    Tlcs900Assembler.assembleBin(dir, name);
                     binary[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
                     if (variant == 1) require(binary[1].length < binary[0].length, "encoding size improves");
                 }
@@ -179,8 +210,7 @@ public final class AsmOptimizerByteLaneTest {
                 code.addAll(variant == 0 ? packed(word) : AsmPatterns.foldPackedByteStackOr(packed(word)));
                 code.add("\tend");
                 Files.write(dir.resolve(name + ".asm"), code);
-                run(dir, "asl.exe", name + ".asm");
-                run(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
                 if (variant == 1) require(binary[1].length < binary[0].length, "pack encoding improves");
             }

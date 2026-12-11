@@ -1,38 +1,63 @@
 import java.util.*;
 
-/** Must-available register-indexed symbolic addresses. No guessed memory aliases. */
+/** Must-available register-indexed addresses. No guessed memory aliases. */
 final class AsmOptimizerAddressReuse {
     private AsmOptimizerAddressReuse() {}
-    private static String core(String s) {return s.split(";",2)[0].strip().toLowerCase(Locale.ROOT);}
+    private static String core(String s) {return AsmPatterns.coreLower(s);}
     private record Expression(String index,String scaled,String pointer,List<String> code) {}
+    private static boolean isWideAddrReg(String reg) {
+        if (AsmPatterns.width(reg) == 32) return true;
+        return reg.length() == 4 && reg.charAt(0) == 'x'
+            && (reg.charAt(3) == '0' || reg.charAt(3) == '1' || reg.charAt(3) == '2')
+            && AsmPatterns.registerBytes(reg).size() == 4;
+    }
+    private static boolean isShift1To15(String s) {
+        if (s.length() == 1) return s.charAt(0) >= '1' && s.charAt(0) <= '9';
+        return s.length() == 2 && s.charAt(0) == '1' && s.charAt(1) >= '0' && s.charAt(1) <= '5';
+    }
+    private static boolean isHexOrDecImm(String s) {
+        int len = s.length();
+        if (len == 0 || s.charAt(0) < '0' || s.charAt(0) > '9') return false;
+        if (len >= 2 && s.charAt(len - 1) == 'h') {
+            for (int i = 1; i < len - 1; i++) {
+                char c = s.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+            return true;
+        }
+        for (int i = 1; i < len; i++) if (s.charAt(i) < '0' || s.charAt(i) > '9') return false;
+        return true;
+    }
     private static Expression expression(List<String> lines,int at,int end) {
         if(at+3>=end)return null;
-        var a=AsmPatterns.parse(lines.get(at));var b=AsmPatterns.parse(lines.get(at+1));
-        var c=AsmPatterns.parse(lines.get(at+2));var d=AsmPatterns.parse(lines.get(at+3));
-        if(!a.op().equals("ld")||!a.left().matches("x(?:wa|bc|de|hl|ix|iy|iz)(?:[0-2])?")
-                ||!a.right().matches("x(?:wa|bc|de|hl|ix|iy|iz)(?:[0-2])?")
-                ||AsmPatterns.registerBytes(a.left()).size()!=4||AsmPatterns.registerBytes(a.right()).size()!=4
-                ||!Collections.disjoint(AsmPatterns.registerBytes(a.left()),AsmPatterns.registerBytes(a.right()))
-                ||!b.op().equals("sla")||!b.right().equals(a.left())||!b.left().matches("[1-9]|1[0-5]")
-                ||!c.op().equals("lda")||!c.right().matches("_[\\w.$]+")
-                ||!c.left().matches("x(?:wa|bc|de|hl|ix|iy|iz)(?:[0-2])?")||AsmPatterns.registerBytes(c.left()).size()!=4
+        var a=AsmPatterns.parse(lines.get(at));
+        if(!a.op().equals("ld")||!isWideAddrReg(a.left())||!isWideAddrReg(a.right())
+                ||!Collections.disjoint(AsmPatterns.registerBytes(a.left()),AsmPatterns.registerBytes(a.right())))return null;
+        var b=AsmPatterns.parse(lines.get(at+1));
+        if(!b.op().equals("sla")||!b.right().equals(a.left())||!isShift1To15(b.left()))return null;
+        var c=AsmPatterns.parse(lines.get(at+2));
+        if(!(c.op().equals("lda")&&AsmPatterns.isGlobalName(c.right())
+                    ||c.op().equals("ld")&&isHexOrDecImm(c.right()))
+                ||!isWideAddrReg(c.left())
                 ||!Collections.disjoint(AsmPatterns.registerBytes(c.left()),AsmPatterns.registerBytes(a.right()))
-                ||!Collections.disjoint(AsmPatterns.registerBytes(c.left()),AsmPatterns.registerBytes(a.left()))
-                ||!d.equals(new AsmPatterns.Instruction("add",c.left(),a.left())))return null;
+                ||!Collections.disjoint(AsmPatterns.registerBytes(c.left()),AsmPatterns.registerBytes(a.left())))return null;
+        var d=AsmPatterns.parse(lines.get(at+3));
+        if(!d.equals(new AsmPatterns.Instruction("add",c.left(),a.left())))return null;
         return new Expression(a.right(),a.left(),c.left(),List.of(core(lines.get(at)),core(lines.get(at+1)),core(lines.get(at+2)),core(lines.get(at+3))));
     }
     static List<String> run(List<String> lines) {
-        var out=new ArrayList<>(lines);
+        var out=new AsmPatterns.TrackedLines(lines);
         if(!lines.contains(AsmPatterns.BANK_ZERO_ABI))return out;
+        out=retainStraightLineAddresses(out);
         for(int start=out.size()-1;start>=0;start--) {
-            if(!core(out.get(start)).matches("_[\\w.$]+:"))continue;
+            if(!AsmPatterns.isGlobalLabelRaw(out.get(start)))continue;
             int end=start+1;
-            while(end<out.size()&&!core(out.get(end)).matches("_[\\w.$]+:")&&!core(out.get(end)).equals("end"))end++;
+            while(end<out.size()&&!AsmPatterns.isGlobalLabelRaw(out.get(end))&&!core(out.get(end)).equals("end"))end++;
             if(out.subList(Math.max(0,start-2),end).stream().anyMatch(s->s.startsWith(AsmOptimizer.PROTECTED_BEGIN)))continue;
             var labels=new HashMap<String,Integer>();boolean stable=true;
             for(int k=start+1;k<end;k++) {
                 String s=core(out.get(k));
-                if(s.matches(".*\\b(?:sr|rfp|f)\\b.*")||s.matches("(?:ldf|incf|decf|ex|exx)\\b.*"))stable=false;
+                if(AsmPatterns.hasUnstableBankOp(s))stable=false;
                 if(s.endsWith(":"))if(labels.put(s.substring(0,s.length()-1),k)!=null)stable=false;
             }
             if(!stable)continue;
@@ -44,7 +69,7 @@ final class AsmOptimizerAddressReuse {
                     boolean alternate=false;
                     for(int k=start+1;k<end;k++) {
                         var n=AsmPatterns.parse(out.get(k));
-                        if(!n.op().matches("jr|jrl|jp"))continue;
+                        if(!(n.op().equals("jr")||n.op().equals("jrl")||n.op().equals("jp")))continue;
                         Integer target=labels.get(n.right().isEmpty()?n.left():n.right());
                         if(target!=null&&(target>first&&target<=first+3||target>second&&target<=second+3))alternate=true;
                     }
@@ -58,9 +83,9 @@ final class AsmOptimizerAddressReuse {
                                 ||!AsmPatterns.lanesDeadAfterInFunction(out,second+3,lanes))continue;
                         boolean safe=true;
                         for(int k=first+4;k<second;k++) {
-                            String s=core(out.get(k));var n=AsmPatterns.parse(s);
+                            String s=core(out.get(k));var n=AsmPatterns.parseCore(s);
                             if(s.isEmpty()||s.endsWith(":"))continue;
-                            if(n.op().matches("jr|jrl|jp")) {
+                            if(n.op().equals("jr")||n.op().equals("jrl")||n.op().equals("jp")) {
                                 Integer target=labels.get(n.right().isEmpty()?n.left():n.right());
                                 if(target==null||target<first+4||target>second) {safe=false;break;}
                                 continue;
@@ -84,6 +109,32 @@ final class AsmOptimizerAddressReuse {
         }
         var flat=new ArrayList<String>();for(String s:out)flat.addAll(Arrays.asList(s.split("\n",-1)));
         return guardedRegisterReuse(guardedByteIndexReuse(flat));
+    }
+    /** Keep an already computed pointer when neither it nor its index changes.
+     * No extra register, save, or inferred memory stability is needed. */
+    private static AsmPatterns.TrackedLines retainStraightLineAddresses(AsmPatterns.TrackedLines lines) {
+        var out=new AsmPatterns.TrackedLines(lines);
+        for(int first=0;first+3<out.size();first++) {
+            var seed=expression(out,first,out.size());if(seed==null)continue;
+            var preserved=new HashSet<>(AsmPatterns.registerBytes(seed.pointer()));
+            preserved.addAll(AsmPatterns.registerBytes(seed.index()));
+            for(int second=first+4;second<out.size();second++) {
+                var reuse=expression(out,second,out.size());
+                if(seed.equals(reuse)) {
+                    if(!AsmPatterns.flagsDeadAlongSuccessors(out,second+3)
+                            ||!AsmPatterns.lanesDeadAfterInFunction(out,second+3,AsmPatterns.registerBytes(seed.scaled())))break;
+                    for(int k=second;k<=second+3;k++)out.set(k,AsmPatterns.emit(out.get(k),"; retained computed address"));
+                    second+=3;continue;
+                }
+                String s=core(out.get(second));if(s.isEmpty())continue;
+                var n=AsmPatterns.parse(s);
+                if(!AsmPatterns.dataflowInstruction(n,s)||n.op().matches("pushw?|pop|mul|muls|div|divs|ex|exx"))break;
+                Set<String> written=n.op().matches("cp|bit|nop")?Set.of():
+                    n.op().matches("inc|dec|sla|sra|srl|scc")?AsmPatterns.registerBytes(n.right()):AsmPatterns.registerBytes(n.left());
+                if(!Collections.disjoint(written,preserved))break;
+            }
+        }
+        return out;
     }
     /** Register-resident guarded cache. Initialization must dominate both
      * expressions; disposable register lanes avoid any new saves or frame. */
@@ -387,5 +438,135 @@ final class AsmOptimizerAddressReuse {
         if(n.op().equals("ret"))return true;
         if(!AsmPatterns.dataflowInstruction(n,s))return false;
         return mustReachSeed(lines,at+1,target,seed,labels,seen,budget);
+    }
+    /** Hoist an identical register-indexed address computed in both a conditional
+     * fallthrough block and its single-join merge block into R_dst before the branch. */
+    static List<String> hoistCommonBranchAddress(List<String> lines) {
+        var out = new ArrayList<>(lines);
+        if (!lines.contains(AsmPatterns.BANK_ZERO_ABI)) return out;
+        for (int start = out.size() - 1; start >= 0; start--) {
+            if (!core(out.get(start)).matches("_[\\w.$]+:")) continue;
+            int end = start + 1;
+            while (end < out.size() && !core(out.get(end)).matches("_[\\w.$]+:")
+                    && !core(out.get(end)).equals("end")) end++;
+            boolean stable = true;
+            var branchCounts = new HashMap<String, Integer>();
+            for (int k = start + 1; k < end; k++) {
+                String s = core(out.get(k));
+                if (s.matches(".*\\b(?:sr|rfp|f)\\b.*") || s.matches("(?:ldf|incf|decf|ex|exx)\\b.*")) stable = false;
+                var n = AsmPatterns.parse(s);
+                if (n.op().matches("jr|jrl|jp")) {
+                    String tgt = n.right().isEmpty() ? n.left() : n.right();
+                    branchCounts.merge(tgt, 1, Integer::sum);
+                }
+            }
+            if (!stable) continue;
+            for (int i = start + 1; i + 12 < end; i++) {
+                var save = AsmPatterns.parse(out.get(i));
+                if (!save.op().equals("ld") || !save.right().equals("xwa")
+                        || AsmPatterns.registerBytes(save.left()).size() != 4
+                        || !Collections.disjoint(AsmPatterns.registerBytes(save.left()), AsmPatterns.registerBytes("xwa"))) continue;
+                int cmpIdx = nextCode(out, i, end);
+                int brIdx = cmpIdx < 0 ? -1 : nextCode(out, cmpIdx, end);
+                if (brIdx < 0) continue;
+                var cmp = AsmPatterns.parse(out.get(cmpIdx));
+                var br = AsmPatterns.parse(out.get(brIdx));
+                if (!cmp.op().equals("cp") || !cmp.left().equals("xwa")
+                        || !Collections.disjoint(AsmPatterns.operandBytes(cmp.right()), AsmPatterns.registerBytes("xhl"))
+                        || !br.op().matches("jr|jrl") || br.right().isEmpty()) continue;
+                String joinLabel = br.right();
+                if (branchCounts.getOrDefault(joinLabel, 0) != 1) continue;
+                int f0 = nextCode(out, brIdx, end);
+                if (f0 < 0 || f0 + 3 >= end) continue;
+                var seed = expression(out, f0, end);
+                if (seed == null || !seed.index().equals(save.left())
+                        || !seed.scaled().equals("xwa") || !seed.pointer().equals("xhl")) continue;
+                int joinIdx = -1;
+                for (int k = f0 + 4; k < end && k <= f0 + 40; k++) {
+                    String s = core(out.get(k));
+                    if (s.equals(joinLabel + ":")) { joinIdx = k; break; }
+                    if (s.endsWith(":")) break;
+                    var n = AsmPatterns.parse(s);
+                    if (n.op().matches("jr|jrl|jp|ret|call|calr|swi")) break;
+                }
+                if (joinIdx < 0) continue;
+                int j0 = nextCode(out, joinIdx, end);
+                if (j0 < 0 || j0 + 4 >= end) continue;
+                var joinExpr = expression(out, j0, end);
+                if (joinExpr == null || !seed.equals(joinExpr)) continue;
+                int j4 = nextCode(out, j0 + 3, end);
+                if (j4 < 0) continue;
+                var dstStore = AsmPatterns.parse(out.get(j4));
+                String dst = dstStore.left();
+                if (!dstStore.op().equals("ld") || !dstStore.right().equals("xhl")
+                        || !dst.matches("x(?:bc|de|ix|iy|iz)")) continue;
+                Set<String> dstLanes = AsmPatterns.registerBytes(dst);
+                if (!Collections.disjoint(dstLanes, AsmPatterns.registerBytes(save.left()))
+                        || !Collections.disjoint(dstLanes, AsmPatterns.operandBytes(cmp.right()))) continue;
+                if (!preservesRegisterAcrossWindow(out, f0 + 4, joinIdx, dst)) continue;
+                if (!AsmPatterns.lanesDeadAfterInFunction(out, f0 + 3, AsmPatterns.registerBytes("xwa"))
+                        || !AsmPatterns.flagsDeadAlongSuccessors(out, f0 + 3)
+                        || !AsmPatterns.lanesDeadAfterInFunction(out, j4, AsmPatterns.registerBytes("xwa"))
+                        || !AsmPatterns.lanesDeadAfterInFunction(out, j4, AsmPatterns.registerBytes("xhl"))
+                        || !AsmPatterns.flagsDeadAlongSuccessors(out, j4)) continue;
+                String rawBaseLine = out.get(f0 + 2).split(";", 2)[0].strip();
+                int comma = rawBaseLine.indexOf(',');
+                String rawBase = rawBaseLine.substring(comma + 1).strip();
+                String baseOp = AsmPatterns.parse(out.get(f0 + 2)).op();
+                String shiftAmt = AsmPatterns.parse(out.get(f0 + 1)).left();
+                String hoisted = AsmPatterns.emit(out.get(cmpIdx), "ld xhl, xwa") + "\n"
+                    + AsmPatterns.emit(out.get(cmpIdx), "sla " + shiftAmt + ", xhl") + "\n"
+                    + AsmPatterns.emit(out.get(cmpIdx), baseOp + " " + dst + ", " + rawBase) + "\n"
+                    + AsmPatterns.emit(out.get(cmpIdx), "add " + dst + ", xhl") + "\n"
+                    + out.get(cmpIdx);
+                out.set(cmpIdx, hoisted);
+                out.set(f0, AsmPatterns.emit(out.get(f0), "ld xhl, " + dst));
+                for (int k = f0 + 1; k <= f0 + 3; k++) out.set(k, AsmPatterns.emit(out.get(k), "; hoisted diamond address"));
+                for (int k = j0; k <= j4; k++) out.set(k, AsmPatterns.emit(out.get(k), "; hoisted diamond address"));
+                i = j4;
+            }
+        }
+        var flat = new ArrayList<String>();
+        for (String s : out) flat.addAll(Arrays.asList(s.split("\n", -1)));
+        return flat;
+    }
+    private static int nextCode(List<String> lines, int after, int end) {
+        for (int k = after + 1; k < end; k++) {
+            String s = core(lines.get(k));
+            if (s.isEmpty()) continue;
+            if (s.endsWith(":")) return -1;
+            return k;
+        }
+        return -1;
+    }
+    private static boolean preservesRegisterAcrossWindow(List<String> lines, int from, int to, String fullReg) {
+        String wordReg = fullReg.substring(1);
+        Set<String> fullLanes = AsmPatterns.registerBytes(fullReg);
+        Set<String> upperLanes = new HashSet<>(fullLanes);
+        upperLanes.removeAll(AsmPatterns.registerBytes(wordReg));
+        int saveDepth = 0; // 0=unsaved, 1=word-saved, 2=full-saved
+        for (int k = from; k < to; k++) {
+            String s = core(lines.get(k));
+            if (s.isEmpty()) continue;
+            var n = AsmPatterns.parse(s);
+            if (n.op().equals("push") && n.left().equals(wordReg) && saveDepth == 0) { saveDepth = 1; continue; }
+            if (n.op().equals("push") && n.left().equals(fullReg) && saveDepth == 0) { saveDepth = 2; continue; }
+            if (n.op().equals("pop") && n.left().equals(wordReg) && saveDepth == 1) { saveDepth = 0; continue; }
+            if (n.op().equals("pop") && n.left().equals(fullReg) && saveDepth == 2) { saveDepth = 0; continue; }
+            if (n.op().matches("ldirw?|lddrw?") && s.matches("(?:ldirw?|lddrw?) \\(xde[+-]\\),\\s*\\(xhl[+-]\\)")) {
+                if (fullReg.equals("xbc") && saveDepth >= 1) continue;
+                if (fullReg.equals("xde") && saveDepth == 2) continue;
+                if (!fullReg.equals("xbc") && !fullReg.equals("xde")) continue;
+                return false;
+            }
+            if (!AsmPatterns.dataflowInstruction(n, s)) return false;
+            Set<String> touched = AsmPatterns.operandBytes(s);
+            if (saveDepth == 0) {
+                if (!Collections.disjoint(touched, fullLanes)) return false;
+            } else if (saveDepth == 1) {
+                if (!Collections.disjoint(touched, upperLanes)) return false;
+            }
+        }
+        return saveDepth == 0;
     }
 }

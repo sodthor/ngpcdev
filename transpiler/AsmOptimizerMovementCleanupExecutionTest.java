@@ -32,13 +32,20 @@ public final class AsmOptimizerMovementCleanupExecutionTest {
             List.of(AsmPatterns.BANK_ZERO_ABI, "_test:", "ld xwa, xiz", "cp xwa, xhl",
                 "jr C, .Lkill", "ld xwa, 0", "ret", ".Lkill:", "ld xwa, 0", "ret"),
             AsmOptimizerRegisterBoundCounterTest.fixture(),
-            AsmOptimizerBranchDerivedPointerTest.fixture("inc 1, a"));
+            AsmOptimizerBranchDerivedPointerTest.fixture("inc 1, a"),
+            AsmOptimizerRegisterBoundCounterTest.equalityFixture("wa", "hl", "rde1", "NZ"),
+            AsmOptimizerRegisterBoundCounterTest.equalityFixture("wa", "hl", "rde1", "Z"),
+            AsmOptimizerRegisterBoundCounterTest.equalityFixture("bc", "de", "ix", "NZ"),
+            AsmOptimizerRegisterBoundCounterTest.equalityFixture("xwa", "xhl", "xbc2", "NZ"),
+            AsmOptimizerRegisterBoundCounterTest.equalityFixture("a", "l", "rc1", "NZ"));
         int executions = 0;
         for (int f = 0; f < fixtures.size(); f++) {
             var original = fixtures.get(f);
             var optimized = f == 0 ? AsmPatterns.eliminateUnreadCallFrameStores(original)
                 : f == 1 ? AsmPatterns.foldCompareRegisterCopies(original)
-                : f == 2 ? AsmPatterns.foldRegisterBoundCounterCopies(original) : AsmOptimizerPointerRegions.foldBranchDerivedReloads(original);
+                : f == 2 ? AsmPatterns.foldRegisterBoundCounterCopies(original)
+                : f == 3 ? AsmOptimizerPointerRegions.foldBranchDerivedReloads(original)
+                : AsmPatterns.foldCompareRegisterCopies(original);
             if (original.equals(optimized)) throw new AssertionError("must match");
             byte[][] binaries = new byte[2][];
             for (int variant = 0; variant < 2; variant++) {
@@ -47,13 +54,7 @@ public final class AsmOptimizerMovementCleanupExecutionTest {
                 for (String line : variant == 0 ? original : optimized)
                     asm.add(line.startsWith(";") || line.endsWith(":") ? line : "\t" + line);
                 asm.add("\tend"); Files.write(dir.resolve(name + ".asm"), asm);
-                for (String tool : List.of("asl.exe", "p2bin.exe")) {
-                    var command = new ArrayList<>(List.of("wine", Path.of("../../as/bin", tool).toAbsolutePath().normalize().toString()));
-                    command.addAll(tool.equals("asl.exe") ? List.of(name + ".asm") : List.of("-r", "$-$", name + ".p", name + ".bin"));
-                    Path log = dir.resolve("command.log");
-                    var process = new ProcessBuilder(command).directory(dir.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
-                    if (process.waitFor() != 0) throw new AssertionError(Files.readString(log));
-                }
+                Tlcs900Assembler.assembleBin(dir, name);
                 binaries[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             for (int value : new int[]{0, 1, 15, 127, 254, 255, 256, 65535, -1}) for (int flags : new int[]{0, 1, 0xff}) {

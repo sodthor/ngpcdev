@@ -14,7 +14,7 @@ final class AsmOptimizerPointerRegions {
     static List<String> run(List<String> lines) {
         var out=new ArrayList<>(lines);
         if(!lines.contains(AsmPatterns.BANK_ZERO_ABI)
-                ||!Boolean.parseBoolean(System.getProperty("ngpc.pointerRegions","false")))return out;
+                ||!Boolean.parseBoolean(System.getProperty("ngpc.pointerRegions","true")))return out;
         for(int start=out.size()-1;start>=0;start--) {
             if(!core(out.get(start)).matches("_[\\w.$]+:"))continue;
             int end=start+1;
@@ -88,6 +88,11 @@ final class AsmOptimizerPointerRegions {
         // compact only supported frames; never reclaim a partially cached slot.
         return compactFrames(AsmPatterns.eliminateUnreadPrivateStores(foldDerivedTemporaries(flattened)));
     }
+    static final boolean LATE_DERIVED=Boolean.parseBoolean(System.getProperty("ngpc.lateDerivedTemporaries","true"));
+    /** Late rerun after store forwarding; bank-register bases are admitted. */
+    static List<String> foldDerivedTemporariesLate(List<String> lines) {
+        return LATE_DERIVED?foldDerivedTemporaries(lines):new ArrayList<>(lines);
+    }
     /** Sink a flag-neutral base+INC definition into its sole reload. Preserve
      * the exact final consumer register, memory operations and access order. */
     static List<String> foldDerivedTemporaries(List<String> lines) {
@@ -108,7 +113,7 @@ final class AsmOptimizerPointerRegions {
                 var reset=c.code().get(k+3);
                 String pointer=base.left(),reg=base.right();
                 if(!base.op().equals("ld")||!pointer.matches("x(?:wa|bc|de|hl|ix|iy|iz)")
-                        ||!reg.matches("x(?:bc|de|ix|iy|iz)")||pointer.equals(reg)
+                        ||!reg.matches(LATE_DERIVED?"x(?:bc|de|ix|iy|iz)|x(?:wa|bc|de|hl)[1-3]":"x(?:bc|de|ix|iy|iz)")||pointer.equals(reg)
                         ||!inc.op().equals("inc")||!inc.right().equals(pointer)||!inc.left().matches("[1-8]")
                         ||!spill.op().equals("ld")||!spill.right().equals(pointer)||!AsmPatterns.stackMemory(spill.left())
                         ||!reset.op().equals("ld")||!reset.left().equals(pointer)
@@ -117,9 +122,9 @@ final class AsmOptimizerPointerRegions {
                 int normal=offset-c.depths().get(k+2);
                 if(normal<0||normal+4>c.frame())continue;
                 for(int j=k+3;j<c.end()&&j<k+24;j++) {
-                    int at=c.positions().get(j);String raw=core(lines.get(at));var n=c.code().get(j);
+                    int at=c.positions().get(j);String raw=core(out.get(at));var n=c.code().get(j);
                     if(n.equals(new AsmPatterns.Instruction("ld",pointer,spill.left()))) {
-                        if(!cellKilled(lines,c,labels,j+1,normal,new HashSet<>()))break;
+                        if(!cellKilled(out,c,labels,j+1,normal,new HashSet<>()))break;
                         out.set(at,AsmPatterns.emit(out.get(at),"ld "+pointer+", "+reg)
                             +"\n\tinc "+inc.left()+", "+pointer);
                         for(int t=k;t<=k+2;t++)out.set(c.positions().get(t),"\t; removed derived pointer temporary");

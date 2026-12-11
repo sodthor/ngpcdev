@@ -12,6 +12,7 @@ public final class AsmOptimizerKnownValueTest {
             "\tld xwa, 0", "\tret"));
     }
     public static void main(String[] args) throws Exception {
+        redundantZeroXorChecks(args);
         var input = fixture(); var output = AsmPatterns.eliminateKnownRegisterAssignments(input);
         require(output.size() == input.size() - 2, "known W survives byte loads/pushes; word load invalidates");
         require(AsmPatterns.eliminateKnownRegisterAssignments(output).equals(output), "idempotence");
@@ -52,8 +53,7 @@ public final class AsmOptimizerKnownValueTest {
                 var code = new ArrayList<>(List.of("\tcpu 93C141", "\tmaxmode on", "\torg 0200000h"));
                 code.addAll(v == 0 ? input : output); code.add("\tend"); String name = "known" + v;
                 Files.write(dir.resolve(name + ".asm"), code);
-                AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             require(binary[1].length < binary[0].length, "smaller encoding");
@@ -61,14 +61,52 @@ public final class AsmOptimizerKnownValueTest {
         }
         System.out.println("AsmOptimizerKnownValueTest: PASS");
     }
+    private static void redundantZeroXorChecks(String[] args) throws Exception {
+        var input = List.of(AsmPatterns.BANK_ZERO_ABI, "_probe:",
+            "\tld wa, 0", "\tld hl, wa", "\txor w, w", "\tld a, (xsp+4)",
+            "\tsub hl, wa", "\tld (04000h), hl", "\tret");
+        var output = AsmPatterns.eliminateKnownRegisterAssignments(input);
+        require(!output.contains("\txor w, w"), "W already zero after word load and copy");
+        require(AsmPatterns.eliminateKnownRegisterAssignments(output).equals(output), "zero XOR idempotence");
+        for (String register : List.of("a", "w", "bc", "xhl", "rc1", "rwa2")) {
+            var zero = List.of(AsmPatterns.BANK_ZERO_ABI, "_probe:",
+                "\tld " + register + ", 0", "\tld (04000h), " + register,
+                "\txor " + register + ", " + register, "\tcp wa, 0", "\tret");
+            var selected = AsmPatterns.eliminateKnownRegisterAssignments(zero);
+            require(!selected.contains("\txor " + register + ", " + register), "zero register: " + register);
+            if (Arrays.asList(args).contains("--assemble") && AsmPatterns.width(register) != 0) compare(zero, selected);
+        }
+        for (String flags : List.of("\tadc hl, 0", "\tsbc hl, 0", "\tscc Z, a", "\tpush sr",
+                "\tjr Z, .Lexit", "\tret")) {
+            var live = List.of(AsmPatterns.BANK_ZERO_ABI, "_probe:", "\tld wa, 0", "\tld hl, wa",
+                "\txor w, w", flags, ".Lexit:", "\tcp wa, 0", "\tret");
+            require(AsmPatterns.eliminateKnownRegisterAssignments(live).contains("\txor w, w"), "XOR flags live: " + flags);
+        }
+        for (String hazard : List.of("\tld w, 1", "\tld wa, 256", "\tld w, (xsp+4)", ".Lentry:",
+                "\tcall _opaque", "\tunknown", "\tld rfp, 1")) {
+            var blocked = List.of(AsmPatterns.BANK_ZERO_ABI, "_probe:", "\tld wa, 0", "\tld hl, wa",
+                hazard, "\tld (04002h), wa", "\txor w, w", "\tld (04000h), wa", "\tcp wa, 0", "\tret");
+            require(AsmPatterns.eliminateKnownRegisterAssignments(blocked).contains("\txor w, w"), "zero invalidated: " + hazard);
+        }
+        var lowWrite = List.of(AsmPatterns.BANK_ZERO_ABI, "_probe:", "\tld wa, 0", "\tld hl, wa",
+            "\tld a, (xsp+4)", "\txor w, w ; redundant clear", "\tld (04000h), wa", "\tcp wa, 0", "\tret");
+        String lowText = String.join("\n", AsmPatterns.eliminateKnownRegisterAssignments(lowWrite));
+        require(!lowText.contains("xor w, w") && lowText.contains("; redundant clear"), "A write preserves known W and comment");
+        var partial = List.of(AsmPatterns.BANK_ZERO_ABI, "_probe:", "\tld a, 0", "\tld l, a",
+            "\txor wa, wa", "\tld (04000h), wa", "\tcp wa, 0", "\tret");
+        require(AsmPatterns.eliminateKnownRegisterAssignments(partial).contains("\txor wa, wa"), "unknown W prevents word-XOR removal");
+        if (Arrays.asList(args).contains("--assemble")) {
+            compare(input, output);
+            compare(lowWrite, AsmPatterns.eliminateKnownRegisterAssignments(lowWrite));
+        }
+    }
     private static void compare(List<String> input, List<String> output) throws Exception {
         Path dir = Files.createTempDirectory("known-narrow-"); byte[][] binary = new byte[2][];
         for (int v = 0; v < 2; v++) {
             var code = new ArrayList<>(List.of("\tcpu 93C141", "\tmaxmode on", "\torg 0200000h"));
             code.addAll(v == 0 ? input : output); code.add("\tend"); String name = "narrow" + v;
             Files.write(dir.resolve(name + ".asm"), code);
-            AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-            AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+            Tlcs900Assembler.assembleBin(dir, name);
             binary[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
         }
         require(binary[1].length < binary[0].length, "narrow encoding smaller");

@@ -122,8 +122,7 @@ public final class AsmOptimizerAddressSchedulingTest {
                 code.addAll(variant == 0 ? body : AsmPatterns.scheduleIndependentAddressComputations(body)); code.add("\tend");
                 String name = roles[0] + variant;
                 Files.write(dir.resolve(name + ".asm"), code);
-                command(dir, "asl.exe", name + ".asm");
-                command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binaries[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             for (int value : new int[]{0, 1, 63, 255, 256, 65535, 0x7fffffff, -1, Integer.MIN_VALUE})

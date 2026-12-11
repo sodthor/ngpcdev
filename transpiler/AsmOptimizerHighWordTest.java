@@ -72,8 +72,7 @@ public final class AsmOptimizerHighWordTest {
                     var code = new ArrayList<>(List.of("\tcpu 93C141", "\tmaxmode on", "\torg 0200000h"));
                     code.addAll(v == 0 ? input : AsmPatterns.selectHighWordCopies(input)); code.add("\tend");
                     String name = temp + source + v; Files.write(dir.resolve(name + ".asm"), code);
-                    AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                    AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                    Tlcs900Assembler.assembleBin(dir, name);
                     binary[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
                 }
                 require(binary[1].length < binary[0].length, "smaller encoding");

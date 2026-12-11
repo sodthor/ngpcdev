@@ -20,6 +20,28 @@ public final class AsmOptimizerAddressReuseTest {
         require(output.stream().anyMatch(s->s.contains("cached symbolic address")),"cache created");
         require(output.contains("\tld xhl, xbc"),"cached address reused");
         require(AsmOptimizerAddressReuse.run(output).equals(output),"idempotence");
+        var numeric=fixture();numeric.set(4,"\tld xhl, 08200h");numeric.set(13,"\tld xhl, 08200h");
+        var numericOutput=AsmOptimizerAddressReuse.run(numeric);
+        require(numericOutput.contains("\tld xhl, xbc"),"numeric address reused");
+        require(AsmOptimizerAddressReuse.run(numericOutput).equals(numericOutput),"numeric idempotence");
+        var different=new ArrayList<>(numeric);different.set(13,"\tld xhl, 08202h");
+        require(AsmOptimizerAddressReuse.run(different).equals(different),"different numeric bases");
+        var numericFlags=new ArrayList<>(numeric);numericFlags.add(15,"\tscc Z, b");
+        require(AsmOptimizerAddressReuse.run(numericFlags).equals(numericFlags),"numeric flags live");
+        var numericIndex=new ArrayList<>(numeric);numericIndex.set(9,"\tld iz, 9");
+        require(AsmOptimizerAddressReuse.run(numericIndex).equals(numericIndex),"numeric index clobber");
+        var straight=new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI,"_straight:",
+            "\tld xwa, xiy","\tsla 1, xwa","\tld xhl, 08200h","\tadd xhl, xwa",
+            "\tld wa, (xix+0)","\tld (xhl+0), wa",
+            "\tld xwa, xiy","\tsla 1, xwa","\tld xhl, 08200h","\tadd xhl, xwa",
+            "\tld wa, (xix+2)","\tld (xhl+2), wa","\tld xwa, 0","\tcp wa, 0","\tret"));
+        var retained=AsmOptimizerAddressReuse.run(straight);
+        require(retained.stream().filter(s->s.equals("\tld xhl, 08200h")).count()==1,"retain numeric pointer without cache");
+        require(retained.stream().noneMatch(s->s.contains("cached symbolic address")),"no extra register");
+        for(String hazard:List.of("\tld hl, 0","\tld iy, 0","\tcall _opaque",".Lentry:","\tld sr, 0")) {
+            var blocked=new ArrayList<>(straight);blocked.add(8,hazard);
+            require(AsmOptimizerAddressReuse.run(blocked).stream().noneMatch(s->s.contains("retained computed address")),"retention barrier "+hazard);
+        }
         for(String hazard:List.of("\tld iz, 9","\tcall _opaque","\tld sr, 0","\tpush xbc",
                 "\tjr .Loutside")) {
             var blocked=fixture();blocked.set(9,hazard);
@@ -47,6 +69,20 @@ public final class AsmOptimizerAddressReuseTest {
             Path dir=Files.createTempDirectory("symbol-address-reuse-");
             byte[] a=AsmOptimizerOldIndexTest.assemble(dir,"before",input);
             byte[] b=AsmOptimizerOldIndexTest.assemble(dir,"after",output);
+            var numericMachine=new ArrayList<>(numeric);
+            numericMachine.set(4,"\tld xhl, 04000h");numericMachine.set(13,"\tld xhl, 04000h");
+            var straightMachine=new ArrayList<>(straight);
+            straightMachine.set(4,"\tld xhl, 04000h");straightMachine.set(10,"\tld xhl, 04000h");
+            for(var fixture:List.of(numericMachine,straightMachine)) {
+                byte[] beforeCode=AsmOptimizerOldIndexTest.assemble(dir,"numeric-before",fixture);
+                byte[] afterCode=AsmOptimizerOldIndexTest.assemble(dir,"numeric-after",AsmOptimizerAddressReuse.run(fixture));
+                for(int value:new int[]{0,1,2,3,127,255})for(int seed=0;seed<32;seed++) {
+                    var before=AsmOptimizerAddressSchedulingTest.execute(beforeCode,value,seed);
+                    var after=AsmOptimizerAddressSchedulingTest.execute(afterCode,value,seed);
+                    require(before.state().equals(after.state()),"numeric full live state");
+                    require(after.cycles()<before.cycles(),"numeric cycles reduced");
+                }
+            }
             for(int value:new int[]{0,1,2,3,127,255})for(int seed=0;seed<32;seed++) {
                 var before=AsmOptimizerAddressSchedulingTest.execute(a,value,seed);
                 var after=AsmOptimizerAddressSchedulingTest.execute(b,value,seed);

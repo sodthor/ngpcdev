@@ -115,8 +115,7 @@ public final class AsmOptimizerPointerLifetimeTest {
                 code.addAll(variant == 0 ? input : AsmPatterns.foldPrivateDerivedPointers(input)); code.add("\tend");
                 String name = pointer + value + shape + variant;
                 Files.write(dir.resolve(name + ".asm"), code);
-                AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant] = Files.readAllBytes(dir.resolve(name + ".bin"));
             }
             require(binary[1].length < binary[0].length, "smaller encoding");

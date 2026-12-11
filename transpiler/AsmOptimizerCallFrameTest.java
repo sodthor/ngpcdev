@@ -52,8 +52,7 @@ public final class AsmOptimizerCallFrameTest {
             if (v == 2) body = AsmPatterns.cleanupRegisterValuesAndSaves(body);
             var code = new ArrayList<>(List.of("\tcpu 93C141", "\tmaxmode on", "\torg 0200000h")); code.addAll(body); code.add("\tend");
             String name = "p" + v; Files.write(dir.resolve(name + ".asm"), code);
-            AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-            AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+            Tlcs900Assembler.assembleBin(dir, name);
             binary[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
         }
         require(binary[1].length < binary[0].length && binary[2].length < binary[1].length, "encoding reductions");
