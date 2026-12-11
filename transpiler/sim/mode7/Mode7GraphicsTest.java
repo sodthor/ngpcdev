@@ -175,6 +175,7 @@ public final class Mode7GraphicsTest {
         int fn2X = (far2X - near2X) << 6;
         int fn2Y = (far2Y - near2Y) << 6;
 
+        boolean encoded16 = isEncoded16Track(memory, track);
         for (int y = 1; y < 64; y++) {
             int startX = fn1X / y + near1X;
             int startY = fn1Y / y + near1Y;
@@ -190,6 +191,11 @@ public final class Mode7GraphicsTest {
                 for (int pixel = 0; pixel < 8; pixel++) {
                     if ((sampleX & 0xFFFE0000) != 0 || (sampleY & 0xFFFE0000) != 0) {
                         tile0 |= 3;
+                    } else if (encoded16) {
+                        int idx = (sampleX >> 8) + ((sampleY & 0x0001FF00) << 1);
+                        int word = memory.readWord(track + (idx << 1));
+                        tile0 |= word & 0x03;
+                        tile1 |= (word >> 8) & 0x03;
                     } else {
                         int color = memory.readByte(track
                             + (sampleX >> 8) + ((sampleY & 0x0001FF00) << 1));
@@ -209,6 +215,14 @@ public final class Mode7GraphicsTest {
                     String.format("track plane 2 mismatch at x=%d y=%d", x, y));
             }
         }
+    }
+
+    private static boolean isEncoded16Track(Memory memory, int track) {
+        for (int i = 0; i < 16; i++) {
+            int w = memory.readWord(track + (i << 1));
+            if ((w & 0xFCFC) != 0 || ((w & 0xFF) != 0 && (w >> 8) != 0)) return false;
+        }
+        return true;
     }
 
     private static int trig(Memory memory, int table, int angle) {
