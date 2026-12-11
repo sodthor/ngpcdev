@@ -100,6 +100,7 @@ public class Cpu {
 
     private boolean halted = false;
     private long    cycles = 0;
+    private final int[] ctrlRegs = new int[256];
     private boolean trace  = false;
     /** When set, logs every (base+index) register-offset memory read (the map
      *  collision reads in doMove use this addressing mode). */
@@ -251,16 +252,20 @@ public class Cpu {
                     return (reg.getDword32(pair) + se16(fetch16())) & 0xFFFFFF;
                 }
                 // Register-index: 0x07 = 16-bit index, 0x03 = 8-bit index, each followed by
-                // base + index register-code bytes (0xE0 + code*4). Index zero-extended.
+                // base + index register-code bytes (0xE0 + code*4). Index sign-extended.
                 if (peek == 0x07 || peek == 0x03) {
                     int baseByte = fetch8() & 0xFF;
                     int idxByte  = fetch8() & 0xFF;
                     int baseCode = (baseByte - 0xE0) >> 2;
                     int idxCode  = (idxByte  - 0xE0) >> 2;
                     int base  = reg.getDword32(baseCode);
-                    int index = (peek == 0x07)
-                        ? (reg.getWord16(idxCode) & 0xFFFF)   // 16-bit index, zero-extended
-                        : (reg.getByteReg(idxCode) & 0xFF);   // 8-bit index, zero-extended
+                    int index;
+                    int idxLong = reg.getDword32(idxCode);
+                    if (peek == 0x07) {
+                        index = (short) (idxLong >> (16 * ((idxByte >> 1) & 1)));   // word at +0 or +2 of the 32-bit register, sign-extended
+                    } else {
+                        index = (byte) (idxLong >> (8 * (idxByte & 3)));            // byte 0..3 of the 32-bit register, sign-extended
+                    }
                     int addr = (base + index) & 0xFFFFFF;
                     if (traceIndexLoads) {
                         System.out.printf("  [idx-load @PC~0x%06X] base=0x%06X index=%d addr=0x%06X tile=%d spr_y=%d%n",
@@ -493,17 +498,20 @@ public class Cpu {
         if(op2==0x08||op2==0x09){                       // MUL / MULS (immediate)
             boolean signed=(op2==0x09);
             int rsz=sz*2;
-            long a=readReg(r,sz)&mask(sz);
+            // Byte form: the prefix names the pair's low byte (C9 = A -> WA, CF = L -> HL).
+            int pair = sz==1 ? (r>>1) : r;
+            int src = sz==1 ? ((pair<<1)|1) : r;
+            long a=readReg(src,sz)&mask(sz);
             long b=(sz==1)?(fetch8()&0xFF):(fetch16()&0xFFFF);
             long res;
             if(!signed){ res=a*b; }
-            else{ int sh=32-sz*8; long as=(int)((readReg(r,sz)<<sh)>>sh); long bs=(int)((b<<sh)>>sh); res=as*bs; }
-            writeReg(r,(int)(res&mask(rsz)),rsz); cycles+=14; return;
+            else{ int sh=32-sz*8; long as=(readReg(src,sz)<<sh)>>sh; long bs=(((int)b)<<sh)>>sh; res=as*bs; }
+            writeReg(pair,(int)(res&mask(rsz)),rsz); cycles+=14; return;
         }
         if(op2==0x0A||op2==0x0B){                       // DIV / DIVS (immediate)
             boolean signed=(op2==0x0B);
             long b=(sz==1)?(fetch8()&0xFF):(fetch16()&0xFFFF);
-            execDiv(r, b, sz, signed); cycles+=18; return;
+            execDiv(sz==1 ? (r>>1) : r, b, sz, signed); cycles+=18; return;
         }
 
         // LD r, #imm32 : op2=0x03 (a 4-byte immediate always follows, result is 32-bit).
@@ -572,7 +580,7 @@ public class Cpu {
         // half, remainder -> dst upper half. Per TLCS-900 spec p85-88 (DIV XIX,IY:
         // XIX(32)/IY(16) -> XIX = rem:quot). On divide-by-zero V is set, dst unchanged.
         if(op2>=0x50&&op2<=0x5F){
-            boolean signed=op2>=0x58; int d=op2&7; int s=r;
+            boolean signed=op2>=0x58; int d=(sz==1) ? (op2&7)>>1 : (op2&7); int s=r;
             execDiv(d, readReg(s,sz)&mask(sz), sz, signed); cycles+=18; return;
         }
         // NOTE on immediate-source MUL/DIV (`MUL rr,#`, op2 0x08-0x0B per some
@@ -600,6 +608,11 @@ public class Cpu {
             }
             writeReg(r,(int)(res&mask(rsz)),rsz); cycles+=14; return;
         }
+
+        // LDC cr,r (op2 0x2E) / LDC r,cr (op2 0x2F): the control registers are the
+        // micro-DMA source/destination/count/mode registers. Stored only.
+        if (op2 == 0x2E) { int cr = fetch8() & 0xFF; ctrlRegs[cr] = (int) readReg(r, sz); cycles += 8; return; }
+        if (op2 == 0x2F) { int cr = fetch8() & 0xFF; writeReg(r, ctrlRegs[cr], sz); cycles += 8; return; }
 
         // Ordinary byte-register PUSH/POP use the register prefix followed by
         // 04/05 (word/dword compact stack opcodes are decoded elsewhere).
@@ -734,6 +747,21 @@ public class Cpu {
                 int imm = (sz == 1) ? fetch8() : (sz == 2 ? fetch16() : fetch32());
                 writeR.accept(imm); cycles += 4; return;
             }
+            // MUL/MULS/DIV/DIVS RR, r with the index register as the source (same
+            // operand convention as the general register form: byte ops name the
+            // destination pair by its low byte).
+            if (op2 >= 0x40 && op2 <= 0x5F) {
+                int enc = op2 & 7, d = (sz == 1) ? enc >> 1 : enc;
+                long b = readR.getAsInt() & mask(sz);
+                if (op2 >= 0x50) { execDiv(d, b, sz, op2 >= 0x58); cycles += 18; return; }
+                boolean signedMul = op2 >= 0x48;
+                int rsz = sz * 2;
+                int dstOperand = (sz == 1) ? readReg(enc, 1) : readReg(d, sz);
+                long res;
+                if (!signedMul) res = (dstOperand & mask(sz)) * b;
+                else { int sh = 32 - sz * 8; res = (long) ((dstOperand << sh) >> sh) * (long) (((int) b << sh) >> sh); }
+                writeReg(d, (int) (res & mask(rsz)), rsz); cycles += 14; return;
+            }
             throw new CpuException(String.format(
                 "Unhandled idx-reg op2=0x%02X (rfa=0x%02X sz=%d) at PC=%06X", op2, rfa, sz, reg.getPC()));
         }
@@ -829,6 +857,18 @@ public class Cpu {
                 int imm = (sz == 1) ? fetch8() : (sz == 2 ? fetch16() : fetch32());
                 writeR.accept(imm); cycles += 4; return;
             }
+            if (op2 >= 0x40 && op2 <= 0x5F) {
+                int enc = op2 & 7, d = (sz == 1) ? enc >> 1 : enc;
+                long b = readR.getAsInt() & mask(sz);
+                if (op2 >= 0x50) { execDiv(d, b, sz, op2 >= 0x58); cycles += 18; return; }
+                boolean signedMul = op2 >= 0x48;
+                int rsz = sz * 2;
+                int dstOperand = (sz == 1) ? readReg(enc, 1) : readReg(d, sz);
+                long res;
+                if (!signedMul) res = (dstOperand & mask(sz)) * b;
+                else { int sh = 32 - sz * 8; res = (long) ((dstOperand << sh) >> sh) * (long) (((int) b << sh) >> sh); }
+                writeReg(d, (int) (res & mask(rsz)), rsz); cycles += 14; return;
+            }
             throw new CpuException(String.format(
                 "Unhandled R-op2=0x%02X (bank%d pair%d sz=%d) at PC=%06X", op2, bank, pair, sz, reg.getPC()));
         }
@@ -907,6 +947,30 @@ public class Cpu {
             int res=doArith(aop, v, imm, msz);
             if(aop!=7) writeMem(addr, res&mask(msz), msz);
             cycles+=8; return;
+        }
+
+        // MUL/MULS RR, (mem) : op2 0x40-0x47 / 0x48-0x4F
+        if(op2>=0x40&&op2<=0x4F){
+            boolean signed=op2>=0x48; int encodedDst=op2&7;
+            int d=(msz==1) ? encodedDst>>1 : encodedDst;
+            int rsz=msz*2;
+            int dstOperand=(msz==1) ? readReg(encodedDst,1) : readReg(d,msz);
+            int srcOperand=readMem(addr,msz);
+            long res;
+            if(!signed){
+                res=(dstOperand&mask(msz)) * (srcOperand&mask(msz));
+            }else{
+                int sh=32-msz*8;
+                int as=(int)((dstOperand<<sh)>>sh);
+                int bs=(int)((srcOperand<<sh)>>sh);
+                res=(long)as*(long)bs;
+            }
+            writeReg(d,(int)(res&mask(rsz)),rsz); cycles+=16; return;
+        }
+        // DIV/DIVS RR, (mem) : op2 0x50-0x57 / 0x58-0x5F
+        if(op2>=0x50&&op2<=0x5F){
+            boolean signed=op2>=0x58; int d=(msz==1) ? (op2&7)>>1 : (op2&7);
+            execDiv(d, readMem(addr,msz)&mask(msz), msz, signed); cycles+=20; return;
         }
 
         // INC #n,(mem) / DEC #n,(mem): op2 0x60-0x67 / 0x68-0x6F, n = (op2&7) or 8.
