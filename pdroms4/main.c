@@ -133,7 +133,7 @@ void clearSprites(u8 start)
         *(theSprite+i) = 0;
 }
 
-void copyMem();
+NOINLINE void copyMem();
 
 void __interrupt myVBL()
 {
@@ -310,7 +310,7 @@ void transform3D(s16* x,s16* y,s16* z, s16* rx, s16* ry, u16 n)
  * Bitmap Gfx stuff
  */
 
-void clearMem()
+NOINLINE void clearMem()
 {
 #ifdef CLANG
 __ASM("	ld	xhl,07000h");
@@ -339,7 +339,7 @@ __ASM("	ld	(xhl+),xwa	");
 __ASM("	djnz	bc,_clear_loop_	");
 }
 
-void copyMem()
+NOINLINE void copyMem()
 {
 #ifdef CLANG
 __ASM("	ld	xhl,07000h");

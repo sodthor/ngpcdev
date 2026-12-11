@@ -8,7 +8,7 @@
 #define PMASK 511
 #define DIV_MULT 65536
 #define DIV_SHIFT 16
-#define MAX_DIV 32767
+#define MAX_DIV 32767L
 
 #define DIVIDE(a,b) (DIVIDE_NS(a,b)>>DIV_SHIFT)
 #define DIVIDE_NS(a,b) ((b)<0 ? Multiply32bit(-(a),tdiv[-(b)]) : Multiply32bit((a),tdiv[b]))

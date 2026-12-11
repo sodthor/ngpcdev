@@ -7,6 +7,8 @@
 #ifdef CLANG
 #define __interrupt
 #define __ASM __asm
+// Inline assembly with a fixed label must not be duplicated by the inliner.
+#define NOINLINE __attribute__((noinline))
 // The LLVM backend identifies ISR entry points by "Interrupt" in their name.
 #define DummyFunction DummyFunctionInterrupt
 #define myVBL myVBLInterrupt
@@ -14,6 +16,8 @@
 #define wavLoopTimer0 wavLoopTimer0Interrupt
 #define wavTimer0 wavTimer0Interrupt
 #define clearScreen clearWireframeScreen
+#else
+#define NOINLINE
 #endif
 
 //////////////////////////////////////////////////////////////////////////////
