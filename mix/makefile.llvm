@@ -1,9 +1,13 @@
 .SUFFIXES: .c .asm .ll
-NAME = MIX
+NAME = MIX_LLVM
 
 # LLVM C compiler — works with clang-18 and clang-22. Override: make -f makefile.llvm CC=clang-22
 CC = clang-22
-OPT ?= -O3
+OPT ?= -O1
+# Backend optimizations are selected by the defaults of the Java backend (docs/BACKEND_OPTIONS.md).
+# To deviate, pass -Dngpc.<property>=<value> flags to both Java stages, for example:
+#   make -f makefile.llvm BACKEND_JAVA_FLAGS=-Dngpc.useBank3=true
+BACKEND_JAVA_FLAGS ?=
 
 all: ngpc.lcf $(NAME).ngp
 
@@ -22,18 +26,26 @@ LL = \
 	library.ll
 
 $(NAME).asm $(NAME).inc: $(LL) ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
-	java -cp ../transpiler Ir2Tlcs900 $(LL) -o $(NAME).asm --data-output $(NAME).inc
-	java -cp ../transpiler AsmOptimizer $(NAME).asm -v --pre-opt-output $(NAME)_preopt.asm
+	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler Ir2Tlcs900 $(LL) --auto-register-allocation -o $(NAME).asm --data-output $(NAME).inc
+	java $(BACKEND_JAVA_FLAGS) -cp ../transpiler AsmOptimizer $(NAME).asm -v --pre-opt-output $(NAME).preopt.asm
 
-../transpiler/Ir2Tlcs900.class: ../transpiler/Ir2Tlcs900.java ../transpiler/AsmOptimizer.java ../transpiler/LoopRegisterAllocator.java ../transpiler/LoopRegisterAllocator.class
+../transpiler/Ir2Tlcs900.class: ../transpiler/Ir2Tlcs900.java ../transpiler/BankRegisterConfig.java ../transpiler/PhiSpillCoalescer.java ../transpiler/AsmOptimizer.java ../transpiler/AsmPatterns.java ../transpiler/LoopRegisterAllocator.java ../transpiler/LoopRegisterAllocator.class
 	cd ../transpiler && javac Ir2Tlcs900.java
 
 ../transpiler/LoopRegisterAllocator.class: ../transpiler/LoopRegisterAllocator.java ../transpiler/Ir2Tlcs900.java
 	cd ../transpiler && javac Ir2Tlcs900.java LoopRegisterAllocator.java
 
-../transpiler/AsmOptimizer.class: ../transpiler/AsmOptimizer.java
-	cd ../transpiler && javac AsmOptimizer.java
+../transpiler/AsmOptimizer.class: ../transpiler/AsmOptimizer.java ../transpiler/BankRegisterConfig.java ../transpiler/AsmPatterns.java ../transpiler/AsmOptimizerQAllocation.java ../transpiler/AsmOptimizerBytePacking.java ../transpiler/AsmOptimizerPointerRegions.java ../transpiler/AsmOptimizerBooleanBranches.java ../transpiler/AsmOptimizerAddressReuse.java
+	cd ../transpiler && javac AsmOptimizer.java AsmPatterns.java
 
+ASSEMBLER ?= java
+ASM_FLAGS ?= -U
+
+../transpiler/Tlcs900Assembler.class: ../transpiler/Tlcs900Assembler.java
+	cd ../transpiler && javac Tlcs900Assembler.java
+
+# ASSEMBLER=asl selects the original Wine pipeline (asl + p2bin + shorten-jumps loop).
+ifeq ($(ASSEMBLER),asl)
 $(NAME).ngp: $(NAME).asm ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimizer.class
 	@while :; do \
 		wine ./build.bat $(NAME) > .jump-warnings.log 2>&1 || { cat .jump-warnings.log; exit 1; }; \
@@ -42,6 +54,10 @@ $(NAME).ngp: $(NAME).asm ../transpiler/Ir2Tlcs900.class ../transpiler/AsmOptimiz
 		[ "$$changed" -eq 0 ] && break; \
 	done
 	@rm -f .jump-warnings.log
+else
+$(NAME).ngp $(NAME).map &: $(NAME).asm $(NAME).inc ../transpiler/Tlcs900Assembler.class
+	java -cp ../transpiler Tlcs900Assembler $(ASM_FLAGS) -i ../asm --update-asm $(NAME).asm
+endif
 
 .c.ll:
 	$(CC) --target=arm-none-eabi -S $(OPT) -emit-llvm -DCLANG -I. -Imusix -fno-builtin-strlen -Wall $< -o $@
@@ -52,7 +68,13 @@ $(LL): makefile.llvm .llvm-flags
 llvm-force:
 
 .llvm-flags: llvm-force
-	@printf '%s\n' '$(CC) $(OPT)' | cmp -s - $@ || printf '%s\n' '$(CC) $(OPT)' > $@
+	@printf '%s\n' '$(CC) $(OPT) $(BACKEND_JAVA_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(CC) $(OPT) $(BACKEND_JAVA_FLAGS)' > $@
 
 clean:
-	rm -f *.ll gems/*.ll dynamate/*.ll vexed/*.ll $(NAME).asm $(NAME).inc $(NAME).p $(NAME).ngp .jump-warnings.log ../transpiler/AsmOptimizer.class .llvm-flags
+	rm -f *.ll gems/*.ll dynamate/*.ll vexed/*.ll $(NAME).asm $(NAME).inc $(NAME).p $(NAME).ngp $(NAME).map .jump-warnings.log ../transpiler/AsmOptimizer.class .llvm-flags
+
+# Direct-call gameplay tests retain out-of-line symbols in a scratch build only.
+.PHONY: validate-optimizer
+validate-optimizer:
+	cd ../transpiler && javac JavaRomValidation.java
+	java -cp ../transpiler JavaRomValidation mix --cc=$(CC) --opt=$(OPT)
