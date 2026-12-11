@@ -16,7 +16,7 @@ OBJS = \
 	library.rel \
 	earth0.rel
 
-FLAGS =	-O3
+FLAGS =	-O3 -DSET_SPRITE_INLINE
 
 DATA = \
 	Bin2C.class
@@ -27,7 +27,7 @@ $(NAME).ngp: makefile ngpc.lcf $(DATA) $(OBJS)
 	s242ngp $(NAME).s24
 
 .c.rel:
-	cc900 -c $(FLAGS) $< -o $@
+	cc900 -Nb2 -XF -c $(FLAGS) $< -o $@
 
 .asm.rel:
 	asm900 $< -o $@
