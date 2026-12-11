@@ -14,6 +14,8 @@ public final class Pdroms3EnemyColorTest {
             if (p.length >= 3 && p[0].startsWith("_") && p[1].equals("Int"))
                 symbols.put(p[0], Integer.parseInt(p[2],16));
         }
+        randomChecks(NgpLoader.load(args[0]).data, symbols);
+        if (Arrays.asList(args).contains("--random-only")) return;
         Set<Integer> seen = new HashSet<>();
         for (int seed = 0; seed < 30; seed++) {
             var rom = NgpLoader.load(args[0]);
@@ -53,6 +55,41 @@ public final class Pdroms3EnemyColorTest {
         if(seen.size()!=3) throw new AssertionError("missing enemy types "+seen);
         System.out.println("Pdroms3EnemyColorTest: PASS (30 seeded palette uploads and four enemy sprite tile/palette checks; all 3 types)");
     }
+    private static void randomChecks(byte[] rom, Map<String,Integer> symbols) {
+        Random random = new Random(900);
+        long cycles = 0;
+        int cases = 0;
+        for (int seed : new int[]{0, 1, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, 0x12345678})
+            for (int bound : new int[]{0, 1, 2, 100, 255, 32767, 32768, 65535}) {
+                Memory memory = new Memory(rom);
+                Registers registers = new Registers();
+                registers.setSR(0x0800);
+                int[][] saved = new int[4][4];
+                for (int bank = 0; bank < 4; bank++) for (int pair = 0; pair < 4; pair++) {
+                    saved[bank][pair] = random.nextInt();
+                    registers.setBankGP32(bank, pair, saved[bank][pair]);
+                }
+                int ix = random.nextInt(), iy = random.nextInt(), iz = random.nextInt();
+                registers.setXIX(ix); registers.setXIY(iy); registers.setXIZ(iz);
+                int state = symbols.get("_RAND_RANDOMDATA");
+                memory.writeDword(state, seed);
+                Cpu cpu = new Cpu(memory, registers);
+                call(cpu, memory, registers, symbols.get("_GETRANDOM"), bound);
+                long next = (Integer.toUnsignedLong(seed) * 20077 + 12345) & 0xffffffffL;
+                int expected = (int)((((next >>> 16) & 32767) * bound) >>> 15);
+                if (memory.readDword(state) != (int)next || (registers.getXHL() & 65535) != expected)
+                    throw new AssertionError("random result/state seed=" + seed + " bound=" + bound);
+                for (int bank = 0; bank < 4; bank++) for (int pair = 0; pair < 4; pair++)
+                    if (!(bank == 0 && (pair == 0 || pair == 3))
+                            && registers.getBankGP32(bank, pair) != saved[bank][pair])
+                        throw new AssertionError("random callee GP");
+                if (registers.getXIX() != ix || registers.getXIY() != iy || registers.getXIZ() != iz)
+                    throw new AssertionError("random callee index");
+                cycles += cpu.getCycles(); cases++;
+            }
+        System.out.printf("Pdroms3 random return: PASS (%d calls; mean %.1f modeled cycles)%n", cases, (double)cycles / cases);
+    }
+
     private static void call(Cpu cpu,Memory memory,Registers registers,int target,int... args) {
         registers.setXSP(0x6b00);
         memory.writeDword(0x6b00,RETURN);

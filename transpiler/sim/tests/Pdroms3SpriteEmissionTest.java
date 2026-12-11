@@ -18,7 +18,7 @@ public final class Pdroms3SpriteEmissionTest {
         Random random = new Random(9009);
         long cycles = 0, instructions = 0;
         int cases = 0;
-        for (int sprite = 0; sprite < 64; sprite++) for (int seed = 0; seed < 16; seed++) {
+        for (int sprite = 0; sprite < 256; sprite++) for (int seed = 0; seed < 16; seed++) {
             Memory mem = new Memory(rom);
             Registers reg = new Registers();
             reg.setSR(0x0800);
