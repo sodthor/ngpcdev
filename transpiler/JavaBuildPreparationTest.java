@@ -25,26 +25,6 @@ public final class JavaBuildPreparationTest {
         String metadata = StructPaddingConfig.metadata("_probe:\n\tret\n\tend\n", true, 16, 7);
         require(metadata.contains("_TEST_SHOOT_STRIDE equ 8\n_TEST_ENEMY_STRIDE equ 16\n\tend"), "metadata before END");
         require(StructPaddingConfig.metadata(metadata, true, 16, 7).equals(metadata), "metadata idempotence");
-        String fixture = Files.readString(backend.resolve(Mode7GroupBounds.FIXTURE));
-        String original = "; register-bank-abi: current=0\n_update:\n" + fixture + "\n_other:\n\tret\n";
-        var result = Mode7GroupBounds.specialize(original, fixture);
-        require(result.text().contains(Mode7GroupBounds.MARKER), result.reason());
-        require(Mode7GroupBounds.specialize(result.text(), fixture).text().equals(result.text()), "specialization idempotence");
-        require(result.text().contains(".Lbb_update_alloc_exit:\n\tpop xbc2\n\tpop xwa2\n"), "balanced new saves");
-        for (String[] change : new String[][]{{"xbc1", "xde1"}, {"(xsp+12)", "(xsp+14)"},
-                {"cp ix, 2", "cp ix, 3"}, {"add xhl, xbc1", "adc xhl, xbc1"},
-                {"ld a, (xiz+ix)", "call _opaque"}, {"current=0", "current=1"},
-                {"return=void", "return=i32"}, {"pop xbc", "pop xwa"},
-                {".Lbb_update_alloc_69:", ".LBB_UPDATE_ALLOC_69:"}}) {
-            String bad = original.replaceFirst(java.util.regex.Pattern.quote(change[0]), java.util.regex.Matcher.quoteReplacement(change[1]));
-            require(Mode7GroupBounds.specialize(bad, fixture).text().equals(bad), "identity gate " + change[0]);
-        }
-        for (String extra : List.of("\n\tjr .Lbb_update_alloc_77\n", "\n\tjr .LBB_UPDATE_ALLOC_77\n",
-                "\n_update:\nret\n", "\n.Lmode7gb_guard:\n")) {
-            String bad = original + extra;
-            require(Mode7GroupBounds.specialize(bad, fixture).text().equals(bad), "external entry/collision");
-        }
-        require(Mode7GroupBounds.specialize(original.replace("\tjrl ", "\tjr "), fixture).text().contains(Mode7GroupBounds.MARKER), "jump shortening");
         Random rng = new Random(9007); int accepted = 0;
         for (int i = 0; i < 100000; i++) {
             long x = i % 2 == 0 ? Integer.toUnsignedLong(rng.nextInt()) : rng.nextInt(131072);

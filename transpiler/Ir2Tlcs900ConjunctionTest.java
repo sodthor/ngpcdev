@@ -15,7 +15,8 @@ public final class Ir2Tlcs900ConjunctionTest {
         String previous = System.getProperty("ngpc.comparisonConjunctions");
         System.setProperty("ngpc.comparisonConjunctions", "true");
         try {
-            for (String join : List.of("%c = and i1 %a, %b", "%c = select i1 %a, i1 %b, i1 false")) {
+            for (String join : List.of("%c = and i1 %a, %b", "%c = select i1 %a, i1 %b, i1 false",
+                    "%c = or i1 %a, %b", "%c = select i1 %a, i1 true, i1 %b")) {
                 var f = fixture(join, "%unused = add i8 1, 2");
                 f.currentBlock = f.parseBody().get(0);
                 require(f.emitComparisonConjunction(f.currentBlock.instrs().subList(0,4), Map.of()) == 4, "accepted conjunction");
@@ -56,8 +57,9 @@ public final class Ir2Tlcs900ConjunctionTest {
             Path input=dir.resolve("input.ll");Files.writeString(input,ir);byte[][] binaries=new byte[2][];
             for(int v=0;v<2;v++) {
                 Path asm=dir.resolve("case"+x+"_"+y+"_"+v+".asm");
-                Process p=new ProcessBuilder("java","-Dngpc.comparisonConjunctions="+(v==1),"-cp",
-                    Path.of("").toAbsolutePath().toString(),"Ir2Tlcs900",input.toString(),"-o",asm.toString())
+                var command=new ArrayList<>(List.of("java"));if(v==0)command.add("-Dngpc.comparisonConjunctions=false");
+                command.addAll(List.of("-cp",Path.of("").toAbsolutePath().toString(),"Ir2Tlcs900",input.toString(),"-o",asm.toString()));
+                Process p=new ProcessBuilder(command)
                     .redirectErrorStream(true).redirectOutput(dir.resolve("compile.log").toFile()).start();
                 require(p.waitFor()==0,"translation");
                 var body=new ArrayList<>(Files.readAllLines(asm));

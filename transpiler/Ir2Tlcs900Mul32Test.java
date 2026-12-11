@@ -63,8 +63,7 @@ public final class Ir2Tlcs900Mul32Test {
             var body = v == 0 ? oldHelper() : Ir2Tlcs900.mul32HelperAssembly();
             code.addAll(v == 2 ? AsmOptimizer.runPasses(withAbi(body), false) : body); code.add("\tend");
             String name = "mul" + v; Files.write(dir.resolve(name + ".asm"), code);
-            AsmOptimizerAddressSchedulingTest.command(dir, "asl.exe", name + ".asm");
-            AsmOptimizerAddressSchedulingTest.command(dir, "p2bin.exe", "-r", "$-$", name + ".p", name + ".bin");
+            Tlcs900Assembler.assembleBin(dir, name);
             binary[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
         }
         long beforeCycles = 0, afterCycles = 0; int executions = 0;

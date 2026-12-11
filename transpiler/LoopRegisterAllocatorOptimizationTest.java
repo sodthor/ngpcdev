@@ -8,6 +8,9 @@ public final class LoopRegisterAllocatorOptimizationTest {
         if (!condition) throw new AssertionError(message);
     }
     private static LoopRegisterAllocator.Plan plan(String body) {
+        return plan(body, Map.of());
+    }
+    private static LoopRegisterAllocator.Plan plan(String body, Map<String, String> params) {
         List<Ir2Tlcs900.FuncTranslator.BasicBlock> blocks = new ArrayList<>();
         String label = null;
         List<String> instructions = new ArrayList<>();
@@ -20,7 +23,7 @@ public final class LoopRegisterAllocatorOptimizationTest {
             } else if (!code.isEmpty()) instructions.add(code);
         }
         blocks.add(new Ir2Tlcs900.FuncTranslator.BasicBlock(label, instructions));
-        return LoopRegisterAllocator.plan(blocks);
+        return LoopRegisterAllocator.plan(blocks, params);
     }
     private static String emit(LoopRegisterAllocator.Plan plan) {
         List<String> lines = new ArrayList<>();
@@ -319,9 +322,220 @@ public final class LoopRegisterAllocatorOptimizationTest {
         selfRead.set(selfRead.indexOf("\tld xwa, (xsp+12)"), "\tld xwa, (xsp+4)");
         require(AsmOptimizer.trimAllocatedLoopSaves(selfRead, Set.of("probe")).equals(selfRead), "saved slot read");
     }
+    private static void scratchAndCountdown() {
+        // 1. Fused shl+and+indexedByteLoad uses xwa with `ld a, 0 ; add xwa, xwa`.
+        var p = plan(TEXTURE);
+        String asm = emit(p);
+        require(asm.contains("\tld a, 0\n\tadd xwa, xwa\n\tadd xwa, "), "xwa byte-clear + double in fused indexed load");
+        // 2. extz-form narrowByteAccumulatorOr + dead-xwa pixel-0 fold.
+        List<String> extzSite = new ArrayList<>(List.of("\tld a, (xwa+ix)", "\textz wa", "\textz xwa",
+            "\tbit 2, wa", "\tjrl Z, .Llow", ".Lhigh:", "\tsub wa, 3", "\tsla 16, xwa", ".Llow:",
+            "\tor xde, xwa", "\tadd xhl, xix", "\tld xwa, 0", "\tpop xwa"));
+        LoopRegisterAllocator.narrowByteAccumulatorOr(extzSite);
+        require(extzSite.equals(List.of("\tld a, (xwa+ix)", "\tbit 2, a", "\tjrl Z, .Llow", ".Lhigh:", "\tld w, 0",
+            "\tsub wa, 3", "\tsla 16, xwa", "\tor xde, xwa", ".Llow:", "\tor e, a", "\tadd xhl, xix",
+            "\tld xwa, 0", "\tpop xwa")), "extz-form byte-lane accumulator OR");
+        List<String> px0 = new ArrayList<>(List.of("\tld a, (xwa+de)", "\textz wa", "\textz xwa", "\tld xde, xwa", "\tpop xwa"));
+        LoopRegisterAllocator.narrowByteAccumulatorOr(px0);
+        require(px0.equals(List.of("\tld a, (xwa+de)", "\tld xde, 0", "\tld e, a", "\tpop xwa")), "pixel-0 extz fold");
+        // 3. Countdown byte counter + lda ptr step hoisting when trips in [8..255].
+        String counted = """
+            entry:
+              %base = add i32 40960, 0
+              br label %header
+            header:
+              %p = phi ptr [ %base, %entry ], [ %pn, %latch ]
+              %i = phi i16 [ 0, %entry ], [ %next, %latch ]
+              %pn = getelementptr i8, ptr %p, i32 16
+              store i16 42, ptr %pn
+              br label %latch
+            latch:
+              %next = add i16 %i, 1
+              %more = icmp ult i16 %i, 15
+              br i1 %more, label %header, label %exit
+            exit:
+              ret i32 0
+            """;
+        var cp = plan(counted);
+        require(cp.countdownCounter != null && cp.countdownCounter.trips() == 16, "pre-inc countdown detected");
+        require(cp.substituteEntryValues(), "counted entry substituted");
+        String casm = emit(cp);
+        require(casm.contains("\tlda ") && casm.contains("+16)"), "compact lda ptr increment");
+        require(casm.contains("\tdec 1, ") && casm.contains("\tjrl NZ, "), "byte countdown loop latch");
+        require(!casm.contains("\tcp "), "countdown eliminates latch compare");
+    }
+    private static void affineVersioning() {
+        String affine = """
+            entry:
+              %x0 = add i32 100, 0
+              %y0 = add i32 200, 0
+              %dx = add i32 16, 0
+              %dy = add i32 8, 0
+              %base = add i32 16384, 0
+              br label %header
+            header:
+              %i = phi i16 [ 0, %entry ], [ %inext, %latch ]
+              %ax0 = phi i32 [ %x0, %entry ], [ %ax2, %latch ]
+              %ay0 = phi i32 [ %y0, %entry ], [ %ay2, %latch ]
+              %o0 = or i32 %ax0, %ay0
+              %c0 = icmp ult i32 %o0, 131072
+              br i1 %c0, label %in0, label %out0
+            in0:
+              %col0 = lshr i32 %ax0, 8
+              %sh0 = shl i32 %ay0, 1
+              %row0 = and i32 %sh0, 261632
+              %g0 = getelementptr i8, ptr %base, i32 %col0
+              %g1 = getelementptr i8, ptr %g0, i32 %row0
+              %v0 = load i8, ptr %g1
+              %z0 = zext i8 %v0 to i32
+              br label %m0
+            out0:
+              br label %m0
+            m0:
+              %r0 = phi i32 [ %z0, %in0 ], [ 3, %out0 ]
+              %ax1 = add i32 %ax0, %dx
+              %ay1 = add i32 %ay0, %dy
+              %o1 = or i32 %ax1, %ay1
+              %c1 = icmp ult i32 %o1, 131072
+              br i1 %c1, label %in1, label %out1
+            in1:
+              %col1 = lshr i32 %ax1, 8
+              %sh1 = shl i32 %ay1, 1
+              %row1 = and i32 %sh1, 261632
+              %g2 = getelementptr i8, ptr %base, i32 %col1
+              %g3 = getelementptr i8, ptr %g2, i32 %row1
+              %v1 = load i8, ptr %g3
+              %z1 = zext i8 %v1 to i32
+              %s1 = or i32 %r0, %z1
+              br label %latch
+            out1:
+              %s2 = or i32 %r0, 3
+              br label %latch
+            latch:
+              %r1 = phi i32 [ %s1, %in1 ], [ %s2, %out1 ]
+              %ax2 = add i32 %ax1, %dx
+              %ay2 = add i32 %ay1, %dy
+              store i32 %r1, ptr inttoptr (i32 16400 to ptr)
+              %inext = add i16 %i, 1
+              %more = icmp ult i16 %inext, 16
+              br i1 %more, label %header, label %exit
+            exit:
+              ret i32 0
+            """;
+        var ap = plan(affine);
+        require(ap.affineRangePlan != null && ap.affineRangePlan.tripCount() == 16
+            && ap.affineRangePlan.stepsPerIter() == 2 && ap.affineRangePlan.checksByBlock().size() == 2,
+            "affine range versioning detected");
+        String aasm = emit(ap);
+        require(aasm.contains(".Ltest_fast_header:") && aasm.contains(".Ltest_gguard:"), "Tier A fast loop and Tier B guard emitted");
+        require(aasm.contains("\tcp qwa, 2"), "compact upper-word bound check");
+        // Negative control: non-power-of-2 bound on OR must be rejected!
+        var nonPow2 = plan(affine.replace("131072", "131070"));
+        require(nonPow2.affineRangePlan == null, "non-power-of-2 OR bound rejected");
+        // Negative control: disabled via property.
+        System.setProperty("ngpc.affineRangeVersioning", "false");
+        try {
+            require(plan(affine).affineRangePlan == null, "property disables affine versioning");
+        } finally {
+            System.clearProperty("ngpc.affineRangeVersioning");
+        }
+    }
+    private static void fastWordLoadsAndNarrowing() {
+        String fastIr = """
+            entry:
+              br label %header
+            header:
+              %tb = phi ptr [ %p0, %entry ], [ %tb_next, %header ]
+              %i = phi i16 [ 0, %entry ], [ %inext, %header ]
+              %ax = phi i32 [ %p1, %entry ], [ %ax2, %header ]
+              %ay = phi i32 [ %p2, %entry ], [ %ay2, %header ]
+              %row0 = and i32 %ay, -1024
+              %col0a = lshr i32 %ax, 15
+              %col0b = and i32 %col0a, 65534
+              %addr0i = or i32 %col0b, %row0
+              %addr0 = inttoptr i32 %addr0i to ptr
+              %v0 = load i16, ptr %addr0
+              %z0 = zext i16 %v0 to i32
+              %ax1 = add i32 %ax, %p3
+              %ay1 = add i32 %ay, %p4
+              %sh0 = shl i32 %z0, 2
+              %row1 = and i32 %ay1, -1024
+              %col1a = lshr i32 %ax1, 15
+              %col1b = and i32 %col1a, 65534
+              %addr1i = or i32 %col1b, %row1
+              %addr1 = inttoptr i32 %addr1i to ptr
+              %v1 = load i16, ptr %addr1
+              %z1 = zext i16 %v1 to i32
+              %acc = or i32 %sh0, %z1
+              %lo = trunc i32 %acc to i8
+              store i8 %lo, ptr %tb
+              %hi32 = lshr i32 %acc, 8
+              %hi = trunc i32 %hi32 to i8
+              %tb_hi = getelementptr i8, ptr %tb, i32 2048
+              store i8 %hi, ptr %tb_hi
+              %ax2 = add i32 %ax1, %p3
+              %ay2 = add i32 %ay1, %p4
+              %tb_next = getelementptr i8, ptr %tb, i32 16
+              %inext = add i16 %i, 1
+              %more = icmp ult i16 %i, 15
+              br i1 %more, label %header, label %exit
+            exit:
+              ret i32 0
+            """;
+        Map<String, String> params = Map.of("%p0", "ptr", "%p1", "i32", "%p2", "i32", "%p3", "i32", "%p4", "i32");
+        var p = plan(fastIr, params);
+        p.substituteEntryValues();
+        String asm = emit(p);
+        require(asm.contains("\tand wa, 0fc00h"), "low-16 AND mask emitted");
+        require(asm.contains("\tor wa, "), "fused 16-bit OR into row address");
+        require(asm.contains("\tor hl, (xwa)") || asm.contains("\tor de, (xwa)") || asm.contains("\tor bc, (xwa)"),
+            "fused direct memory OR into 16-bit accumulator");
+        require(asm.contains("\tsla 2, hl") || asm.contains("\tsla 2, de") || asm.contains("\tsla 2, bc"),
+            "narrowed 16-bit shift when upper 16 bits dead");
+        require(!asm.contains("\tsrl 8, x"), "high-byte store eliminates srl 8");
+        // Negative controls for registerLiveMask / narrowing:
+        List<String> keepExtz = new ArrayList<>(List.of(
+            "\tld hl, (xwa)", "\textz xhl", "\tld wa, qhl", "\tadd xbc, xwa"));
+        LoopRegisterAllocator.narrowByteAccumulatorOr(keepExtz);
+        require(keepExtz.contains("\textz xhl"), "extz preserved when qhl is read");
+        List<String> keepSrl = new ArrayList<>(List.of(
+            "\tsrl 8, xhl", "\tld (xix+2049), l", "\tadd xbc, xhl"));
+        LoopRegisterAllocator.narrowByteAccumulatorOr(keepSrl);
+        require(keepSrl.contains("\tsrl 8, xhl"), "srl 8 preserved when xhl is live after store");
+        voidExitByteCounter();
+    }
+    /** Byte loop counter between the high-byte store and the back edge; void exit. */
+    private static List<String> counterLoop(String condition, String tail) {
+        return new ArrayList<>(List.of(".Lhead:", "\tld hl, (xwa)", "\textz xhl", "\tsla 2, xhl", "\tor hl, (xwa)",
+            "\tld (xix), l", "\tsrl 8, xhl", "\tld (xix+2048), l", "\tlda xix, (xix+16)", "\tdec 1, rc1",
+            "\tjrl " + condition + ", .Lhead", tail, "\tpop xbc"));
+    }
+    private static void voidExitByteCounter() {
+        var folded = counterLoop("NZ", "\tld xwa, 0");
+        LoopRegisterAllocator.narrowByteAccumulatorOr(folded, Set.of("xwa", "xhl"));
+        require(folded.contains("\tld (xix+2048), h") && !folded.contains("\tsrl 8, xhl"), "srl 8 folded across byte counter: " + folded);
+        require(!folded.contains("\textz xhl") && folded.contains("\tsla 2, hl"), "accumulator narrowed after the fold: " + folded);
+        var liveAfter = counterLoop("NZ", "\tld xwa, 0");
+        LoopRegisterAllocator.narrowByteAccumulatorOr(liveAfter);
+        require(liveAfter.contains("\tsrl 8, xhl"), "srl 8 kept when XHL/flags may be read after the fragment");
+        var carry = counterLoop("C", "\tld xwa, 0");
+        LoopRegisterAllocator.narrowByteAccumulatorOr(carry, Set.of("xwa", "xhl"));
+        require(carry.contains("\tsrl 8, xhl"), "srl 8 kept when the back edge reads C, which DEC preserves");
+        var wordCounter = counterLoop("NZ", "\tld xwa, 0");
+        wordCounter.set(wordCounter.indexOf("\tdec 1, rc1"), "\tdec 1, bc");
+        LoopRegisterAllocator.narrowByteAccumulatorOr(wordCounter, Set.of("xwa", "xhl"));
+        require(wordCounter.contains("\tsrl 8, xhl"), "srl 8 kept when a flag-neutral word DEC leaves srl flags for NZ");
+        var readsHigh = counterLoop("NZ", "\tld wa, qhl");
+        LoopRegisterAllocator.narrowByteAccumulatorOr(readsHigh, Set.of("xwa", "xhl"));
+        require(readsHigh.contains("\tsrl 8, xhl"), "srl 8 kept when the shifted register is read after the loop");
+        var sccUse = counterLoop("NZ", "\tscc Z, a");
+        LoopRegisterAllocator.narrowByteAccumulatorOr(sccUse, Set.of("xwa", "xhl"));
+        require(sccUse.contains("\tsrl 8, xhl"), "srl 8 kept when an unmodelled flag reader follows the exit");
+    }
     public static void main(String[] args) {
         bounds(); pointers(); words(); context(); outerSaves(); scratch();
         indexed(); narrow(); latchCopies(); entryValues(); emptyFrame(); contextSaves();
+        scratchAndCountdown(); affineVersioning(); fastWordLoadsAndNarrowing();
         System.out.println("LoopRegisterAllocatorOptimizationTest: PASS (" + checks + " checks)");
     }
 }

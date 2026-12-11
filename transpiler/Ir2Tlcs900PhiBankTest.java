@@ -121,8 +121,7 @@ public final class Ir2Tlcs900PhiBankTest {
                 ft.loadToWA("%b","i16",Map.of());ft.emit("ld (04004h), wa");code.addAll(ft.out);
                 code.addAll(List.of("\tadd xsp, "+frame,"\tpop "+physical,"\tcp wa, 0","\tret","_sink:","\tld xwa, 0","\tret","\tend"));
                 String name="bank"+bank+"multi"+multiple+"v"+variant;Files.write(dir.resolve(name+".asm"),code);
-                AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",name+".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",name+".p",name+".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant]=Files.readAllBytes(dir.resolve(name+".bin"));
             }
             for(int seed=0;seed<128;seed++) {
@@ -158,8 +157,7 @@ public final class Ir2Tlcs900PhiBankTest {
                 for(int i=7;i>=0;i--)code.add("\tpop "+Ir2Tlcs900.FuncTranslator.BANK_REG_X[i]);
                 code.addAll(List.of("\tld xwa, 0","\tcp wa, 0","\tret","_sink:","\tld xwa, 0","\tld xhl, 0","\tret","\tend"));
                 String name="free"+bank+"bits"+bits+"two"+two+"v"+variant;Files.write(dir.resolve(name+".asm"),code);
-                AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",name+".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",name+".p",name+".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant]=Files.readAllBytes(dir.resolve(name+".bin"));
             }
             for(int seed=0;seed<128;seed++) {
@@ -208,8 +206,7 @@ public final class Ir2Tlcs900PhiBankTest {
                 code.addAll(List.of("_sink:","\tld xwa, 0","\tld xhl, 0","\tret","\tend"));
                 if(variant==2)code=new ArrayList<>(AsmOptimizer.runPasses(code,false));
                 String name="translated"+bits+"s"+selector+"v"+variant;Files.write(dir.resolve(name+".asm"),code);
-                AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",name+".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",name+".p",name+".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant]=Files.readAllBytes(dir.resolve(name+".bin"));
             }
             for(int seed=0;seed<64;seed++) {

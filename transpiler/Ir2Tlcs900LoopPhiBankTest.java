@@ -81,8 +81,7 @@ public final class Ir2Tlcs900LoopPhiBankTest {
                 code.addAll(List.of("_sink:","\tld xwa, 0","\tld xhl, 0","\tret","\tend"));
                 if(variant==2)code=new ArrayList<>(AsmOptimizer.runPasses(code,false));
                 String name="bank"+bank+"w"+width+"v"+variant;Files.write(dir.resolve(name+".asm"),code);
-                AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",name+".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",name+".p",name+".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant]=Files.readAllBytes(dir.resolve(name+".bin"));
             }
             for(int seed=0;seed<64;seed++) {

@@ -55,13 +55,7 @@ public final class RawAsmClobberTest {
             String assembly = output.replaceAll("(?m)^\\s*include\\s+.*$", "")
                 .replace("; ---- code ----", "\torg 0200000h\n; ---- code ----");
             Files.writeString(dir.resolve("probe.asm"), assembly);
-            for (String tool : List.of("asl.exe", "p2bin.exe")) {
-                List<String> command = new ArrayList<>(List.of("wine", Path.of("../../as/bin", tool).toAbsolutePath().normalize().toString()));
-                command.addAll(tool.equals("asl.exe") ? List.of("probe.asm") : List.of("-r", "$-$", "probe.p", "probe.bin"));
-                Path log = dir.resolve(tool + ".log");
-                Process process = new ProcessBuilder(command).directory(dir.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
-                if (process.waitFor() != 0) throw new AssertionError(Files.readString(log));
-            }
+            Tlcs900Assembler.assembleBin(dir, "probe");
             Memory memory = new Memory(Files.readAllBytes(dir.resolve("probe.bin")));
             Registers registers = new Registers();
             registers.setSR(0x0800);

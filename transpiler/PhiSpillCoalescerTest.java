@@ -84,8 +84,7 @@ public final class PhiSpillCoalescerTest {
             ft.loadToWA("%d","i32",Map.of());ft.emit("ld (0400ch), xwa");code.addAll(ft.out);
             code.addAll(List.of("\tadd xsp, "+ft.frameSize,"\tcp wa, 0","\tret","\tend"));
             String name="variant"+v;Files.write(dir.resolve(name+".asm"),code);
-            AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",name+".asm");
-            AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",name+".p",name+".bin");
+            Tlcs900Assembler.assembleBin(dir, name);
             binary[v]=Files.readAllBytes(dir.resolve(name+".bin"));
         }
         for(int seed=0;seed<256;seed++) {
@@ -125,8 +124,7 @@ public final class PhiSpillCoalescerTest {
                 dispatch(ft,"second",selector);ft.out.add(ft.bbPrefix+"exit:");code.addAll(ft.out);
                 code.addAll(List.of("\tadd xsp, "+ft.frameSize,"\tcp wa, 0","\tret","\tend"));
                 String name="switch"+selector+"v"+v;Files.write(dir.resolve(name+".asm"),code);
-                AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",name+".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",name+".p",name+".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[v]=Files.readAllBytes(dir.resolve(name+".bin"));
             }
             for(int seed=0;seed<128;seed++) {

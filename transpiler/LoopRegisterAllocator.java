@@ -135,15 +135,31 @@ final class LoopRegisterAllocator {
 
     private static boolean knownScratchInstruction(String line) {
         return line.isEmpty() || line.startsWith(";") || line.endsWith(":")
-            || line.matches("(?:ld|add|sub|and|or|xor|sla|srl|sra|bit|cp|extz|exts|scc|inc|dec|push|pop) .+")
+            || line.matches("(?:ld|lda|add|sub|and|or|xor|sla|srl|sra|bit|cp|extz|exts|scc|inc|dec|push|pop) .+")
             || line.startsWith("jrl ");
     }
 
     private static boolean[] registerLive(List<String> lines, List<int[]> successors, String register) {
+        return registerLive(lines, successors, register, Set.of());
+    }
+
+    private static boolean[] registerLive(List<String> lines, List<int[]> successors, String register, Set<String> deadAtEnd) {
+        int[] live = registerLiveMask(lines, successors, register, deadAtEnd);
+        boolean[] result = new boolean[live.length];
+        for (int i = 0; i < live.length; i++) result[i] = live[i] != 0;
+        return result;
+    }
+
+    private static int[] registerLiveMask(List<String> lines, List<int[]> successors, String register) {
+        return registerLiveMask(lines, successors, register, Set.of());
+    }
+
+    /** deadAtEnd: registers the code after the fragment never reads (void return). */
+    private static int[] registerLiveMask(List<String> lines, List<int[]> successors, String register, Set<String> deadAtEnd) {
         Pattern references = aliases(register);
         int[] live = new int[lines.size() + 1];
-        live[lines.size()] = -1;
-        Pattern assignment = Pattern.compile("(?:ld|pop) (\\w+)(?:, (.*))?");
+        live[lines.size()] = deadAtEnd.contains(register) ? 0 : -1;
+        Pattern assignment = Pattern.compile("(?:ld|lda|pop) (\\w+)(?:, (.*))?");
         boolean changed;
         do {
             changed = false;
@@ -155,6 +171,15 @@ final class LoopRegisterAllocator {
                 if (write.matches()) {
                     if (references.matcher(write.group(1)).matches()) killed = aliasMask(write.group(1), register);
                     operands = write.group(2) == null ? "" : write.group(2);
+                } else if (line.matches("(?:extz|exts) \\w+")) {
+                    String target = line.substring(5).strip();
+                    if (references.matcher(target).matches()) {
+                        int full = aliasMask(target, register);
+                        int low = target.equals(register) ? 0xffff : 0xff;
+                        killed = full & ~low;
+                        read = low;
+                        operands = "";
+                    }
                 }
                 if (!knownScratchInstruction(line)) read = -1;
                 else if (!line.endsWith(":") && !line.startsWith("jrl ")) {
@@ -170,9 +195,7 @@ final class LoopRegisterAllocator {
                 }
             }
         } while (changed);
-        boolean[] result = new boolean[live.length];
-        for (int i = 0; i < live.length; i++) result[i] = live[i] != 0;
-        return result;
+        return live;
     }
 
     private static int aliasMask(String alias, String register) {
@@ -291,7 +314,7 @@ final class LoopRegisterAllocator {
         Set<Integer> visited = new HashSet<>();
         while (index < lines.size() && visited.add(index)) {
             String line = lines.get(index).strip();
-            if (line.matches("(?:cp|add|sub|and|or|xor) .+")) return true;
+            if (line.matches("(?:cp|add|sub|and|or|xor|sla|srl|sra) .+")) return true;
             if (line.startsWith("jrl ") && line.contains(",")) return false;
             if (!line.endsWith(":") && !line.startsWith("jrl ")
                     && !line.matches("(?:ld|lda|push|pop|extz|exts) .+")) return false;
@@ -300,12 +323,61 @@ final class LoopRegisterAllocator {
         return false;
     }
 
+    private static final boolean LOOP_FLAG_PATHS =
+        Boolean.parseBoolean(System.getProperty("ngpc.loopFlagPaths", "true"));
+
+    /** Every path overwrites the flags before reading them. A byte INC/DEC
+     * rewrites all flags except C; afterwards only a C-reading condition is a
+     * use. deadAtEnd: flags are not read after the fragment (void return). */
+    private static boolean flagsDeadOnPaths(List<String> lines, int index, boolean deadAtEnd) {
+        List<int[]> successors = successors(lines);
+        if (successors == null) return false;
+        Pattern byteReg = Pattern.compile("(?:[wabcdehl]|r[wabcdehl][0-3])");
+        Set<String> carryConditions = Set.of("c", "nc", "ult", "uge", "ugt", "ule", "lt", "ge", "gt", "le", "mi", "pl", "ov", "nov", "pe", "po", "m", "p");
+        Set<String> zeroConditions = Set.of("z", "nz", "eq", "ne");
+        Deque<int[]> work = new ArrayDeque<>();
+        Set<Long> seen = new HashSet<>();
+        work.add(new int[] {index, 0});
+        while (!work.isEmpty()) {
+            int[] state = work.pop();
+            int at = state[0];
+            boolean carryOnly = state[1] == 1;
+            if (!seen.add(((long) at << 1) | state[1])) continue;
+            if (at >= lines.size()) { if (!deadAtEnd) return false; continue; }
+            String line = lines.get(at).strip();
+            if (line.matches("(?:cp|add|sub|and|or|xor|sla|srl|sra) .+")) continue;
+            Matcher step = Pattern.compile("(?:inc|dec) [1-8], (\\w+)").matcher(line);
+            if (step.matches()) {
+                if (byteReg.matcher(step.group(1)).matches()) carryOnly = true;
+                else if (!step.group(1).matches("x?(?:wa|bc|de|hl|ix|iy|iz)|[rq](?:wa|bc|de|hl)[0-3]?|x(?:wa|bc|de|hl)[0-3]"))
+                    return false;
+            } else if (line.startsWith("jrl ") && line.contains(",")) {
+                String cc = line.substring(4, line.indexOf(',')).strip().toLowerCase(Locale.ROOT);
+                if (!zeroConditions.contains(cc) && !carryConditions.contains(cc)) return false;
+                if (!carryOnly || carryConditions.contains(cc)) return false;
+            } else if (!line.isEmpty() && !line.startsWith(";") && !line.endsWith(":") && !line.startsWith("jrl ")
+                    && !line.matches("(?:ld|lda|push|pop|extz|exts) .+")) {
+                return false;
+            } else if (line.matches("(?:push|pop) (?:sr|f)\\b.*")) {
+                return false;
+            }
+            for (int next : successors.get(at)) work.add(new int[] {next, carryOnly ? 1 : 0});
+        }
+        return true;
+    }
+
     /**
      * A zero-extended byte routed by a low bit test is ORed into an accumulator.
      * Skip the XWA clear: the low path ORs only the byte lane; the high path
      * clears W itself, and SLA 16 leaves A zero for the shared byte OR.
      */
     static void narrowByteAccumulatorOr(List<String> lines) {
+        narrowByteAccumulatorOr(lines, Set.of());
+    }
+
+    static void narrowByteAccumulatorOr(List<String> lines, Set<String> deadAtEnd) {
+        if (!LOOP_FLAG_PATHS) deadAtEnd = Set.of();
+        final Set<String> deadAfter = deadAtEnd;
         Pattern load = Pattern.compile("\\tld a, (\\([^)]*\\))");
         Pattern test = Pattern.compile("\\tbit ([0-7]), wa");
         Pattern sub = Pattern.compile("\\tsub wa, ([0-9]+|0[0-9a-f]+h)");
@@ -314,32 +386,175 @@ final class LoopRegisterAllocator {
         List<int[]> successors = successors(lines);
         if (successors == null) return;
         boolean[] scratchLive = registerLive(lines, successors, "xwa");
-        List<Integer> sites = new ArrayList<>();
+        List<int[]> sites = new ArrayList<>(); // {index, len, loadOff, bitOff}
         for (int i = lines.size() - 9; i >= 0; i--) {
-            if (!lines.get(i).equals("\tld xwa, 0")) continue;
-            Matcher memory = load.matcher(lines.get(i + 1)), bit = test.matcher(lines.get(i + 2));
-            Matcher adjust = sub.matcher(lines.get(i + 5)), merge = or.matcher(lines.get(i + 8));
-            if (!memory.matches() || aliases("xwa").matcher(memory.group(1)).find() || !bit.matches()
-                    || !lines.get(i + 3).startsWith("\tjrl Z, ") || !lines.get(i + 4).endsWith(":")
-                    || !adjust.matches() || !lines.get(i + 6).equals("\tsla 16, xwa")
+            boolean extzForm = i <= lines.size() - 10
+                && load.matcher(lines.get(i)).matches()
+                && lines.get(i + 1).equals("\textz wa")
+                && lines.get(i + 2).equals("\textz xwa");
+            if (!extzForm && !lines.get(i).equals("\tld xwa, 0")) continue;
+            int len = extzForm ? 10 : 9;
+            int loadIdx = extzForm ? i : i + 1;
+            int bitIdx = extzForm ? i + 3 : i + 2;
+            Matcher memory = load.matcher(lines.get(loadIdx)), bit = test.matcher(lines.get(bitIdx));
+            Matcher adjust = sub.matcher(lines.get(bitIdx + 3)), merge = or.matcher(lines.get(bitIdx + 6));
+            if (!memory.matches() || (!extzForm && aliases("xwa").matcher(memory.group(1)).find())
+                    || !bit.matches()
+                    || !lines.get(bitIdx + 1).startsWith("\tjrl Z, ") || !lines.get(bitIdx + 2).endsWith(":")
+                    || !adjust.matches() || !lines.get(bitIdx + 4).equals("\tsla 16, xwa")
                     || !merge.matches()) continue;
-            String low = lines.get(i + 3).substring(8), high = lines.get(i + 4).substring(0, lines.get(i + 4).length() - 1);
-            if (!lines.get(i + 7).equals(low + ":")) continue;
+            String low = lines.get(bitIdx + 1).substring(8);
+            String high = lines.get(bitIdx + 2).substring(0, lines.get(bitIdx + 2).length() - 1);
+            if (!lines.get(bitIdx + 5).equals(low + ":")) continue;
             long references = lines.stream().filter(l -> l.startsWith("\tjrl ")
                 && (l.endsWith(" " + low) || l.endsWith(" " + high))).count();
-            if (references != 1 || scratchLive[i + 9] || !flagsDeadFrom(lines, i + 9)) continue;
-            sites.add(i);
+            if (references != 1 || scratchLive[i + len] || !flagsDeadFrom(lines, i + len)) continue;
+            sites.add(new int[] {i, len, loadIdx, bitIdx});
         }
-        for (int i : sites) {
-            Matcher bit = test.matcher(lines.get(i + 2)), merge = or.matcher(lines.get(i + 8));
+        for (int[] site : sites) {
+            int i = site[0], len = site[1], loadIdx = site[2], bitIdx = site[3];
+            Matcher bit = test.matcher(lines.get(bitIdx)), merge = or.matcher(lines.get(bitIdx + 6));
             bit.matches();
             merge.matches();
             String lane = merge.group(1).substring(1);
-            List<String> rewritten = List.of(lines.get(i + 1), "\tbit " + bit.group(1) + ", a",
-                lines.get(i + 3), lines.get(i + 4), "\tld w, 0", lines.get(i + 5), lines.get(i + 6),
-                lines.get(i + 8), lines.get(i + 7), "\tor " + lane + ", a");
-            lines.subList(i, i + 9).clear();
+            List<String> rewritten = List.of(lines.get(loadIdx), "\tbit " + bit.group(1) + ", a",
+                lines.get(bitIdx + 1), lines.get(bitIdx + 2), "\tld w, 0", lines.get(bitIdx + 3),
+                lines.get(bitIdx + 4), lines.get(bitIdx + 6), lines.get(bitIdx + 5), "\tor " + lane + ", a");
+            lines.subList(i, i + len).clear();
             lines.addAll(i, rewritten);
+        }
+        // Fold `extz wa ; extz xwa ; ld x(bc|de|hl), xwa` -> `ld xreg, 0 ; ld low, a` when xwa is dead,
+        // `ld wa, (mem) ; extz xwa ; [dead label] ; or x(bc|de|hl), xwa` -> `or reg16, (mem)` when xwa & flags are dead,
+        // `extz xwa ; [dead label] ; or x(bc|de|hl), xwa` -> `or reg16, wa` when xwa & flags are dead,
+        // and `srl 8, x(bc|de|hl) ; ld (mem), low` -> `ld (mem), high` when xreg & flags are dead.
+        Set<String> branchTargets = new HashSet<>();
+        for (String line : lines) {
+            String s = line.strip();
+            if (s.startsWith("jrl ")) {
+                int comma = s.indexOf(',');
+                branchTargets.add(comma < 0 ? s.substring(4).strip() : s.substring(comma + 1).strip());
+            }
+        }
+        List<int[]> succ2 = successors(lines);
+        if (succ2 != null) {
+            boolean[] live2 = registerLive(lines, succ2, "xwa");
+            Pattern move = Pattern.compile("\\tld (x(?:bc|de|hl)), xwa");
+            for (int i = lines.size() - 3; i >= 0; i--) {
+                if (!lines.get(i).equals("\textz wa") || !lines.get(i + 1).equals("\textz xwa")) continue;
+                Matcher m = move.matcher(lines.get(i + 2));
+                if (!m.matches() || live2[i + 3]) continue;
+                String reg = m.group(1);
+                String low = reg.equals("xbc") ? "c" : reg.equals("xde") ? "e" : "l";
+                lines.subList(i, i + 3).clear();
+                lines.addAll(i, List.of("\tld " + reg + ", 0", "\tld " + low + ", a"));
+            }
+            succ2 = successors(lines);
+            live2 = registerLive(lines, succ2, "xwa");
+            Pattern ldWaMem = Pattern.compile("\\tld wa, (\\([^)]+\\))");
+            Pattern orWide = Pattern.compile("\\tor (x(?:bc|de|hl)), xwa");
+            for (int i = lines.size() - 3; i >= 0; i--) {
+                Matcher lm = ldWaMem.matcher(lines.get(i));
+                if (!lm.matches() || !lines.get(i + 1).equals("\textz xwa")) continue;
+                int orIdx = i + 2;
+                if (orIdx + 1 < lines.size()) {
+                    String s = lines.get(orIdx).strip();
+                    if (s.startsWith(".L") && s.endsWith(":") && !branchTargets.contains(s.substring(0, s.length() - 1)))
+                        orIdx++;
+                }
+                Matcher om = orWide.matcher(lines.get(orIdx));
+                if (!om.matches() || live2[orIdx + 1] || !flagsDeadFrom(lines, orIdx + 1)) continue;
+                lines.subList(i, orIdx + 1).clear();
+                lines.add(i, "\tor " + om.group(1).substring(1) + ", " + lm.group(1));
+            }
+            succ2 = successors(lines);
+            live2 = registerLive(lines, succ2, "xwa");
+            for (int i = lines.size() - 2; i >= 0; i--) {
+                if (!lines.get(i).equals("\textz xwa")) continue;
+                int orIdx = i + 1;
+                if (orIdx + 1 < lines.size()) {
+                    String s = lines.get(orIdx).strip();
+                    if (s.startsWith(".L") && s.endsWith(":") && !branchTargets.contains(s.substring(0, s.length() - 1)))
+                        orIdx++;
+                }
+                Matcher m = orWide.matcher(lines.get(orIdx));
+                if (!m.matches() || live2[orIdx + 1] || !flagsDeadFrom(lines, orIdx + 1)) continue;
+                lines.subList(i, orIdx + 1).clear();
+                lines.add(i, "\tor " + m.group(1).substring(1) + ", wa");
+            }
+            succ2 = successors(lines);
+            live2 = registerLive(lines, succ2, "xwa");
+            Pattern ldWaMem2 = Pattern.compile("\\tld wa, (\\([^)]+\\))");
+            Pattern moveXwa = Pattern.compile("\\tld (x(?:bc|de|hl|ix|iy|iz)), xwa");
+            for (int i = lines.size() - 3; i >= 0; i--) {
+                Matcher lm = ldWaMem2.matcher(lines.get(i));
+                if (!lm.matches() || !lines.get(i + 1).equals("\textz xwa")) continue;
+                Matcher mm = moveXwa.matcher(lines.get(i + 2));
+                if (!mm.matches() || live2[i + 3]) continue;
+                String reg = mm.group(1);
+                lines.subList(i, i + 3).clear();
+                lines.addAll(i, List.of("\tld " + reg.substring(1) + ", " + lm.group(1), "\textz " + reg));
+            }
+            succ2 = successors(lines);
+            Pattern srl8 = Pattern.compile("\\tsrl 8, (x(?:bc|de|hl))");
+            Pattern stLow = Pattern.compile("\\tld (\\([^)]+\\)), ([cel])");
+            for (int i = lines.size() - 2; i >= 0; i--) {
+                Matcher sh = srl8.matcher(lines.get(i));
+                if (!sh.matches()) continue;
+                Matcher st = stLow.matcher(lines.get(i + 1));
+                if (!st.matches()) continue;
+                String reg = sh.group(1);
+                String low = reg.equals("xbc") ? "c" : reg.equals("xde") ? "e" : "l";
+                String high = reg.equals("xbc") ? "b" : reg.equals("xde") ? "d" : "h";
+                if (!st.group(2).equals(low) || aliases(reg).matcher(st.group(1)).find()) continue;
+                boolean flagsDead = LOOP_FLAG_PATHS ? flagsDeadOnPaths(lines, i + 2, !deadAfter.isEmpty()) : flagsDeadFrom(lines, i + 2);
+                if (registerLive(lines, succ2, reg, deadAfter)[i + 2] || !flagsDead) continue;
+                lines.subList(i, i + 2).clear();
+                lines.add(i, "\tld " + st.group(1) + ", " + high);
+            }
+            // Narrow 32-bit `sla k, xreg`, `or xreg, xother`, and dead `extz xreg` when upper 16 bits of xreg are dead.
+            Pattern sla32 = Pattern.compile("\\tsla ([1-9]|1[0-5]), (x(?:bc|de|hl|ix|iy|iz))");
+            Pattern or32 = Pattern.compile("\\tor (x(?:bc|de|hl|ix|iy|iz)), (x(?:wa|bc|de|hl|ix|iy|iz))");
+            Pattern extz32 = Pattern.compile("\\textz (x(?:wa|bc|de|hl|ix|iy|iz))");
+            boolean narrowed;
+            do {
+                narrowed = false;
+                List<int[]> curSucc = successors(lines);
+                if (curSucc == null) break;
+                Map<String, int[]> masks = new HashMap<>();
+                for (int i = lines.size() - 1; i >= 0; i--) {
+                    String line = lines.get(i);
+                    Matcher sm = sla32.matcher(line);
+                    if (sm.matches()) {
+                        String reg = sm.group(2);
+                        int[] m = masks.computeIfAbsent(reg, r -> registerLiveMask(lines, curSucc, r, deadAfter));
+                        if ((m[i + 1] & 0xffff0000) == 0 && flagsDeadFrom(lines, i + 1)) {
+                            lines.set(i, "\tsla " + sm.group(1) + ", " + reg.substring(1));
+                            narrowed = true;
+                            break;
+                        }
+                    }
+                    Matcher om = or32.matcher(line);
+                    if (om.matches()) {
+                        String reg = om.group(1), other = om.group(2);
+                        int[] m = masks.computeIfAbsent(reg, r -> registerLiveMask(lines, curSucc, r, deadAfter));
+                        if ((m[i + 1] & 0xffff0000) == 0 && flagsDeadFrom(lines, i + 1)) {
+                            lines.set(i, "\tor " + reg.substring(1) + ", " + other.substring(1));
+                            narrowed = true;
+                            break;
+                        }
+                    }
+                    Matcher em = extz32.matcher(line);
+                    if (em.matches()) {
+                        String reg = em.group(1);
+                        int[] m = masks.computeIfAbsent(reg, r -> registerLiveMask(lines, curSucc, r, deadAfter));
+                        if ((m[i + 1] & 0xffff0000) == 0) {
+                            lines.remove(i);
+                            narrowed = true;
+                            break;
+                        }
+                    }
+                }
+            } while (narrowed);
         }
     }
 
@@ -349,10 +564,13 @@ final class LoopRegisterAllocator {
      * be unread by the compare and dead on the exit path.
      */
     static void hoistLatchEdgeCopies(List<String> lines) {
-        Pattern copy = Pattern.compile("\\t(?:add|sub|ld) (x(?:bc|de|hl|ix|iy|iz)), (?:[0-9]+|0[0-9a-f]+h|x(?:bc|de|hl|ix|iy|iz))");
+        Pattern copy = Pattern.compile("\\t(?:(?:add|sub|ld) (x(?:bc|de|hl|ix|iy|iz)), (?:[0-9]+|0[0-9a-f]+h|x(?:bc|de|hl|ix|iy|iz))|lda (x(?:bc|de|hl|ix|iy|iz)), \\(\\2[+-][0-9]+\\))");
+        Pattern byteDec = Pattern.compile("\\tdec 1, (?:[acehl]|r[a-z][123])");
         for (int i = lines.size() - 5; i >= 1; i--) {
             String compare = lines.get(i - 1);
-            if (!compare.startsWith("\tcp ") || !lines.get(i).matches("\\tjrl \\w+, \\S+")
+            boolean isCmp = compare.startsWith("\tcp ");
+            boolean isDec = !isCmp && byteDec.matcher(compare).matches();
+            if ((!isCmp && !isDec) || !lines.get(i).matches("\\tjrl \\w+, \\S+")
                     || !lines.get(i + 1).matches("\\tjrl \\S+")) continue;
             String edge = lines.get(i).substring(lines.get(i).indexOf(", ") + 2);
             String exit = lines.get(i + 1).substring(5);
@@ -362,23 +580,35 @@ final class LoopRegisterAllocator {
             while (k < lines.size()) {
                 Matcher m = copy.matcher(lines.get(k));
                 if (!m.matches()) break;
-                destinations.add(m.group(1));
+                destinations.add(m.group(1) != null ? m.group(1) : m.group(2));
                 k++;
             }
-            if (destinations.isEmpty() || k + 1 >= lines.size() || !lines.get(k).matches("\\tjrl \\S+")
-                    || !lines.get(k + 1).equals(exit + ":")) continue;
+            if (destinations.isEmpty() || k >= lines.size() || !lines.get(k).matches("\\tjrl \\S+")) continue;
+            boolean exitFallsThrough = k + 1 < lines.size() && lines.get(k + 1).equals(exit + ":");
+            int exitIndex = -1;
+            if (exitFallsThrough) exitIndex = k + 1;
+            else {
+                for (int idx = 0; idx < lines.size(); idx++)
+                    if (lines.get(idx).equals(exit + ":")) { exitIndex = idx; break; }
+            }
+            if (exitIndex < 0) continue;
             long references = lines.stream().filter(l -> l.startsWith("\tjrl ") && l.endsWith(" " + edge)).count();
             List<int[]> successors = successors(lines);
             if (references != 1 || successors == null) continue;
             boolean safe = true;
             for (String destination : destinations)
-                safe &= !aliases(destination).matcher(compare.substring(4)).find()
-                    && !registerLive(lines, successors, destination)[k + 1];
+                safe &= !aliases(destination).matcher(compare.substring(compare.indexOf(' ') + 1)).find()
+                    && !registerLive(lines, successors, destination)[exitIndex];
             if (!safe) continue;
             List<String> moved = new ArrayList<>(lines.subList(i + 3, k));
             String branch = lines.get(i).substring(0, lines.get(i).indexOf(", ") + 2) + lines.get(k).substring(5);
-            lines.subList(i, k + 1).clear();
-            lines.add(i, branch);
+            if (exitFallsThrough) {
+                lines.subList(i, k + 1).clear();
+                lines.add(i, branch);
+            } else {
+                lines.set(i, branch);
+                lines.subList(i + 2, k + 1).clear();
+            }
             lines.addAll(i - 1, moved);
         }
     }
@@ -416,6 +646,12 @@ final class LoopRegisterAllocator {
             + " to (i1|i8|i16|i32)").matcher(s);
         if (m.matches()) return new Instruction(m.group(1), m.group(2), m.group(5),
             List.of(m.group(4), m.group(3)), List.of(), List.of());
+        m = Pattern.compile("(%[\\w.]+) = inttoptr i32 " + value + " to ptr").matcher(s);
+        if (m.matches()) return new Instruction(m.group(1), "inttoptr", "ptr",
+            List.of(m.group(2)), List.of(), List.of());
+        m = Pattern.compile("(%[\\w.]+) = ptrtoint ptr " + value + " to i32").matcher(s);
+        if (m.matches()) return new Instruction(m.group(1), "ptrtoint", "i32",
+            List.of(m.group(2)), List.of(), List.of());
         m = Pattern.compile("(%[\\w.]+) = getelementptr (?:inbounds )?(?:nuw )?(i8|i16|i32), ptr " + value
             + ", i32 " + value + "(?:, align \\d+)?").matcher(s);
         if (m.matches()) return new Instruction(m.group(1), "gep", "ptr",
@@ -453,6 +689,10 @@ final class LoopRegisterAllocator {
     }
 
     static Plan plan(List<Ir2Tlcs900.FuncTranslator.BasicBlock> source) {
+        return plan(source, Map.of());
+    }
+
+    static Plan plan(List<Ir2Tlcs900.FuncTranslator.BasicBlock> source, Map<String, String> paramTypes) {
         if (source.isEmpty()) throw new IllegalArgumentException("function has no blocks");
         Map<String, Ir2Tlcs900.FuncTranslator.BasicBlock> byLabel = new LinkedHashMap<>();
         Map<String, Set<String>> predecessors = new LinkedHashMap<>();
@@ -546,7 +786,7 @@ final class LoopRegisterAllocator {
                                 throw new IllegalArgumentException("loop result escapes: " + use.group());
                     }
                 }
-                return new Plan(blocks, header, exit, source);
+                return new Plan(blocks, header, exit, source, paramTypes);
             } catch (IllegalArgumentException unsupported) {
                 rejected.add(header + ": " + unsupported.getMessage());
             }
@@ -575,14 +815,36 @@ final class LoopRegisterAllocator {
         final Map<PhiEdge, Integer> phiOffsets = new LinkedHashMap<>();
         final Map<String, Set<String>> dominators = new LinkedHashMap<>();
         final Map<String, Set<String>> predecessors = new LinkedHashMap<>();
+        final Set<String> scratchFused = new LinkedHashSet<>();
+        final Set<String> indexOnlySmall = new LinkedHashSet<>();
+        record CountdownCounter(String phi, String next, String cmp, String latch, int trips) {}
+        CountdownCounter countdownCounter;
+        record AffineIv(String phi, String step, List<String> chain) {}
+        record RangeCheck(String block, String orName, String cmpName, String inTarget, String outTarget, int stepIndex) {}
+        record AffineRangePlan(List<AffineIv> ivs, long bound, int stepsPerIter, int maxCheckedStep,
+                               int tripCount, Map<String, RangeCheck> checksByBlock, List<String> groupStepRegs) {}
+        AffineRangePlan affineRangePlan;
+        private String activeLoopTarget, activeExitTarget;
+        private boolean activeCountdown;
         int scratch, copies, frameSize;
         final int maxPhiCopies;
         int edgeNumber;
+        /** The single loop exit block is exactly `ret void`: XWA/XHL are dead after the loop. */
+        boolean exitReturnsVoid;
 
         Plan(List<Block> blocks, String header, String exit,
              List<Ir2Tlcs900.FuncTranslator.BasicBlock> source) {
+            this(blocks, header, exit, source, Map.of());
+        }
+
+        Plan(List<Block> blocks, String header, String exit,
+             List<Ir2Tlcs900.FuncTranslator.BasicBlock> source, Map<String, String> paramTypes) {
             this.header = header;
             this.exit = exit;
+            for (var block : source)
+                if (block.label().equals(exit))
+                    exitReturnsVoid = block.instrs().stream().map(s -> s.strip()).filter(s -> !s.isEmpty() && !s.startsWith(";"))
+                        .toList().equals(List.of("ret void"));
             // Extend the base's SSA lifetime BEFORE interference/coalescing. Deferring
             // a GEP after allocation would allow its base register to be reused early.
             this.blocks = blocks = deferAddresses(blocks);
@@ -595,7 +857,7 @@ final class LoopRegisterAllocator {
                         types.put(instr.name, instr.type);
                     }
             }
-            Map<String, String> outsideTypes = new LinkedHashMap<>();
+            Map<String, String> outsideTypes = new LinkedHashMap<>(paramTypes);
             for (var block : source) {
                 if (labels.contains(block.label())) continue;
                 for (String raw : block.instrs()) {
@@ -658,6 +920,8 @@ final class LoopRegisterAllocator {
             }
             buildDominators();
             buildInterference();
+            findScratchFused();
+            countdownCounter = detectCountdownCounter();
             for (Block block : blocks)
                 for (Instruction instr : block.instructions) {
                     if (instr.op.equals("phi"))
@@ -679,10 +943,451 @@ final class LoopRegisterAllocator {
                     }
                 }
             allocate();
+            affineRangePlan = detectAffineRangePlan();
             int maxCopies = blocks.stream().mapToInt(b -> (int) b.instructions.stream()
                 .filter(i -> i.op.equals("phi")).count()).max().orElse(0);
             maxPhiCopies = maxCopies;
             layoutFrame(Set.of());
+        }
+
+        private static boolean affineRangeVersioningEnabled() {
+            return Boolean.parseBoolean(System.getProperty("ngpc.affineRangeVersioning", "true"));
+        }
+
+        private static boolean canEmitMulConst(long n) {
+            if (n < 1 || n > 65535) return false;
+            return n == 1 || Long.bitCount(n) == 1 || Long.bitCount(n + 1) == 1 || Long.bitCount(n - 1) == 1;
+        }
+
+        private void emitMulConst(List<String> out, String stepVal, long n) {
+            load(out, "xwa", stepVal);
+            if (n == 1) return;
+            if (Long.bitCount(n) == 1) {
+                int sh = Long.numberOfTrailingZeros(n);
+                while (sh > 0) {
+                    int part = Math.min(16, sh);
+                    out.add("\tsla " + part + ", xwa");
+                    sh -= part;
+                }
+            } else if (Long.bitCount(n + 1) == 1) {
+                int sh = Long.numberOfTrailingZeros(n + 1);
+                while (sh > 0) {
+                    int part = Math.min(16, sh);
+                    out.add("\tsla " + part + ", xwa");
+                    sh -= part;
+                }
+                out.add("\tsub xwa, " + operand(stepVal));
+            } else if (Long.bitCount(n - 1) == 1) {
+                int sh = Long.numberOfTrailingZeros(n - 1);
+                while (sh > 0) {
+                    int part = Math.min(16, sh);
+                    out.add("\tsla " + part + ", xwa");
+                    sh -= part;
+                }
+                out.add("\tadd xwa, " + operand(stepVal));
+            } else {
+                throw new IllegalArgumentException("unsupported mul const " + n);
+            }
+        }
+
+        private int detectConstantTripCount(String latchLabel) {
+            if (entryPredecessor == null || entryPredecessor.isEmpty()) return 0;
+            // Require a single loop exit at latchLabel so the loop always runs every iteration.
+            for (Block b : blocks) {
+                Instruction term = b.instructions.get(b.instructions.size() - 1);
+                for (String succ : term.successors)
+                    if (!labels.contains(succ) && !b.label.equals(latchLabel)) return 0;
+            }
+            if (countdownCounter != null && countdownCounter.latch.equals(latchLabel))
+                return countdownCounter.trips;
+            Block headerBlock = null, latchBlock = null;
+            for (Block b : blocks) {
+                if (b.label.equals(header)) headerBlock = b;
+                if (b.label.equals(latchLabel)) latchBlock = b;
+            }
+            if (headerBlock == null || latchBlock == null || latchBlock.instructions.size() < 3) return 0;
+            List<Instruction> ins = latchBlock.instructions;
+            Instruction add = ins.get(ins.size() - 3), cmp = ins.get(ins.size() - 2), br = ins.get(ins.size() - 1);
+            if (!add.op.equals("add") || !br.op.equals("branch") || br.successors.size() != 2
+                    || !br.operands.equals(List.of(cmp.name)) || !Set.of("cmp:eq", "cmp:ne", "cmp:ult").contains(cmp.op))
+                return 0;
+            OptionalLong lim = cmp.operands.size() < 2 ? OptionalLong.empty()
+                : Ir2Tlcs900.parseImmediate(cmp.operands.get(1));
+            if (lim.isEmpty()) return 0;
+            for (Instruction phi : headerBlock.instructions) {
+                if (!phi.op.equals("phi") || phi.incoming.size() != 2 || !phi.type.equals(add.type)) continue;
+                String init = entryValues.get(phi.name);
+                if (init == null || !init.equals("0")) continue;
+                boolean backMatches = phi.incoming.stream()
+                    .anyMatch(inc -> inc.predecessor.equals(latchLabel) && inc.value.equals(add.name));
+                if (!backMatches) continue;
+                boolean addMatches = (add.operands.get(0).equals(phi.name) && add.operands.get(1).equals("1"))
+                    || (add.operands.get(1).equals(phi.name) && add.operands.get(0).equals("1"));
+                if (!addMatches) continue;
+                boolean preInc = cmp.operands.get(0).equals(phi.name);
+                boolean postInc = cmp.operands.get(0).equals(add.name);
+                if (!preInc && !postInc) continue;
+                boolean trueIsHeader = br.successors.get(0).equals(header) && !labels.contains(br.successors.get(1));
+                boolean falseIsHeader = br.successors.get(1).equals(header) && !labels.contains(br.successors.get(0));
+                long trips;
+                if (cmp.op.equals("cmp:eq") && falseIsHeader) trips = preInc ? lim.getAsLong() + 1 : lim.getAsLong();
+                else if (Set.of("cmp:ne", "cmp:ult").contains(cmp.op) && trueIsHeader)
+                    trips = preInc ? lim.getAsLong() + 1 : lim.getAsLong();
+                else continue;
+                if (trips >= 2 && trips <= 4096) return (int) trips;
+            }
+            return 0;
+        }
+
+        private AffineRangePlan detectAffineRangePlan() {
+            if (!affineRangeVersioningEnabled()) return null;
+            Block headerBlock = null;
+            for (Block b : blocks) if (b.label.equals(header)) { headerBlock = b; break; }
+            if (headerBlock == null) return null;
+            // 1. Discover affine i32 induction variables stepped unconditionally by a loop-invariant input.
+            Map<String, AffineIv> ivsByPhi = new LinkedHashMap<>();
+            Map<String, String> latchByPhi = new LinkedHashMap<>();
+            Map<String, Object[]> valueToIvStep = new HashMap<>(); // valName -> {AffineIv, Integer stepIdx}
+            for (Instruction phi : headerBlock.instructions) {
+                if (!phi.op.equals("phi") || !phi.type.equals("i32") || phi.incoming.size() != 2) continue;
+                Incoming back = null;
+                for (Incoming inc : phi.incoming) if (labels.contains(inc.predecessor)) back = inc;
+                if (back == null || !back.value.startsWith("%")) continue;
+                String latchLabel = back.predecessor, latchVal = back.value;
+                Set<String> latchDom = dominators.getOrDefault(latchLabel, Set.of());
+                List<String> chain = new ArrayList<>();
+                chain.add(phi.name);
+                String cur = phi.name, step = null;
+                boolean ok = true;
+                while (!cur.equals(latchVal)) {
+                    Instruction nextAdd = null;
+                    for (Block b : blocks) {
+                        if (!latchDom.contains(b.label)) continue;
+                        for (Instruction ins : b.instructions) {
+                            if (!ins.op.equals("add") || !ins.type.equals("i32")) continue;
+                            String other = null;
+                            if (ins.operands.get(0).equals(cur)) other = ins.operands.get(1);
+                            else if (ins.operands.get(1).equals(cur)) other = ins.operands.get(0);
+                            if (other == null || !inputs.contains(other) || definition(other) != null) continue;
+                            if (step == null || step.equals(other)) {
+                                nextAdd = ins;
+                                step = other;
+                                break;
+                            }
+                        }
+                        if (nextAdd != null) break;
+                    }
+                    if (nextAdd == null || chain.contains(nextAdd.name) || chain.size() > 64) { ok = false; break; }
+                    cur = nextAdd.name;
+                    chain.add(cur);
+                }
+                if (!ok || step == null || chain.size() < 2) continue;
+                AffineIv iv = new AffineIv(phi.name, step, chain);
+                ivsByPhi.put(phi.name, iv);
+                latchByPhi.put(phi.name, latchLabel);
+                for (int k = 0; k < chain.size() - 1; k++)
+                    valueToIvStep.put(chain.get(k), new Object[] {iv, k});
+            }
+            if (ivsByPhi.isEmpty()) return null;
+            // 2. Collect uniform unsigned range checks on these affine IVs.
+            record GroupKey(List<String> phis, long bound, int stepsPerIter, String latch) {}
+            Map<GroupKey, List<RangeCheck>> groups = new LinkedHashMap<>();
+            for (Block b : blocks) {
+                List<Instruction> ins = b.instructions;
+                if (ins.size() < 2) continue;
+                Instruction br = ins.get(ins.size() - 1), cmp = ins.get(ins.size() - 2);
+                if (!br.op.equals("branch") || br.successors.size() != 2
+                        || !br.operands.equals(List.of(cmp.name)) || uses.getOrDefault(cmp.name, 0) != 1) continue;
+                if (!Set.of("cmp:ult", "cmp:uge").contains(cmp.op) || !cmp.operands.get(2).equals("i32")) continue;
+                OptionalLong lim = cmp.operands.size() < 2 ? OptionalLong.empty()
+                    : Ir2Tlcs900.parseImmediate(cmp.operands.get(1));
+                if (lim.isEmpty()) continue;
+                long bound = lim.getAsLong() & 0xffffffffL;
+                if (bound <= 0 || bound >= (1L << 31)) continue;
+                String inTarget = cmp.op.equals("cmp:ult") ? br.successors.get(0) : br.successors.get(1);
+                String outTarget = cmp.op.equals("cmp:ult") ? br.successors.get(1) : br.successors.get(0);
+                if (!labels.contains(inTarget) || inTarget.equals(header)) continue;
+                String tested = cmp.operands.get(0);
+                // Case A: or i32 %a, %b (requires power-of-2 bound).
+                if (ins.size() >= 3 && ins.get(ins.size() - 3).name != null
+                        && ins.get(ins.size() - 3).name.equals(tested)
+                        && ins.get(ins.size() - 3).op.equals("or")
+                        && ins.get(ins.size() - 3).type.equals("i32")
+                        && uses.getOrDefault(tested, 0) == 1
+                        && Long.bitCount(bound) == 1) {
+                    Instruction or = ins.get(ins.size() - 3);
+                    Object[] a = valueToIvStep.get(or.operands.get(0));
+                    Object[] c = valueToIvStep.get(or.operands.get(1));
+                    if (a != null && c != null) {
+                        AffineIv iv1 = (AffineIv) a[0], iv2 = (AffineIv) c[0];
+                        int k1 = (Integer) a[1], k2 = (Integer) c[1];
+                        if (!iv1.phi.equals(iv2.phi) && k1 == k2
+                                && iv1.chain.size() == iv2.chain.size()
+                                && latchByPhi.get(iv1.phi).equals(latchByPhi.get(iv2.phi))) {
+                            List<String> phis = iv1.phi.compareTo(iv2.phi) < 0
+                                ? List.of(iv1.phi, iv2.phi) : List.of(iv2.phi, iv1.phi);
+                            GroupKey key = new GroupKey(phis, bound, iv1.chain.size() - 1, latchByPhi.get(iv1.phi));
+                            groups.computeIfAbsent(key, x -> new ArrayList<>())
+                                .add(new RangeCheck(b.label, or.name, cmp.name, inTarget, outTarget, k1));
+                        }
+                    }
+                } else {
+                    // Case B: single IV check.
+                    Object[] a = valueToIvStep.get(tested);
+                    if (a != null) {
+                        AffineIv iv = (AffineIv) a[0];
+                        int k = (Integer) a[1];
+                        GroupKey key = new GroupKey(List.of(iv.phi), bound, iv.chain.size() - 1, latchByPhi.get(iv.phi));
+                        groups.computeIfAbsent(key, x -> new ArrayList<>())
+                            .add(new RangeCheck(b.label, null, cmp.name, inTarget, outTarget, k));
+                    }
+                }
+            }
+            // Pick best group.
+            GroupKey bestKey = null;
+            List<RangeCheck> bestChecks = null;
+            for (var e : groups.entrySet()) {
+                if (bestChecks == null || e.getValue().size() > bestChecks.size()) {
+                    bestKey = e.getKey();
+                    bestChecks = e.getValue();
+                }
+            }
+            if (bestKey == null) return null;
+            int tripCount = detectConstantTripCount(bestKey.latch);
+            if (bestChecks.size() < 2 && tripCount < 2) return null;
+            int maxStep = bestChecks.stream().mapToInt(RangeCheck::stepIndex).max().orElse(0);
+            long nTotal = tripCount >= 2 ? (long) (tripCount - 1) * bestKey.stepsPerIter + maxStep : 0;
+            boolean wholeLoop = tripCount >= 2 && canEmitMulConst(nTotal);
+            boolean perIter = bestChecks.size() >= 2 && maxStep >= 1 && canEmitMulConst(maxStep);
+            if (!wholeLoop && !perIter) return null;
+            List<AffineIv> ivs = new ArrayList<>();
+            for (String p : bestKey.phis) ivs.add(ivsByPhi.get(p));
+            // Reserve free bank registers for Tier B group-step caching if available.
+            List<String> stepRegs = new ArrayList<>();
+            if (perIter) {
+                Set<String> usedHomes = new HashSet<>();
+                for (String h : homes.values()) if (h != null) usedHomes.add(h);
+                for (String breg : BANK) {
+                    if (!usedHomes.contains(breg)) {
+                        stepRegs.add(breg);
+                        if (stepRegs.size() == ivs.size()) break;
+                    }
+                }
+                if (stepRegs.size() < ivs.size()) stepRegs.clear();
+            }
+            if (!wholeLoop && stepRegs.isEmpty()) return null;
+            Map<String, RangeCheck> byBlock = new LinkedHashMap<>();
+            for (RangeCheck rc : bestChecks) byBlock.put(rc.block, rc);
+            return new AffineRangePlan(ivs, bestKey.bound, bestKey.stepsPerIter, maxStep,
+                wholeLoop ? tripCount : 0, byBlock, stepRegs);
+        }
+
+        private static String byteReg(String home) {
+            if (home == null) return null;
+            return switch (home) {
+                case "xbc" -> "c";
+                case "xde" -> "e";
+                case "xhl" -> "l";
+                default -> home.matches("x(?:wa|bc|de|hl)[123]")
+                    ? "r" + home.charAt(2) + home.substring(3) : null;
+            };
+        }
+
+        private int[] matchBoundedShiftMask(String blockLabel, Instruction sh, Instruction and) {
+            if (!Set.of("shl", "lshr").contains(sh.op) || !sh.type.equals("i32") || uses.getOrDefault(sh.name, 0) != 1)
+                return null;
+            if (!and.op.equals("and") || !and.type.equals("i32") || !and.operands.get(0).equals(sh.name)) return null;
+            OptionalLong mask = and.operands.size() < 2 ? OptionalLong.empty()
+                : Ir2Tlcs900.parseImmediate(and.operands.get(1));
+            int shift = Integer.parseInt(sh.operands.get(1));
+            if (mask.isEmpty() || shift <= 0) return null;
+            long value = mask.getAsLong() & 0xffffffffL;
+            if (sh.op.equals("shl")) {
+                long unshifted = value >>> shift;
+                int drop = Long.numberOfTrailingZeros(unshifted);
+                int width = 64 - Long.numberOfLeadingZeros(unshifted);
+                if (drop > 0 && drop <= 16 && drop + shift <= 16 && width + shift <= 32
+                        && value == (unshifted << shift)
+                        && unshifted == ((1L << width) - (1L << drop))
+                        && unsignedBound(sh.operands.get(0), blockLabel) <= (1L << width)) {
+                    return new int[] {drop, shift};
+                }
+            } else {
+                long unshifted = (value << shift) & 0xffffffffL;
+                if ((unshifted >>> shift) != value || unshifted == 0) return null;
+                int drop = Long.numberOfTrailingZeros(unshifted);
+                int width = 64 - Long.numberOfLeadingZeros(unshifted);
+                if (drop > shift && drop <= 16 && width <= 32
+                        && unshifted == ((1L << width) - (1L << drop))
+                        && unsignedBound(sh.operands.get(0), blockLabel) <= (1L << width)) {
+                    return new int[] {drop, -shift};
+                }
+            }
+            return null;
+        }
+
+        private String matchSmallBoundedIndex(String blockLabel, String base, String bigName,
+                                              Instruction g1, Instruction g2, Instruction ld) {
+            if (!g1.op.equals("gep") || uses.getOrDefault(g1.name, 0) != 1) return null;
+            String elemType = g1.operands.get(2);
+            if (!Set.of("i8", "i16").contains(elemType)) return null;
+            if (!g2.op.equals("gep") || !g2.operands.get(2).equals(elemType) || !g2.operands.get(0).equals(g1.name)
+                    || uses.getOrDefault(g2.name, 0) != 1) return null;
+            if (!ld.op.equals("load") || !ld.type.equals(elemType) || !ld.operands.get(0).equals(g2.name)) return null;
+            if (!types.containsKey(base)) return null;
+            String idx1 = g1.operands.get(1), idx2 = g2.operands.get(1);
+            String small = idx1.equals(bigName) ? idx2 : idx2.equals(bigName) ? idx1 : null;
+            if (small == null || !types.containsKey(small) || small.equals(bigName)
+                    || small.equals(base) || bigName.equals(base)) return null;
+            int elemShift = elemType.equals("i16") ? 1 : 0;
+            if (elemShift != 0 && uses.getOrDefault(small, 0) != 1) return null;
+            Instruction shift = definition(small);
+            if (shift == null || !shift.op.equals("lshr") || !shift.type.equals("i32")) return null;
+            long bound = unsignedBound(shift.operands.get(0), blockLabel);
+            if (bound > (1L << 32) - 1 || (((bound - 1) >>> Integer.parseInt(shift.operands.get(1))) << elemShift) >= 0x8000)
+                return null;
+            return small;
+        }
+
+        private void findScratchFused() {
+            for (Block block : blocks) {
+                List<Instruction> ins = block.instructions;
+                for (int ii = 0; ii < ins.size(); ii++) {
+                    Instruction instr = ins.get(ii);
+                    if (instr.op.equals("or") && instr.type.equals("i32")
+                            && uses.getOrDefault(instr.name, 0) == 1 && ii + 2 < ins.size()) {
+                        Instruction cmp = ins.get(ii + 1), br = ins.get(ii + 2);
+                        OptionalLong limit = cmp.operands.size() < 2 ? OptionalLong.empty()
+                            : Ir2Tlcs900.parseImmediate(cmp.operands.get(1));
+                        if (Set.of("cmp:ult", "cmp:uge").contains(cmp.op)
+                                && cmp.operands.get(0).equals(instr.name) && cmp.operands.get(2).equals("i32")
+                                && uses.getOrDefault(cmp.name, 0) == 1 && br.op.equals("branch")
+                                && br.operands.equals(List.of(cmp.name)) && limit.isPresent()
+                                && (limit.getAsLong() & 0xffff) == 0 && (limit.getAsLong() & 0xffffffffL) != 0) {
+                            scratchFused.add(instr.name);
+                            scratchFused.add(cmp.name);
+                            ii += 2;
+                            continue;
+                        }
+                    }
+                    if (ii + 5 < ins.size()) {
+                        Instruction i0 = ins.get(ii), i1 = ins.get(ii + 1), i2 = ins.get(ii + 2),
+                            i3 = ins.get(ii + 3), i4 = ins.get(ii + 4), i5 = ins.get(ii + 5);
+                        if (i0.op.equals("and") && i0.type.equals("i32") && uses.getOrDefault(i0.name, 0) == 1
+                                && i1.op.equals("lshr") && i1.type.equals("i32") && i1.operands.get(1).equals("15")
+                                && uses.getOrDefault(i1.name, 0) == 1
+                                && i2.op.equals("and") && i2.type.equals("i32") && i2.operands.get(0).equals(i1.name)
+                                && uses.getOrDefault(i2.name, 0) == 1
+                                && i3.op.equals("or") && i3.type.equals("i32") && uses.getOrDefault(i3.name, 0) == 1
+                                && ((i3.operands.get(0).equals(i2.name) && i3.operands.get(1).equals(i0.name))
+                                    || (i3.operands.get(0).equals(i0.name) && i3.operands.get(1).equals(i2.name)))
+                                && i4.op.equals("inttoptr") && i4.operands.equals(List.of(i3.name))
+                                && uses.getOrDefault(i4.name, 0) == 1
+                                && i5.op.equals("load") && Set.of("i8", "i16").contains(i5.type)
+                                && i5.operands.equals(List.of(i4.name))) {
+                            OptionalLong m0 = Ir2Tlcs900.parseImmediate(i0.operands.get(1));
+                            OptionalLong m2 = Ir2Tlcs900.parseImmediate(i2.operands.get(1));
+                            if (m0.isPresent() && (m0.getAsLong() & 0xffff0000L) == 0xffff0000L
+                                    && m2.isPresent() && m2.getAsLong() == 0xfffeL) {
+                                scratchFused.add(i0.name);
+                                scratchFused.add(i1.name);
+                                scratchFused.add(i3.name);
+                                scratchFused.add(i4.name);
+                                ii += 5;
+                                continue;
+                            }
+                        }
+                    }
+                    if (ii + 4 < ins.size()) {
+                        Instruction i0 = ins.get(ii), i1 = ins.get(ii + 1), i2 = ins.get(ii + 2),
+                            i3 = ins.get(ii + 3), i4 = ins.get(ii + 4);
+                        if (i0.op.equals("and") && i0.type.equals("i32") && uses.getOrDefault(i0.name, 0) == 1
+                                && i1.op.equals("inttoptr") && i1.operands.equals(List.of(i0.name))
+                                && uses.getOrDefault(i1.name, 0) == 1
+                                && i2.op.equals("lshr") && i2.type.equals("i32")
+                                && i3.op.equals("gep") && Set.of("i8", "i16").contains(i3.operands.get(2))
+                                && i3.operands.get(0).equals(i1.name) && i3.operands.get(1).equals(i2.name)
+                                && uses.getOrDefault(i3.name, 0) == 1
+                                && i4.op.equals("load") && i4.type.equals(i3.operands.get(2))
+                                && i4.operands.equals(List.of(i3.name))) {
+                            OptionalLong mask = Ir2Tlcs900.parseImmediate(i0.operands.get(1));
+                            if (mask.isPresent() && (mask.getAsLong() & 0xffff0000L) == 0xffff0000L) {
+                                scratchFused.add(i0.name);
+                                scratchFused.add(i1.name);
+                                scratchFused.add(i3.name);
+                                ii += 4;
+                                continue;
+                            }
+                        }
+                    }
+                    if (ii + 4 < ins.size()) {
+                        Instruction sh = ins.get(ii), and = ins.get(ii + 1);
+                        if (uses.getOrDefault(and.name, 0) == 1
+                                && matchBoundedShiftMask(block.label, sh, and) != null) {
+                            Instruction g1 = ins.get(ii + 2), g2 = ins.get(ii + 3), ld = ins.get(ii + 4);
+                            String small = matchSmallBoundedIndex(block.label, g1.operands.get(0), and.name, g1, g2, ld);
+                            if (small != null) {
+                                scratchFused.add(sh.name);
+                                scratchFused.add(and.name);
+                                scratchFused.add(g1.name);
+                                scratchFused.add(g2.name);
+                                if (uses.getOrDefault(small, 0) == 1) indexOnlySmall.add(small);
+                                ii += 4;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private CountdownCounter detectCountdownCounter() {
+            if (entryPredecessor == null || entryPredecessor.isEmpty()) return null;
+            Block headerBlock = null;
+            for (Block b : blocks) if (b.label.equals(header)) { headerBlock = b; break; }
+            if (headerBlock == null) return null;
+            for (Instruction phi : headerBlock.instructions) {
+                if (!phi.op.equals("phi") || phi.incoming.size() != 2) continue;
+                if (!Set.of("i8", "i16", "i32").contains(phi.type)) continue;
+                String init = entryValues.get(phi.name);
+                if (init == null || !init.equals("0")) continue;
+                Incoming back = null;
+                for (Incoming inc : phi.incoming) if (labels.contains(inc.predecessor)) back = inc;
+                if (back == null || !back.value.startsWith("%")) continue;
+                String latchLabel = back.predecessor, nextName = back.value;
+                Block latchBlock = null;
+                for (Block b : blocks) if (b.label.equals(latchLabel)) { latchBlock = b; break; }
+                if (latchBlock == null || latchBlock.instructions.size() < 3) continue;
+                List<Instruction> ins = latchBlock.instructions;
+                Instruction add = ins.get(ins.size() - 3), cmp = ins.get(ins.size() - 2), br = ins.get(ins.size() - 1);
+                if (!nextName.equals(add.name) || !add.op.equals("add") || !add.type.equals(phi.type)) continue;
+                boolean addMatches = (add.operands.get(0).equals(phi.name) && add.operands.get(1).equals("1"))
+                    || (add.operands.get(1).equals(phi.name) && add.operands.get(0).equals("1"));
+                if (!addMatches || !br.op.equals("branch") || br.successors.size() != 2
+                        || !br.operands.equals(List.of(cmp.name))) continue;
+                if (uses.getOrDefault(cmp.name, 0) != 1) continue;
+                if (!Set.of("cmp:eq", "cmp:ne", "cmp:ult").contains(cmp.op)) continue;
+                OptionalLong lim = cmp.operands.size() < 2 ? OptionalLong.empty()
+                    : Ir2Tlcs900.parseImmediate(cmp.operands.get(1));
+                if (lim.isEmpty()) continue;
+                boolean preInc = cmp.operands.get(0).equals(phi.name);
+                boolean postInc = cmp.operands.get(0).equals(nextName);
+                if (!preInc && !postInc) continue;
+                // Phi must only be used by add (and cmp if preInc); nextName only by phi (and cmp if postInc).
+                int expectedPhiUses = preInc ? 2 : 1;
+                int expectedNextUses = postInc ? 2 : 1; // includes header phi incoming use
+                if (uses.getOrDefault(phi.name, 0) != expectedPhiUses
+                        || uses.getOrDefault(nextName, 0) != expectedNextUses) continue;
+                boolean trueIsHeader = br.successors.get(0).equals(header) && !labels.contains(br.successors.get(1));
+                boolean falseIsHeader = br.successors.get(1).equals(header) && !labels.contains(br.successors.get(0));
+                long trips;
+                if (cmp.op.equals("cmp:eq") && falseIsHeader) trips = preInc ? lim.getAsLong() + 1 : lim.getAsLong();
+                else if (Set.of("cmp:ne", "cmp:ult").contains(cmp.op) && trueIsHeader)
+                    trips = preInc ? lim.getAsLong() + 1 : lim.getAsLong();
+                else continue;
+                if (trips >= 8 && trips <= 255) return new CountdownCounter(phi.name, nextName, cmp.name, latchLabel, (int) trips);
+            }
+            return null;
         }
 
         private List<Block> deferAddresses(List<Block> original) {
@@ -809,7 +1514,7 @@ final class LoopRegisterAllocator {
             int offset = 0;
             for (String value : types.keySet())
                 if ((inputs.contains(value) && !directInputs.contains(value))
-                        || homes.get(value) == null) {
+                        || (homes.get(value) == null && !scratchFused.contains(value))) {
                     slots.put(value, offset);
                     offset += 4;
                 }
@@ -855,8 +1560,9 @@ final class LoopRegisterAllocator {
                     if (!i.op.equals("phi")) bodyInstructions++;
             long registerHomes = homes.values().stream().filter(h -> h != null).distinct().count();
             long registerResident = types.keySet().stream()
-                .filter(v -> homes.get(v) != null && !inputs.contains(v)).count();
-            long spilled = types.keySet().stream().filter(v -> homes.get(v) == null).count();
+                .filter(v -> (homes.get(v) != null || scratchFused.contains(v)) && !inputs.contains(v)).count();
+            long spilled = types.keySet().stream()
+                .filter(v -> homes.get(v) == null && !scratchFused.contains(v)).count();
             // Fixed cost: each saved register is a push and a pop (2), plus the staging
             // and frame adjust roughly track the register-home count.
             int fixedCost = 2 * (int) (registerHomes + 2) + (int) registerHomes;
@@ -971,7 +1677,7 @@ final class LoopRegisterAllocator {
             return parent.get(value);
         }
         private void merge(String a, String b) {
-            if (!types.containsKey(b)) return;
+            if (!types.containsKey(b) || scratchFused.contains(a) || scratchFused.contains(b)) return;
             String ra = root(a), rb = root(b);
             if (ra.equals(rb)) return;
             for (String value : types.keySet())
@@ -983,7 +1689,8 @@ final class LoopRegisterAllocator {
         private void allocate() {
             Map<String, List<String>> groups = new LinkedHashMap<>();
             for (String value : types.keySet())
-                groups.computeIfAbsent(root(value), key -> new ArrayList<>()).add(value);
+                if (!scratchFused.contains(value))
+                    groups.computeIfAbsent(root(value), key -> new ArrayList<>()).add(value);
             List<String> order = new ArrayList<>(groups.keySet());
             order.sort(Comparator.comparingInt((String group) -> groups.get(group).stream()
                 .mapToInt(v -> uses.get(v) + 4 * writes.get(v)).sum()).reversed());
@@ -996,9 +1703,11 @@ final class LoopRegisterAllocator {
                         if (color != null) forbidden.add(color);
                     }
                 boolean written = groups.get(group).stream().anyMatch(v -> writes.get(v) != 0);
+                int groupUses = groups.get(group).stream().mapToInt(v -> uses.get(v)).sum();
+                boolean preferPrimary = written || groupUses >= 4;
                 List<String> choices = new ArrayList<>();
-                choices.addAll(Arrays.asList(written ? PRIMARY : BANK));
-                choices.addAll(Arrays.asList(written ? BANK : PRIMARY));
+                choices.addAll(Arrays.asList(preferPrimary ? PRIMARY : BANK));
+                choices.addAll(Arrays.asList(preferPrimary ? BANK : PRIMARY));
                 for (String choice : choices)
                     if (!forbidden.contains(choice)) {
                         colors.put(group, choice);
@@ -1022,6 +1731,8 @@ final class LoopRegisterAllocator {
             used.add("xhl");
             for (String home : homes.values())
                 if (home != null) used.add(home);
+            if (affineRangePlan != null)
+                used.addAll(affineRangePlan.groupStepRegs);
             List<String> result = new ArrayList<>();
             for (String reg : SAVED) if (used.contains(reg)) result.add(reg);
             return result;
@@ -1039,9 +1750,14 @@ final class LoopRegisterAllocator {
             int argBase = provisionalFrame + 4 * saved.size();
             Map<String, List<String>> inputLoads = new LinkedHashMap<>();
             Map<String, String> directSources = new LinkedHashMap<>();
+            boolean useCountdown = countdownCounter != null && entryValuesSubstituted
+                && byteReg(homes.get(countdownCounter.phi)) != null;
+            activeCountdown = useCountdown;
             for (String input : inputs) {
                 int loadStart = output.size();
-                String source = entryValuesSubstituted ? entryValues.getOrDefault(input, input) : input;
+                String source = useCountdown && input.equals(countdownCounter.phi)
+                    ? Integer.toString(countdownCounter.trips)
+                    : (entryValuesSubstituted ? entryValues.getOrDefault(input, input) : input);
                 OptionalLong constant = source.equals(input) ? OptionalLong.empty() : Ir2Tlcs900.parseImmediate(source);
                 if (constant.isPresent()) {
                     output.add("\tld xwa, " + Ir2Tlcs900.fmtImm(constant.getAsLong()
@@ -1144,137 +1860,14 @@ final class LoopRegisterAllocator {
                     output.add("\tld xwa, " + slot(input));
                     output.add("\tld " + homes.get(input) + ", xwa");
                 }
-            output.add("\tjrl " + prefix + header);
-            for (Block block : blocks) {
-                output.add(prefix + block.label + ":");
-                for (int ii = 0; ii < block.instructions.size(); ii++) {
-                    Instruction instr = block.instructions.get(ii);
-                    if (instr.op.equals("phi")) continue;
-                    if (instr.op.equals("or") && instr.type.equals("i32") && uses.get(instr.name) == 1
-                            && ii + 2 < block.instructions.size()) {
-                        Instruction cmp = block.instructions.get(ii + 1), br = block.instructions.get(ii + 2);
-                        OptionalLong limit = cmp.operands.size() < 2 ? OptionalLong.empty()
-                            : Ir2Tlcs900.parseImmediate(cmp.operands.get(1));
-                        String left = homes.get(instr.operands.get(0)), right = homes.get(instr.operands.get(1));
-                        if (Set.of("cmp:ult", "cmp:uge").contains(cmp.op)
-                                && cmp.operands.get(0).equals(instr.name) && cmp.operands.get(2).equals("i32")
-                                && uses.get(cmp.name) == 1 && br.op.equals("branch")
-                                && br.operands.equals(List.of(cmp.name)) && limit.isPresent()
-                                && (limit.getAsLong() & 0xffff) == 0 && (limit.getAsLong() & 0xffffffffL) != 0
-                                && Set.of("xbc", "xde", "xhl").contains(left == null ? "" : left)
-                                && Set.of("xbc", "xde", "xhl").contains(right == null ? "" : right)) {
-                            String dest = target(instr.name).substring(1);
-                            output.add("\tld " + dest + ", q" + left.substring(1));
-                            output.add("\tor " + dest + ", q" + right.substring(1));
-                            output.add("\tcp " + dest + ", " + Ir2Tlcs900.fmtImm((limit.getAsLong() & 0xffffffffL) >>> 16));
-                            branch(output, prefix, block.label, br, condition(cmp.op.substring(4)));
-                            ii += 2;
-                            continue;
-                        }
-                    }
-                    if (instr.op.equals("shl") && instr.type.equals("i32") && uses.get(instr.name) == 1
-                            && ii + 1 < block.instructions.size()) {
-                        Instruction next = block.instructions.get(ii + 1);
-                        OptionalLong mask = next.operands.size() < 2 ? OptionalLong.empty()
-                            : Ir2Tlcs900.parseImmediate(next.operands.get(1));
-                        int shift = Integer.parseInt(instr.operands.get(1));
-                        if (next.op.equals("and") && next.type.equals("i32")
-                                && next.operands.get(0).equals(instr.name) && mask.isPresent() && shift > 0) {
-                            long value = mask.getAsLong() & 0xffffffffL, unshifted = value >>> shift;
-                            int drop = Long.numberOfTrailingZeros(unshifted);
-                            int width = 64 - Long.numberOfLeadingZeros(unshifted);
-                            if (drop > 0 && drop <= 16 && drop + shift <= 16 && width + shift <= 32
-                                    && value == (unshifted << shift)
-                                    && unshifted == ((1L << width) - (1L << drop))
-                                    && unsignedBound(instr.operands.get(0), block.label) <= (1L << width)) {
-                                String dest = target(next.name);
-                                load(output, dest, instr.operands.get(0));
-                                output.add("\tsrl " + drop + ", " + dest);
-                                output.add("\tsla " + (drop + shift) + ", " + dest);
-                                store(output, next.name, dest);
-                                ii++;
-                                continue;
-                            }
-                        }
-                    }
-                    if (instr.op.equals("shl") && instr.type.equals("i32")
-                            && instr.operands.get(1).equals("16") && uses.get(instr.name) == 1
-                            && ii + 1 < block.instructions.size()) {
-                        Instruction next = block.instructions.get(ii + 1);
-                        if (next.op.equals("add") && next.type.equals("i32")
-                                && next.operands.contains(instr.name)) {
-                            String other = next.operands.get(next.operands.get(0).equals(instr.name) ? 1 : 0);
-                            OptionalLong constant = Ir2Tlcs900.parseImmediate(other);
-                            if (constant.isPresent() && (constant.getAsLong() & 0xffff) == 0) {
-                                String dest = target(next.name);
-                                load(output, dest, instr.operands.get(0));
-                                int adjustment = (short) (constant.getAsLong() >>> 16);
-                                if (adjustment != 0)
-                                    output.add("\t" + (adjustment < 0 ? "sub " : "add ")
-                                        + dest.substring(1) + ", " + Ir2Tlcs900.fmtImm(Math.abs(adjustment)));
-                                output.add("\tsla 16, " + dest);
-                                store(output, next.name, dest);
-                                ii++;
-                                continue;
-                            }
-                        }
-                    }
-                    if (instr.op.equals("and") && ii + 2 < block.instructions.size()) {
-                        Instruction cmp = block.instructions.get(ii + 1);
-                        Instruction br = block.instructions.get(ii + 2);
-                        OptionalLong mask = Ir2Tlcs900.parseImmediate(instr.operands.get(1));
-                        if (mask.isPresent() && mask.getAsLong() > 0 && mask.getAsLong() <= 0x8000
-                                && mask.getAsLong() < (1L << bits(instr.type))
-                                && Long.bitCount(mask.getAsLong()) == 1 && uses.get(instr.name) == 1
-                                && Set.of("cmp:eq", "cmp:ne").contains(cmp.op)
-                                && cmp.operands.get(0).equals(instr.name) && cmp.operands.get(1).equals("0")
-                                && uses.get(cmp.name) == 1 && br.op.equals("branch")
-                                && br.operands.equals(List.of(cmp.name))) {
-                            String source = homes.get(instr.operands.get(0));
-                            if (Arrays.asList(PRIMARY).contains(source)) {
-                                source = source.substring(1);
-                            } else {
-                                load(output, "xwa", instr.operands.get(0));
-                                source = "wa";
-                            }
-                            output.add("\tbit " + Long.numberOfTrailingZeros(mask.getAsLong()) + ", " + source);
-                            branch(output, prefix, block.label, br, cmp.op.equals("cmp:eq") ? "Z" : "NZ");
-                            ii += 2;
-                            continue;
-                        }
-                    }
-                    if (instr.op.equals("trunc") && uses.get(instr.name) == 1
-                            && ii + 1 < block.instructions.size()) {
-                        Instruction next = block.instructions.get(ii + 1);
-                        if (Set.of("store", "store:offset").contains(next.op) && next.operands.get(0).equals(instr.name)) {
-                            List<String> operands = new ArrayList<>(next.operands);
-                            operands.set(0, instr.operands.get(0));
-                            instruction(output, prefix, block.label,
-                                new Instruction(null, next.op, next.type, operands, List.of(), List.of()));
-                            ii++;
-                            continue;
-                        }
-                    }
-                    if (instr.op.equals("gep") && ii + 2 < block.instructions.size()
-                            && indexedByteLoad(output, block.label, instr,
-                                block.instructions.get(ii + 1), block.instructions.get(ii + 2))) {
-                        ii += 2;
-                        continue;
-                    }
-                    if (instr.op.startsWith("cmp:") && ii + 1 < block.instructions.size()) {
-                        Instruction next = block.instructions.get(ii + 1);
-                        if (next.op.equals("branch") && next.operands.equals(List.of(instr.name))
-                                && uses.get(instr.name) == 1) {
-                            compare(output, instr, ii > 0 && wordScratchResult(block.instructions.get(ii - 1), instr.operands.get(0)));
-                            branch(output, prefix, block.label, next, condition(instr.op.substring(4)));
-                            ii++;
-                            continue;
-                        }
-                    }
-                    instruction(output, prefix, block.label, instr);
-                }
+            String exitLabel = prefix + "exit";
+            if (affineRangePlan != null) {
+                emitAffineVersionedLoops(output, prefix, exitLabel, useCountdown);
+            } else {
+                output.add("\tjrl " + prefix + header);
+                emitBlocks(output, prefix, prefix + header, exitLabel, Map.of(), useCountdown);
             }
-            output.add(prefix + "exit:");
+            output.add(exitLabel + ":");
             output.add("\tadd xsp, " + frameSize);
             for (int i = saved.size() - 1; i >= 0; i--) output.add("\tpop " + saved.get(i));
             for (int i = output.size() - 2; i >= start; i--)
@@ -1284,10 +1877,458 @@ final class LoopRegisterAllocator {
             mergeCommonTails(output.subList(start, output.size()));
             forwardScratchValues(output.subList(start, output.size()));
             eliminateRegisterRoundTrips(output.subList(start, output.size()));
-            narrowByteAccumulatorOr(output.subList(start, output.size()));
+            narrowByteAccumulatorOr(output.subList(start, output.size()),
+                exitReturnsVoid ? Set.of("xwa", "xhl") : Set.of());
             hoistLatchEdgeCopies(output.subList(start, output.size()));
             compactLoopContext(output.subList(start, output.size()), frameSize);
+            activeCountdown = false;
             output.add(CONTEXT_END);
+        }
+
+        private static void emitCompareXwaBound(List<String> output, long u) {
+            if ((u & 0xffff) == 0 && (u >>> 16) <= 7)
+                output.add("\tcp qwa, " + Ir2Tlcs900.fmtImm(u >>> 16));
+            else
+                output.add("\tcp xwa, " + Ir2Tlcs900.fmtImm(u));
+        }
+
+        private boolean headerHasOnlyRangeCheck(RangeCheck hc) {
+            if (hc == null || hc.stepIndex != 0) return false;
+            Block hb = null;
+            for (Block b : blocks) if (b.label.equals(header)) { hb = b; break; }
+            if (hb == null) return false;
+            for (Instruction ins : hb.instructions) {
+                if (ins.op.equals("phi") || ins.op.equals("branch")) continue;
+                if (ins.name != null && (ins.name.equals(hc.orName) || ins.name.equals(hc.cmpName))) continue;
+                return false;
+            }
+            return true;
+        }
+
+        private void emitAffineVersionedLoops(List<String> output, String prefix, String exitLabel,
+                                              boolean useCountdown) {
+            AffineRangePlan plan = affineRangePlan;
+            long u = plan.bound;
+            boolean hasWholeLoop = plan.tripCount >= 2;
+            boolean hasGroupGuard = !plan.groupStepRegs.isEmpty();
+            String fastPrefix = prefix + "fast_";
+            String gfastPrefix = prefix + "gfast_";
+            String gslowPrefix = prefix + "gslow_";
+            String groupSetupLabel = prefix + "gsetup";
+            String groupGuardLabel = prefix + "gguard";
+            String fallbackEntry = hasGroupGuard ? groupSetupLabel : prefix + header;
+
+            // Tier A: whole-loop (scanline-level) convex endpoint guard.
+            if (hasWholeLoop) {
+                long nTotal = (long) (plan.tripCount - 1) * plan.stepsPerIter + plan.maxCheckedStep;
+                long maxStep = Math.min((1L << 30) - 1, (((1L << 32) - u) / nTotal) - 1);
+                long span = 2L * maxStep + 1;
+                for (AffineIv iv : plan.ivs) {
+                    load(output, "xwa", iv.step);
+                    output.add("\tadd xwa, " + Ir2Tlcs900.fmtImm(maxStep));
+                    output.add("\tcp xwa, " + Ir2Tlcs900.fmtImm(span));
+                    output.add("\tjrl NC, " + fallbackEntry);
+                    load(output, "xwa", iv.phi);
+                    emitCompareXwaBound(output, u);
+                    output.add("\tjrl NC, " + fallbackEntry);
+                    emitMulConst(output, iv.step, nTotal);
+                    output.add("\tadd xwa, " + operand(iv.phi));
+                    emitCompareXwaBound(output, u);
+                    output.add("\tjrl NC, " + fallbackEntry);
+                }
+                output.add("\tjrl " + fastPrefix + header);
+            }
+
+            // Tier B: per-iteration (group-level) guard for boundary-crossing runs.
+            if (hasGroupGuard) {
+                RangeCheck hc = plan.checksByBlock.get(header);
+                boolean splitHeader = headerHasOnlyRangeCheck(hc);
+                String slowOutTarget = splitHeader ? gslowPrefix + "first_out" : gslowPrefix + header;
+                String slowInTarget = splitHeader
+                    ? (copiesFor(header, hc.inTarget).isEmpty() ? gslowPrefix + hc.inTarget : gslowPrefix + "first_in")
+                    : gslowPrefix + header;
+                output.add(groupSetupLabel + ":");
+                long nIter = plan.maxCheckedStep;
+                long maxIterStep = Math.min((1L << 30) - 1, (((1L << 32) - u) / nIter) - 1);
+                long iterSpan = 2L * maxIterStep + 1;
+                for (AffineIv iv : plan.ivs) {
+                    load(output, "xwa", iv.step);
+                    output.add("\tadd xwa, " + Ir2Tlcs900.fmtImm(maxIterStep));
+                    output.add("\tcp xwa, " + Ir2Tlcs900.fmtImm(iterSpan));
+                    output.add("\tjrl NC, " + prefix + header);
+                }
+                for (int i = 0; i < plan.ivs.size(); i++) {
+                    emitMulConst(output, plan.ivs.get(i).step, nIter);
+                    output.add("\tld " + plan.groupStepRegs.get(i) + ", xwa");
+                }
+                output.add(groupGuardLabel + ":");
+                boolean fastUpperPair = plan.ivs.size() == 2 && Long.bitCount(u) == 1 && (u & 0xffff) == 0
+                    && Set.of("xbc", "xde", "xhl").contains(homes.get(plan.ivs.get(0).phi))
+                    && Set.of("xbc", "xde", "xhl").contains(homes.get(plan.ivs.get(1).phi));
+                if (fastUpperPair) {
+                    String h0 = homes.get(plan.ivs.get(0).phi), h1 = homes.get(plan.ivs.get(1).phi);
+                    output.add("\tld wa, q" + h0.substring(1));
+                    output.add("\tor wa, q" + h1.substring(1));
+                    output.add("\tcp wa, " + Ir2Tlcs900.fmtImm(u >>> 16));
+                    output.add("\tjrl NC, " + slowOutTarget);
+                } else {
+                    for (AffineIv iv : plan.ivs) {
+                        load(output, "xwa", iv.phi);
+                        emitCompareXwaBound(output, u);
+                        output.add("\tjrl NC, " + slowOutTarget);
+                    }
+                }
+                for (int i = 0; i < plan.ivs.size(); i++) {
+                    load(output, "xwa", plan.ivs.get(i).phi);
+                    output.add("\tadd xwa, " + plan.groupStepRegs.get(i));
+                    emitCompareXwaBound(output, u);
+                    output.add("\tjrl NC, " + slowInTarget);
+                }
+                output.add("\tjrl " + gfastPrefix + header);
+                emitBlocks(output, gfastPrefix, groupGuardLabel, exitLabel, plan.checksByBlock, useCountdown, false);
+                if (splitHeader) {
+                    activeLoopTarget = groupGuardLabel;
+                    activeExitTarget = exitLabel;
+                    try {
+                        output.add(slowOutTarget + ":");
+                        edge(output, gslowPrefix, header, hc.outTarget);
+                        if (!copiesFor(header, hc.inTarget).isEmpty()) {
+                            output.add(slowInTarget + ":");
+                            edge(output, gslowPrefix, header, hc.inTarget);
+                        }
+                    } finally {
+                        activeLoopTarget = null;
+                        activeExitTarget = null;
+                    }
+                }
+                emitBlocks(output, gslowPrefix, groupGuardLabel, exitLabel, Map.of(), useCountdown, splitHeader);
+            }
+
+            if (hasWholeLoop) {
+                emitBlocks(output, fastPrefix, fastPrefix + header, exitLabel, plan.checksByBlock, useCountdown, false);
+            }
+            emitBlocks(output, prefix, prefix + header, exitLabel, Map.of(), useCountdown, false);
+        }
+
+        private void emitBlocks(List<String> output, String prefix, String loopTarget, String exitLabel,
+                                Map<String, RangeCheck> skipChecks, boolean useCountdown) {
+            emitBlocks(output, prefix, loopTarget, exitLabel, skipChecks, useCountdown, false);
+        }
+
+        private void emitBlocks(List<String> output, String prefix, String loopTarget, String exitLabel,
+                                Map<String, RangeCheck> skipChecks, boolean useCountdown, boolean skipHeaderBlock) {
+            Set<String> reachable = new LinkedHashSet<>();
+            Deque<String> work = new ArrayDeque<>();
+            Map<String, Block> byLabel = new LinkedHashMap<>();
+            for (Block b : blocks) byLabel.put(b.label, b);
+            work.add(header);
+            reachable.add(header);
+            while (!work.isEmpty()) {
+                String lbl = work.removeFirst();
+                Block b = byLabel.get(lbl);
+                if (b == null) continue;
+                RangeCheck skip = skipChecks.get(lbl);
+                List<String> succs = skip != null ? List.of(skip.inTarget)
+                    : b.instructions.get(b.instructions.size() - 1).successors;
+                for (String s : succs)
+                    if (labels.contains(s) && reachable.add(s)) work.add(s);
+            }
+            activeLoopTarget = loopTarget;
+            activeExitTarget = exitLabel;
+            try {
+                for (Block block : blocks) {
+                    if (!reachable.contains(block.label)) continue;
+                    if (skipHeaderBlock && block.label.equals(header)) continue;
+                    RangeCheck skip = skipChecks.get(block.label);
+                    output.add(prefix + block.label + ":");
+                    for (int ii = 0; ii < block.instructions.size(); ii++) {
+                        Instruction instr = block.instructions.get(ii);
+                        if (instr.op.equals("phi")) continue;
+                        if (skip != null) {
+                            if (instr.name != null && (instr.name.equals(skip.orName) || instr.name.equals(skip.cmpName)))
+                                continue;
+                            if (ii == block.instructions.size() - 1 && instr.op.equals("branch")) {
+                                edge(output, prefix, block.label, skip.inTarget);
+                                continue;
+                            }
+                        }
+                        if (useCountdown && block.label.equals(countdownCounter.latch)) {
+                            if (countdownCounter.next.equals(instr.name)) continue;
+                            if (countdownCounter.cmp.equals(instr.name) && ii + 1 < block.instructions.size()) {
+                                Instruction br = block.instructions.get(ii + 1);
+                                String exitTarget = br.successors.get(0).equals(header)
+                                    ? br.successors.get(1) : br.successors.get(0);
+                                output.add("\tdec 1, " + byteReg(homes.get(countdownCounter.phi)));
+                                Instruction normBr = new Instruction(null, "branch", null, List.of(), List.of(),
+                                    List.of(header, exitTarget));
+                                branch(output, prefix, block.label, normBr, "NZ");
+                                ii++;
+                                continue;
+                            }
+                        }
+                        if (instr.op.equals("or") && instr.type.equals("i32") && uses.get(instr.name) == 1
+                                && ii + 2 < block.instructions.size()) {
+                            Instruction cmp = block.instructions.get(ii + 1), br = block.instructions.get(ii + 2);
+                            OptionalLong limit = cmp.operands.size() < 2 ? OptionalLong.empty()
+                                : Ir2Tlcs900.parseImmediate(cmp.operands.get(1));
+                            String left = homes.get(instr.operands.get(0)), right = homes.get(instr.operands.get(1));
+                            if (Set.of("cmp:ult", "cmp:uge").contains(cmp.op)
+                                    && cmp.operands.get(0).equals(instr.name) && cmp.operands.get(2).equals("i32")
+                                    && uses.get(cmp.name) == 1 && br.op.equals("branch")
+                                    && br.operands.equals(List.of(cmp.name)) && limit.isPresent()
+                                    && (limit.getAsLong() & 0xffff) == 0 && (limit.getAsLong() & 0xffffffffL) != 0) {
+                                if (Set.of("xbc", "xde", "xhl").contains(left == null ? "" : left)
+                                        && Set.of("xbc", "xde", "xhl").contains(right == null ? "" : right)) {
+                                    String dest = target(instr.name).substring(1);
+                                    output.add("\tld " + dest + ", q" + left.substring(1));
+                                    output.add("\tor " + dest + ", q" + right.substring(1));
+                                    output.add("\tcp " + dest + ", " + Ir2Tlcs900.fmtImm((limit.getAsLong() & 0xffffffffL) >>> 16));
+                                    branch(output, prefix, block.label, br, condition(cmp.op.substring(4)));
+                                    ii += 2;
+                                    continue;
+                                } else if (scratchFused.contains(instr.name) && homes.get(instr.name) == null) {
+                                    load(output, "xwa", instr.operands.get(0));
+                                    output.add("\tor xwa, " + operand(instr.operands.get(1)));
+                                    output.add("\tcp xwa, " + Ir2Tlcs900.fmtImm(limit.getAsLong() & 0xffffffffL));
+                                    branch(output, prefix, block.label, br, condition(cmp.op.substring(4)));
+                                    ii += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (ii + 5 < block.instructions.size() && homes.get(block.instructions.get(ii).name) == null
+                                && scratchFused.contains(block.instructions.get(ii).name)) {
+                            Instruction i0 = instr, i1 = block.instructions.get(ii + 1),
+                                i2 = block.instructions.get(ii + 2), i3 = block.instructions.get(ii + 3),
+                                i4 = block.instructions.get(ii + 4), i5 = block.instructions.get(ii + 5);
+                            if (i0.op.equals("and") && i1.op.equals("lshr") && i1.operands.get(1).equals("15")
+                                    && i2.op.equals("and") && i2.operands.get(0).equals(i1.name)
+                                    && i3.op.equals("or") && i4.op.equals("inttoptr") && i5.op.equals("load")
+                                    && ((i3.operands.get(0).equals(i2.name) && i3.operands.get(1).equals(i0.name))
+                                        || (i3.operands.get(0).equals(i0.name) && i3.operands.get(1).equals(i2.name)))
+                                    && i4.operands.equals(List.of(i3.name)) && i5.operands.equals(List.of(i4.name))) {
+                                OptionalLong m0 = Ir2Tlcs900.parseImmediate(i0.operands.get(1));
+                                OptionalLong m2 = Ir2Tlcs900.parseImmediate(i2.operands.get(1));
+                                String xHome = homes.get(i1.operands.get(0));
+                                String tmpHome = homes.get(i2.name);
+                                if (m0.isPresent() && (m0.getAsLong() & 0xffff0000L) == 0xffff0000L
+                                        && m2.isPresent() && m2.getAsLong() == 0xfffeL
+                                        && xHome != null && Set.of("xbc", "xde", "xhl").contains(xHome)
+                                        && tmpHome != null && Arrays.asList(PRIMARY).contains(tmpHome)) {
+                                    String r16 = tmpHome.substring(1);
+                                    output.add("\tld " + r16 + ", q" + xHome.substring(1));
+                                    output.add("\tadd " + r16 + ", " + r16);
+                                    load(output, "xwa", i0.operands.get(0));
+                                    output.add("\tand wa, " + Ir2Tlcs900.fmtImm(m0.getAsLong() & 0xffffL));
+                                    output.add("\tor wa, " + r16);
+                                    if (i5.type.equals("i16")) {
+                                        output.add("\tld wa, (xwa)");
+                                        output.add("\textz xwa");
+                                    } else {
+                                        output.add("\tld a, (xwa)");
+                                        output.add("\textz wa");
+                                        output.add("\textz xwa");
+                                    }
+                                    store(output, i5.name, "xwa");
+                                    ii += 5;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (ii + 4 < block.instructions.size() && homes.get(block.instructions.get(ii).name) == null
+                                && scratchFused.contains(block.instructions.get(ii).name)) {
+                            Instruction i0 = instr, i1 = block.instructions.get(ii + 1),
+                                i2 = block.instructions.get(ii + 2), i3 = block.instructions.get(ii + 3),
+                                i4 = block.instructions.get(ii + 4);
+                            if (i0.op.equals("and") && i1.op.equals("inttoptr") && i2.op.equals("lshr")
+                                    && i3.op.equals("gep") && i4.op.equals("load")
+                                    && i1.operands.equals(List.of(i0.name))
+                                    && i3.operands.get(0).equals(i1.name) && i3.operands.get(1).equals(i2.name)
+                                    && i4.operands.equals(List.of(i3.name))) {
+                                OptionalLong mask = Ir2Tlcs900.parseImmediate(i0.operands.get(1));
+                                if (mask.isPresent() && (mask.getAsLong() & 0xffff0000L) == 0xffff0000L) {
+                                    instruction(output, prefix, block.label, i2);
+                                    load(output, "xwa", i0.operands.get(0));
+                                    output.add("\tand wa, " + Ir2Tlcs900.fmtImm(mask.getAsLong() & 0xffffL));
+                                    output.add("\tadd xwa, " + operand(i2.name));
+                                    if (i4.type.equals("i16")) {
+                                        output.add("\tadd xwa, " + operand(i2.name));
+                                        output.add("\tld wa, (xwa)");
+                                        output.add("\textz xwa");
+                                    } else {
+                                        output.add("\tld a, (xwa)");
+                                        output.add("\textz wa");
+                                        output.add("\textz xwa");
+                                    }
+                                    store(output, i4.name, "xwa");
+                                    ii += 4;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (ii + 4 < block.instructions.size() && homes.get(block.instructions.get(ii + 1).name) == null) {
+                            Instruction sh = instr, and = block.instructions.get(ii + 1);
+                            int[] shiftMask = uses.getOrDefault(and.name, 0) == 1
+                                ? matchBoundedShiftMask(block.label, sh, and) : null;
+                            if (shiftMask != null) {
+                                Instruction g1 = block.instructions.get(ii + 2);
+                                Instruction g2 = block.instructions.get(ii + 3);
+                                Instruction ld = block.instructions.get(ii + 4);
+                                String base = g1.operands.get(0);
+                                String small = matchSmallBoundedIndex(block.label, base, and.name, g1, g2, ld);
+                                if (small != null) {
+                                    boolean wordElem = ld.type.equals("i16");
+                                    int totalShift = shiftMask[1] + (wordElem ? 1 : 0);
+                                    load(output, "xwa", sh.operands.get(0));
+                                    if (shiftMask[0] == 8 && totalShift == 1) {
+                                        output.add("\tld a, 0");
+                                        output.add("\tadd xwa, xwa");
+                                    } else if (shiftMask[0] == 8 && totalShift == 2) {
+                                        output.add("\tld a, 0");
+                                        output.add("\tsla 2, xwa");
+                                    } else if (shiftMask[0] == 16 && totalShift < 0 && -totalShift <= 16) {
+                                        output.add("\tld wa, 0");
+                                        output.add("\tsrl " + (-totalShift) + ", xwa");
+                                    } else {
+                                        output.add("\tsrl " + shiftMask[0] + ", xwa");
+                                        int netLeft = shiftMask[0] + totalShift;
+                                        if (netLeft > 0) output.add("\tsla " + netLeft + ", xwa");
+                                    }
+                                    output.add("\tadd xwa, " + operand(base));
+                                    String smallHome = homes.get(small);
+                                    if (wordElem) {
+                                        if (Arrays.asList(PRIMARY).contains(smallHome)) {
+                                            String r16 = smallHome.substring(1);
+                                            output.add("\tadd " + r16 + ", " + r16);
+                                            output.add("\tld wa, (xwa+" + r16 + ")");
+                                        } else {
+                                            output.add("\tadd xwa, " + operand(small));
+                                            output.add("\tadd xwa, " + operand(small));
+                                            output.add("\tld wa, (xwa)");
+                                        }
+                                        output.add("\textz xwa");
+                                    } else {
+                                        if (Arrays.asList(PRIMARY).contains(smallHome)) {
+                                            output.add("\tld a, (xwa+" + smallHome.substring(1) + ")");
+                                        } else {
+                                            output.add("\tadd xwa, " + operand(small));
+                                            output.add("\tld a, (xwa)");
+                                        }
+                                        output.add("\textz wa");
+                                        output.add("\textz xwa");
+                                    }
+                                    store(output, ld.name, "xwa");
+                                    ii += 4;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (instr.op.equals("shl") && instr.type.equals("i32") && uses.get(instr.name) == 1
+                                && ii + 1 < block.instructions.size()) {
+                            Instruction next = block.instructions.get(ii + 1);
+                            OptionalLong mask = next.operands.size() < 2 ? OptionalLong.empty()
+                                : Ir2Tlcs900.parseImmediate(next.operands.get(1));
+                            int shift = Integer.parseInt(instr.operands.get(1));
+                            if (next.op.equals("and") && next.type.equals("i32")
+                                    && next.operands.get(0).equals(instr.name) && mask.isPresent() && shift > 0) {
+                                long value = mask.getAsLong() & 0xffffffffL, unshifted = value >>> shift;
+                                int drop = Long.numberOfTrailingZeros(unshifted);
+                                int width = 64 - Long.numberOfLeadingZeros(unshifted);
+                                if (drop > 0 && drop <= 16 && drop + shift <= 16 && width + shift <= 32
+                                        && value == (unshifted << shift)
+                                        && unshifted == ((1L << width) - (1L << drop))
+                                        && unsignedBound(instr.operands.get(0), block.label) <= (1L << width)) {
+                                    String dest = target(next.name);
+                                    load(output, dest, instr.operands.get(0));
+                                    output.add("\tsrl " + drop + ", " + dest);
+                                    output.add("\tsla " + (drop + shift) + ", " + dest);
+                                    store(output, next.name, dest);
+                                    ii++;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (instr.op.equals("shl") && instr.type.equals("i32")
+                                && instr.operands.get(1).equals("16") && uses.get(instr.name) == 1
+                                && ii + 1 < block.instructions.size()) {
+                            Instruction next = block.instructions.get(ii + 1);
+                            if (next.op.equals("add") && next.type.equals("i32")
+                                    && next.operands.contains(instr.name)) {
+                                String other = next.operands.get(next.operands.get(0).equals(instr.name) ? 1 : 0);
+                                OptionalLong constant = Ir2Tlcs900.parseImmediate(other);
+                                if (constant.isPresent() && (constant.getAsLong() & 0xffff) == 0) {
+                                    String dest = target(next.name);
+                                    load(output, dest, instr.operands.get(0));
+                                    int adjustment = (short) (constant.getAsLong() >>> 16);
+                                    if (adjustment != 0)
+                                        output.add("\t" + (adjustment < 0 ? "sub " : "add ")
+                                            + dest.substring(1) + ", " + Ir2Tlcs900.fmtImm(Math.abs(adjustment)));
+                                    output.add("\tsla 16, " + dest);
+                                    store(output, next.name, dest);
+                                    ii++;
+                                    continue;
+                                }
+                            }
+                        }
+                        if (instr.op.equals("and") && ii + 2 < block.instructions.size()) {
+                            Instruction cmp = block.instructions.get(ii + 1);
+                            Instruction br = block.instructions.get(ii + 2);
+                            OptionalLong mask = Ir2Tlcs900.parseImmediate(instr.operands.get(1));
+                            if (mask.isPresent() && mask.getAsLong() > 0 && mask.getAsLong() <= 0x8000
+                                    && mask.getAsLong() < (1L << bits(instr.type))
+                                    && Long.bitCount(mask.getAsLong()) == 1 && uses.get(instr.name) == 1
+                                    && Set.of("cmp:eq", "cmp:ne").contains(cmp.op)
+                                    && cmp.operands.get(0).equals(instr.name) && cmp.operands.get(1).equals("0")
+                                    && uses.get(cmp.name) == 1 && br.op.equals("branch")
+                                    && br.operands.equals(List.of(cmp.name))) {
+                                String source = homes.get(instr.operands.get(0));
+                                if (Arrays.asList(PRIMARY).contains(source)) {
+                                    source = source.substring(1);
+                                } else {
+                                    load(output, "xwa", instr.operands.get(0));
+                                    source = "wa";
+                                }
+                                output.add("\tbit " + Long.numberOfTrailingZeros(mask.getAsLong()) + ", " + source);
+                                branch(output, prefix, block.label, br, cmp.op.equals("cmp:eq") ? "Z" : "NZ");
+                                ii += 2;
+                                continue;
+                            }
+                        }
+                        if (instr.op.equals("trunc") && uses.get(instr.name) == 1
+                                && ii + 1 < block.instructions.size()) {
+                            Instruction next = block.instructions.get(ii + 1);
+                            if (Set.of("store", "store:offset").contains(next.op) && next.operands.get(0).equals(instr.name)) {
+                                List<String> operands = new ArrayList<>(next.operands);
+                                operands.set(0, instr.operands.get(0));
+                                instruction(output, prefix, block.label,
+                                    new Instruction(null, next.op, next.type, operands, List.of(), List.of()));
+                                ii++;
+                                continue;
+                            }
+                        }
+                        if (instr.op.equals("gep") && ii + 2 < block.instructions.size()
+                                && indexedByteLoad(output, block.label, instr,
+                                    block.instructions.get(ii + 1), block.instructions.get(ii + 2))) {
+                            ii += 2;
+                            continue;
+                        }
+                        if (instr.op.startsWith("cmp:") && ii + 1 < block.instructions.size()) {
+                            Instruction next = block.instructions.get(ii + 1);
+                            if (next.op.equals("branch") && next.operands.equals(List.of(instr.name))
+                                    && uses.get(instr.name) == 1) {
+                                compare(output, instr, ii > 0 && wordScratchResult(block.instructions.get(ii - 1), instr.operands.get(0)));
+                                branch(output, prefix, block.label, next, condition(instr.op.substring(4)));
+                                ii++;
+                                continue;
+                            }
+                        }
+                        instruction(output, prefix, block.label, instr);
+                    }
+                }
+            } finally {
+                activeLoopTarget = null;
+                activeExitTarget = null;
+            }
         }
         /**
          * load i8 (gep (gep base, a), b) where one index is a bounded LSHR below 0x8000:
@@ -1455,7 +2496,10 @@ final class LoopRegisterAllocator {
                 }
             }
             load(out, dest, lhs);
-            out.add("\t" + op + " " + dest + ", " + operand(rhs));
+            OptionalLong andMask = op.equals("and") && type.equals("i32") ? Ir2Tlcs900.parseImmediate(rhs) : OptionalLong.empty();
+            if (andMask.isPresent() && (andMask.getAsLong() & 0xffff0000L) == 0xffff0000L)
+                out.add("\tand " + dest.substring(1) + ", " + Ir2Tlcs900.fmtImm(andMask.getAsLong() & 0xffffL));
+            else out.add("\t" + op + " " + dest + ", " + operand(rhs));
             canonical(out, dest, type);
             store(out, name, dest);
         }
@@ -1466,10 +2510,20 @@ final class LoopRegisterAllocator {
                     binary(out, i.name, i.type, i.op, a.get(0), a.get(1));
                 case "shl", "lshr", "ashr" -> {
                     String dest = target(i.name);
+                    int amount = Integer.parseInt(a.get(1));
+                    if (i.op.equals("lshr") && i.type.equals("i32") && amount == 16) {
+                        String srcHome = homes.get(a.get(0));
+                        if (srcHome != null && Set.of("xbc", "xde", "xhl").contains(srcHome)) {
+                            out.add("\tld " + dest.substring(1) + ", q" + srcHome.substring(1));
+                            if (!(indexOnlySmall.contains(i.name) && Arrays.asList(PRIMARY).contains(homes.get(i.name))))
+                                out.add("\textz " + dest);
+                            store(out, i.name, dest);
+                            break;
+                        }
+                    }
                     if (i.op.equals("ashr") && bits(i.type) < 32) dest = "xwa";
                     load(out, dest, a.get(0));
                     if (i.op.equals("ashr") && bits(i.type) < 32) signExtend(out, i.type);
-                    int amount = Integer.parseInt(a.get(1));
                     String op = switch (i.op) { case "shl" -> "sla"; case "lshr" -> "srl"; default -> "sra"; };
                     while (amount > 0) {
                         int part = Math.min(16, amount);
@@ -1477,6 +2531,11 @@ final class LoopRegisterAllocator {
                         amount -= part;
                     }
                     canonical(out, dest, i.type);
+                    store(out, i.name, dest);
+                }
+                case "inttoptr", "ptrtoint" -> {
+                    String dest = target(i.name);
+                    load(out, dest, a.get(0));
                     store(out, i.name, dest);
                 }
                 case "trunc", "zext", "sext" -> {
@@ -1600,6 +2659,11 @@ final class LoopRegisterAllocator {
                 if (!type.equals("i32")) out.add("\texts xwa");
             }
         }
+        private String targetLabel(String prefix, String to) {
+            if (!labels.contains(to)) return activeExitTarget != null ? activeExitTarget : prefix + "exit";
+            if (to.equals(header) && activeLoopTarget != null) return activeLoopTarget;
+            return prefix + to;
+        }
         private void branch(List<String> out, String prefix, String block, Instruction i, String cc) {
             if (i.successors.size() == 1) {
                 edge(out, prefix, block, i.successors.get(0));
@@ -1610,8 +2674,7 @@ final class LoopRegisterAllocator {
                     cc = "NZ";
                 }
                 if (copiesFor(block, i.successors.get(0)).isEmpty()) {
-                    out.add("\tjrl " + cc + ", " + prefix
-                        + (labels.contains(i.successors.get(0)) ? i.successors.get(0) : "exit"));
+                    out.add("\tjrl " + cc + ", " + targetLabel(prefix, i.successors.get(0)));
                     edge(out, prefix, block, i.successors.get(1));
                     return;
                 }
@@ -1639,7 +2702,13 @@ final class LoopRegisterAllocator {
                 String dest = target(ready.name);
                 load(out, dest, value);
                 int offset = phiOffsets.getOrDefault(new PhiEdge(ready.name, from), 0);
-                if (offset != 0) out.add("\tadd " + dest + ", " + Ir2Tlcs900.fmtImm(offset & 0xffffffffL));
+                if (offset != 0) {
+                    if (ready.type.equals("ptr") && Arrays.asList(PRIMARY).contains(dest)
+                            && offset >= -128 && offset <= 127)
+                        out.add("\tlda " + dest + ", (" + dest + (offset > 0 ? "+" : "") + offset + ")");
+                    else
+                        out.add("\tadd " + dest + ", " + Ir2Tlcs900.fmtImm(offset & 0xffffffffL));
+                }
                 if (!types.containsKey(value)) canonical(out, dest, ready.type);
                 store(out, ready.name, dest);
                 remaining.remove(ready);
@@ -1658,7 +2727,7 @@ final class LoopRegisterAllocator {
                 out.add("\tld xwa, (xsp+" + (copies + index * 4) + ")");
                 store(out, pending.get(index).name, "xwa");
             }
-            out.add("\tjrl " + prefix + (labels.contains(to) ? to : "exit"));
+            out.add("\tjrl " + targetLabel(prefix, to));
         }
         private String incoming(Instruction phi, String from) {
             return phi.incoming.stream().filter(p -> p.predecessor.equals(from))
@@ -1671,6 +2740,9 @@ final class LoopRegisterAllocator {
         private List<Instruction> copiesFor(String from, String to) {
             return blocks.stream().filter(b -> b.label.equals(to))
                 .flatMap(b -> b.instructions.stream()).filter(i -> i.op.equals("phi"))
+                .filter(i -> !(activeCountdown && countdownCounter != null
+                    && i.name.equals(countdownCounter.phi)
+                    && from.equals(countdownCounter.latch) && to.equals(header)))
                 .filter(i -> phiOffsets.getOrDefault(new PhiEdge(i.name, from), 0) != 0
                     || !location(i.name).equals(location(incoming(i, from)))).toList();
         }

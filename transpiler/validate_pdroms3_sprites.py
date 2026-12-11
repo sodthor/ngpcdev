@@ -30,7 +30,7 @@ def main():
     with log.open('w') as stream:
         process = subprocess.run(['make', '-C', str(fixture), '-f', 'makefile.llvm',
             '-j1', 'test', 'OPT=' + args.opt, 'EXTRA_CFLAGS=-fno-inline',
-            'USE_BANK3=' + str(args.use_bank3).lower()],
+            'BACKEND_JAVA_FLAGS=' + ('-Dngpc.useBank3=true' if args.use_bank3 else '')],
             env=dict(os.environ, WINEDEBUG='-all'), stdout=stream,
             stderr=subprocess.STDOUT, timeout=1200)
     for line in log.read_text().splitlines():

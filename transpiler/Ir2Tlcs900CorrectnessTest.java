@@ -2208,11 +2208,71 @@ public final class Ir2Tlcs900CorrectnessTest {
         var nestedTypes = Ir2Tlcs900.parseIR("""
             %struct.Outer = type { i8, %struct.Inner, i16, [5 x i8] }
             %struct.Inner = type { i8, i8, i8, i8, i8, i8 }
+            %struct.Game = type { ptr, i8, i8, i8, %union.Payload }
+            %union.Payload = type { %struct.Vex, [78 x i8] }
+            %struct.Vex = type { i16, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, [10 x [8 x i8]], [96 x i8], i8, i8, i8, i8 }
+            %struct.Gems = type { i8, i8, i8, [8 x [8 x i8]] }
             """).structLayouts;
         require(nestedTypes.get("Inner").size() == 6 && nestedTypes.get("Inner").alignment() == 1,
             "byte aggregate size/alignment");
         require(Arrays.equals(nestedTypes.get("Outer").fieldOffsets(), new int[]{0, 1, 8, 10})
             && nestedTypes.get("Outer").size() == 16, "nested aggregate and array alignment");
+        require(nestedTypes.get("%union.Payload").size() == 272 && nestedTypes.get("%union.Payload").alignment() == 2,
+            "union layout size/alignment");
+        require(nestedTypes.get("Game").size() == 280 && nestedTypes.get("Game").fieldOffsets()[4] == 8,
+            "struct containing union layout");
+        var unionGep = new Ir2Tlcs900.FuncTranslator(
+            new Ir2Tlcs900.IrFunction("union_gep", "void", "", new ArrayList<>()), Set.of("DATA"), nestedTypes);
+        require(unionGep.constExprGepOffset("getelementptr inbounds (%struct.Game, ptr @DATA, i32 0, i32 4, i32 0, i32 16)").equals(java.util.OptionalLong.of(199)),
+            "nested struct-union-struct const GEP offset");
+        require(unionGep.constExprGepOffset("getelementptr inbounds (%struct.Gems, ptr getelementptr inbounds (%struct.Game, ptr @DATA, i32 0, i32 4), i32 0, i32 1)").equals(java.util.OptionalLong.of(9)),
+            "nested const-expr union alias GEP offset");
+        require(unionGep.constExprGepSymbol("getelementptr inbounds (%struct.Gems, ptr getelementptr inbounds (%struct.Game, ptr @DATA, i32 0, i32 4), i32 0, i32 1)").equals("DATA"),
+            "nested const-expr union alias GEP symbol");
+        String unionModuleAsm = new Ir2Tlcs900.Translator("""
+            %struct.Game = type { ptr, i8, i8, i8, %union.Payload }
+            %union.Payload = type { %struct.Vex, [78 x i8] }
+            %struct.Vex = type { i16, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, [10 x [8 x i8]], [96 x i8], i8, i8, i8, i8 }
+            @DATA = global %struct.Game zeroinitializer, align 4
+            define void @main() {
+              store i8 13, ptr getelementptr inbounds (%struct.Game, ptr @DATA, i32 0, i32 4, i32 0, i32 16)
+              ret void
+            }
+            """, "union_mod").translate();
+        require(unionModuleAsm.contains("\tRAMBUF\t_DATA, 280")
+            && unionModuleAsm.contains("\tadd xhl, 199")
+            && !unionModuleAsm.contains("unhandled"),
+            "union global RAMBUF size and nested const GEP emission");
+        checkModule("nested_union_and_array_struct_gep", """
+            %struct.Game = type { ptr, i8, i8, i8, %union.Payload }
+            %union.Payload = type { %struct.Vex, [78 x i8] }
+            %struct.Vex = type { i16, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8, [10 x [8 x i8]], [96 x i8], i8, i8, i8, i8 }
+            %struct.Shot = type { i8, i8, i8, i8, i8, i8, [2 x i8] }
+            define i32 @probe() {
+              %r = call i32 @calc(ptr inttoptr (i32 16384 to ptr), ptr inttoptr (i32 16896 to ptr), i32 4, i32 3, i32 1, i32 5)
+              ret i32 %r
+            }
+            define i32 @calc(ptr %data, ptr %sh, i32 %x, i32 %y, i32 %a, i32 %b) {
+              %p = getelementptr inbounds %struct.Game, ptr %data, i32 0, i32 4, i32 0, i32 12, i32 %x, i32 %y
+              store i8 42, ptr %p
+              %c = getelementptr inbounds %struct.Game, ptr %data, i32 0, i32 4, i32 0, i32 16
+              store i8 13, ptr %c
+              %s = getelementptr inbounds [2 x [16 x %struct.Shot]], ptr %sh, i32 0, i32 %a, i32 %b, i32 3
+              store i8 19, ptr %s
+              %q1 = getelementptr inbounds i8, ptr %data, i32 56
+              %q2 = getelementptr inbounds i8, ptr %data, i32 199
+              %q3 = getelementptr inbounds i8, ptr %sh, i32 171
+              %v1 = load i8, ptr %q1
+              %v2 = load i8, ptr %q2
+              %v3 = load i8, ptr %q3
+              %z1 = zext i8 %v1 to i32
+              %z2 = zext i8 %v2 to i32
+              %z3 = zext i8 %v3 to i32
+              %t1 = add i32 %z1, %z2
+              %t2 = add i32 %t1, %z3
+              ret i32 %t2
+            }
+            """, 32, 42 + 13 + 19, null);
         checkModule("escaped_alloca_call", """
             define i32 @probe() {
               %x = alloca i8, align 1
@@ -2474,18 +2534,9 @@ public final class Ir2Tlcs900CorrectnessTest {
                 loopAllocation();
             }
         }
-        String toolchain = "Z:" + TOOLCHAIN.toString().replace('/', '\\');
-        StringBuilder batch = new StringBuilder("@echo off\r\n");
-        for (Fixture fixture : fixtures) {
-            batch.append('"').append(toolchain).append("\\asl.exe\" ")
-                .append(fixture.name()).append(".asm\r\nif errorlevel 1 exit /b 1\r\n");
-            batch.append('"').append(toolchain).append("\\p2bin.exe\" -r $-$ ")
-                .append(fixture.name()).append(".p ").append(fixture.name())
-                .append(".bin\r\nif errorlevel 1 exit /b 1\r\n");
-        }
-        Files.writeString(output.resolve("assemble.bat"), batch);
+        Path dir = output;
         System.out.println("Assembling " + fixtures.size() + " raw/optimized fixtures");
-        command("wine", "cmd", "/c", "assemble.bat");
+        for (Fixture fixture : fixtures) Tlcs900Assembler.assembleBin(dir, fixture.name());
         for (Fixture fixture : fixtures) {
             if (fixture.name().startsWith("direct_load_") && fixture.name().endsWith("_1")) {
                 String raw = fixture.name().substring(0, fixture.name().length() - 1) + "0";

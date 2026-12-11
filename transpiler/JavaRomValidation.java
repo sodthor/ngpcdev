@@ -50,26 +50,12 @@ public final class JavaRomValidation {
             files.filter(p -> p.toString().endsWith(".java")).sorted().forEach(p -> command.add(p.toString()));
         }
         run("compile-java", backend, command);
-        copyTree(backend.resolve("fixtures"), classes.resolve("fixtures"));
     }
     private void assemble(String variant, Path directory, String rom, boolean upper) throws Exception {
-        Path tools = backend.getParent().getParent().resolve("as/bin");
-        String includes = "Z:" + backend.getParent().resolve("asm").toString().replace('/', '\\');
-        boolean converged = false;
-        for (int iteration = 0; iteration < 20; iteration++) {
-            var command = new ArrayList<>(List.of("wine", tools.resolve("asl.exe").toString()));
-            if (upper) command.add("-U");
-            command.addAll(List.of("-i", includes, "-g", "map", rom + ".asm"));
-            String name = variant + "-assemble-" + iteration;
-            run(name, directory, command);
-            String changed = run(variant + "-shorten-" + iteration, directory, java("Ir2Tlcs900",
-                "--shorten-jumps-from-warnings", rom + ".asm", output.resolve(name + ".log").toString()));
-            String count = changed.strip().lines().reduce((a, b) -> b).orElseThrow();
-            if (Integer.parseInt(count) == 0) { converged = true; break; }
-        }
-        if (!converged) throw new IOException("Jump shortening did not converge: " + variant);
-        run(variant + "-p2bin", directory, List.of("wine", tools.resolve("p2bin.exe").toString(),
-            "-r", "$-$", rom + ".p", rom + ".ngp"));
+        var command = java("Tlcs900Assembler", "-i", backend.getParent().resolve("asm").toString(), "--update-asm");
+        if (upper) command.add("-U");
+        command.add(rom + ".asm");
+        run(variant + "-assemble", directory, command);
     }
     private void test(String variant, Path directory, String rom, String main, String... extra) throws Exception {
         var command = java(main, directory.resolve(rom + ".ngp").toString(), directory.resolve(rom + ".map").toString());
@@ -95,33 +81,47 @@ public final class JavaRomValidation {
                 ir.substring(0, ir.length() - 3) + ".c", "-o", ir));
             run("clang-" + ir.replace('/', '_'), fixture, command);
         }
-        var translate = java("Ir2Tlcs900"); translate.addAll(inputs);
-        translate.addAll(List.of("--auto-register-allocation", "-o", rom + ".asm", "--data-output", rom + ".inc"));
-        run("translate", fixture, translate);
-        run("optimize", fixture, java("AsmOptimizer", rom + ".asm", "-v", "--pre-opt-output", rom + ".preopt.asm"));
         String first = project.equals("mode7") ? "baseline" : "preopt";
         String second = project.equals("mode7") ? "specialized" : "optimized";
-        for (String variant : List.of(first, second)) {
-            Path directory = fixture.resolve(variant); Files.createDirectories(directory);
-            String assembly = variant.equals("preopt") ? rom + ".preopt.asm" : rom + ".asm";
-            Files.copy(fixture.resolve(assembly), directory.resolve(rom + ".asm"), StandardCopyOption.REPLACE_EXISTING);
-            Files.copy(fixture.resolve(rom + ".inc"), directory.resolve(rom + ".inc"), StandardCopyOption.REPLACE_EXISTING);
-            if (variant.equals("specialized")) System.out.println(run("specialize", directory,
-                java("Mode7GroupBounds", rom + ".asm", "--require-match")).strip());
-            assemble(variant, directory, rom, project.equals("mix"));
-            if (project.equals("mode7")) {
+        if (project.equals("mode7")) {
+            for (String variant : List.of(first, second)) {
+                Path directory = fixture.resolve(variant); Files.createDirectories(directory);
+                boolean versioned = variant.equals("specialized");
+                var translate = new ArrayList<>(List.of("java", "-Xmx2g", "-cp", classes.toString()));
+                if (!versioned) translate.add("-Dngpc.affineRangeVersioning=false");
+                translate.add("Ir2Tlcs900");
+                translate.addAll(inputs);
+                translate.addAll(List.of("--auto-register-allocation",
+                    "-o", rom + ".asm", "--data-output", rom + ".inc"));
+                run("translate-" + variant, fixture, translate);
+                run("optimize-" + variant, fixture, java("AsmOptimizer", rom + ".asm", "-v",
+                    "--pre-opt-output", rom + ".preopt.asm"));
+                Files.copy(fixture.resolve(rom + ".asm"), directory.resolve(rom + ".asm"), StandardCopyOption.REPLACE_EXISTING);
+                Files.copy(fixture.resolve(rom + ".inc"), directory.resolve(rom + ".inc"), StandardCopyOption.REPLACE_EXISTING);
+                assemble(variant, directory, rom, false);
                 test(variant, directory, rom, "sim.mode7.Mode7GraphicsTest");
                 test(variant, directory, rom, "sim.tests.IsrRegisterPreservationTest");
                 test(variant, directory, rom, "sim.mode7.Mode7MotionBench", "--verify");
                 test(variant, directory, rom, "sim.mode7.Mode7UpdateBench", "--calls", "10");
-            } else {
+            }
+            System.out.println(run("differential", fixture,
+                java("sim.mode7.Mode7DifferentialTest", fixture.resolve(first).toString(), fixture.resolve(second).toString())).strip());
+        } else {
+            var translate = java("Ir2Tlcs900"); translate.addAll(inputs);
+            translate.addAll(List.of("--auto-register-allocation", "-o", rom + ".asm", "--data-output", rom + ".inc"));
+            run("translate", fixture, translate);
+            run("optimize", fixture, java("AsmOptimizer", rom + ".asm", "-v", "--pre-opt-output", rom + ".preopt.asm"));
+            for (String variant : List.of(first, second)) {
+                Path directory = fixture.resolve(variant); Files.createDirectories(directory);
+                String assembly = variant.equals("preopt") ? rom + ".preopt.asm" : rom + ".asm";
+                Files.copy(fixture.resolve(assembly), directory.resolve(rom + ".asm"), StandardCopyOption.REPLACE_EXISTING);
+                Files.copy(fixture.resolve(rom + ".inc"), directory.resolve(rom + ".inc"), StandardCopyOption.REPLACE_EXISTING);
+                assemble(variant, directory, rom, true);
                 test(variant, directory, rom, "sim.tests.GemsStringRenderTest", production.resolve("mixit.h").toString());
                 test(variant, directory, rom, "sim.tests.VexedTest", production.resolve("vexed/levels.h").toString());
                 test(variant, directory, rom, "sim.tests.GemsLevelUpTest");
             }
         }
-        if (project.equals("mode7")) System.out.println(run("differential", fixture,
-            java("sim.mode7.Mode7GroupBoundsTest", fixture.resolve(first).toString(), fixture.resolve(second).toString())).strip());
         System.out.println(project + " isolated Java validation: PASS");
     }
     private void sprites(String opt, boolean bank3) throws Exception {
@@ -132,12 +132,14 @@ public final class JavaRomValidation {
         copyTree(backend, backendCopy); copyTree(classes, backendCopy);
         Files.createSymbolicLink(source.resolve("asm"), backend.getParent().resolve("asm"));
         Files.createSymbolicLink(output.resolve("as"), backend.getParent().getParent().resolve("as"));
-        String text = run("validation", fixture, List.of("make", "-f", "makefile.llvm", "-j1", "test",
-            "OPT=" + opt, "EXTRA_CFLAGS=-fno-inline", "USE_BANK3=" + bank3));
+        var validation = new ArrayList<>(List.of("make", "-f", "makefile.llvm", "-j1", "test",
+            "OPT=" + opt, "EXTRA_CFLAGS=-fno-inline"));
+        if (bank3) validation.add("BACKEND_JAVA_FLAGS=-Dngpc.useBank3=true");
+        String text = run("validation", fixture, validation);
         text.lines().filter(line -> line.contains("PASS") && !line.contains("PASS 1") && !line.contains("PASS 2")).forEach(System.out::println);
         System.out.println("PDROMS3 isolated Java sprite validation: PASS");
     }
-    private void six() throws Exception {
+    private void six(String cc) throws Exception {
         compile();
         Path source = output.resolve("src"), backendCopy = source.resolve("transpiler");
         Files.createDirectories(source); copyTree(backend, backendCopy); copyTree(classes, backendCopy);
@@ -162,14 +164,12 @@ public final class JavaRomValidation {
                             || name.equals(rom + ".ngp") || name.equals(rom + ".map")) Files.delete(path);
                 }
             }
-            var make = new ArrayList<>(List.of("make", "-f", "makefile.llvm", "-j1", "all"));
-            String text = Files.readString(production.resolve("makefile.llvm"));
+            var make = new ArrayList<>(List.of("make", "-f", "makefile.llvm", "-j1", "all", "CC=" + cc));
             String stamp = Files.exists(production.resolve(".llvm-flags")) ? Files.readString(production.resolve(".llvm-flags")) : "";
-            Matcher mappings = Pattern.compile("-Dngpc\\.(\\w+)=\\$\\((\\w+)\\)").matcher(text);
-            while (mappings.find()) {
-                Matcher value = Pattern.compile("-Dngpc\\." + Pattern.quote(mappings.group(1)) + "=(\\S+)").matcher(stamp);
-                if (value.find()) make.add(mappings.group(2) + "=" + value.group(1));
-            }
+            List<String> backendFlags = new ArrayList<>();
+            Matcher backendFlag = Pattern.compile("-Dngpc\\.\\w+=\\S+").matcher(stamp);
+            while (backendFlag.find()) backendFlags.add(backendFlag.group());
+            if (!backendFlags.isEmpty()) make.add("BACKEND_JAVA_FLAGS=" + String.join(" ", backendFlags));
             Matcher opt = Pattern.compile("(?:^|\\s)(-O\\w+)").matcher(stamp);
             if (opt.find()) {
                 String flags = opt.group(1);
@@ -177,8 +177,6 @@ public final class JavaRomValidation {
                 if (inline.find()) flags += " " + inline.group();
                 make.add("OPT=" + flags);
             }
-            Matcher groups = Pattern.compile("group-bounds=(\\d+)").matcher(stamp);
-            if (groups.find()) make.add("MODE7_GROUP_BOUNDS=" + groups.group(1));
             run(project + "-build", fixture, make);
             boolean same = Files.exists(production.resolve(rom + ".ngp"))
                 && Arrays.equals(Files.readAllBytes(production.resolve(rom + ".ngp")), Files.readAllBytes(fixture.resolve(rom + ".ngp")));
@@ -229,7 +227,7 @@ public final class JavaRomValidation {
         }
         if (!List.of("mode7", "mix", "sprites", "six").contains(mode)) throw new IllegalArgumentException("Unknown validation: " + mode);
         var validation = new JavaRomValidation(backend, mode);
-        if (mode.equals("six")) validation.six();
+        if (mode.equals("six")) validation.six(cc);
         else if (mode.equals("sprites")) validation.sprites(opt, bank3);
         else validation.paired(mode, cc, opt);
     }

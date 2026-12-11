@@ -75,8 +75,7 @@ public final class Ir2Tlcs900OccupiedBankTest {
                 ft.emit("ld (04002h), wa");code.addAll(ft.out);
                 code.addAll(List.of("\tinc 4, xsp","\tpop "+physical,"\tcp wa, 0","\tret","_sink:","\tld xwa, 0","\tret","\tend"));
                 String name="bank"+bank+"v"+variant;Files.write(dir.resolve(name+".asm"),code);
-                AsmOptimizerAddressSchedulingTest.command(dir,"asl.exe",name+".asm");
-                AsmOptimizerAddressSchedulingTest.command(dir,"p2bin.exe","-r","$-$",name+".p",name+".bin");
+                Tlcs900Assembler.assembleBin(dir, name);
                 binary[variant]=Files.readAllBytes(dir.resolve(name+".bin"));
             }
             for(int seed=0;seed<128;seed++) {

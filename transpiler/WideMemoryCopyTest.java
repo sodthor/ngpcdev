@@ -26,7 +26,17 @@ public final class WideMemoryCopyTest {
             "  %b = trunc i64 %v to i8", "  %w = trunc i64 %v to i32");
         require(narrow.contains("  %b = trunc i32 %v.wide_lo to i8"), "low-byte consumer");
         require(narrow.contains("  %w = or i32 %v.wide_lo, 0"), "low-dword consumer");
+        List<String> bytes = lower("  %v = load i64, ptr %src, align 1", "  store i64 %v, ptr %dst, align 1",
+            "  %s = lshr i64 %v, 8", "  %b1 = trunc i64 %s to i8",
+            "  %h = lshr i64 %v, 32", "  %b4 = trunc nuw i64 %h to i8",
+            "  %t = lshr i64 %v, 56", "  %b7 = trunc nuw i64 %t to i8");
+        require(bytes.contains("  %b1.sh = lshr i32 %v.wide_lo, 8") && bytes.contains("  %b1 = trunc i32 %b1.sh to i8"), "byte 1");
+        require(bytes.contains("  %b4 = trunc i32 %v.wide_hi to i8"), "byte 4 comes from the high dword");
+        require(bytes.contains("  %b7.sh = lshr i32 %t.wide_hi, 24".replace("%t", "%v")), "byte 7");
+        require(bytes.stream().noneMatch(s -> s.contains("i64")), "no wide values remain");
         for (String[] bad : new String[][] {
+            {"  %v = load i64, ptr %src, align 1", "  store i64 %v, ptr %dst, align 1",
+             "  %s = lshr i64 %v, 24", "  %w = trunc i64 %s to i16"},
             {"  %v = load volatile i64, ptr %src, align 1", "  store i64 %v, ptr %dst, align 1"},
             {"  %v = load i64, ptr %src, align 1", "  %w = add i64 %v, 1", "  store i64 %w, ptr %dst, align 1"}
         }) {

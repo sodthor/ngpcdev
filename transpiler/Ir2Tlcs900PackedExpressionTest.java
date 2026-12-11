@@ -29,8 +29,9 @@ public final class Ir2Tlcs900PackedExpressionTest {
         for(int high:new int[]{0,1,127,128,255})for(int low:new int[]{0,1,128,255}) {
             byte[][] binaries=new byte[2][];
             for(int v=0;v<2;v++) {
-                Path asm=dir.resolve("out.asm");Process p=new ProcessBuilder("java","-Dngpc.packedByteExpressions="+(v==1),"-cp",
-                    Path.of("").toAbsolutePath().toString(),"Ir2Tlcs900",input.toString(),"-o",asm.toString())
+                Path asm=dir.resolve("out.asm");var command=new ArrayList<>(List.of("java"));if(v==0)command.add("-Dngpc.packedByteExpressions=false");
+                command.addAll(List.of("-cp",Path.of("").toAbsolutePath().toString(),"Ir2Tlcs900",input.toString(),"-o",asm.toString()));
+                Process p=new ProcessBuilder(command)
                     .redirectErrorStream(true).redirectOutput(dir.resolve("compile.log").toFile()).start();require(p.waitFor()==0,"translation");
                 var body=new ArrayList<>(Files.readAllLines(asm));body.removeIf(s->s.strip().startsWith("include")||s.strip().equals("end"));
                 if(v==1)require(body.contains("\tld w, h"),"byte lane selected");
