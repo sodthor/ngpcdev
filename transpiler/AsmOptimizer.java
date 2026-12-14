@@ -226,15 +226,21 @@ public class AsmOptimizer {
             new Pass("eliminateDeadByteMasks", AsmPatterns::eliminateDeadByteMasks, true),
             new Pass("foldAddSubToIncDec[cfg]", linesForPass -> foldAddSubToIncDec(linesForPass, true, true), true, true),
             new Pass("foldPackedByteLaneLoads", AsmPatterns::foldPackedByteLaneLoads, true),
-            new Pass("foldImmediateAddIntoDisplacement", AsmPatterns::foldImmediateAddIntoDisplacement, true),
             new Pass("eliminateRedundantLoads[late]", linesForPass -> Boolean.parseBoolean(System.getProperty("ngpc.repeatedRegisterCopies", "true"))
                 ? AsmPatterns.eliminateRedundantLoads(linesForPass) : new ArrayList<>(linesForPass), true, true),
             new Pass("eliminateRepeatedRegisterCopies", AsmPatterns::eliminateRepeatedRegisterCopies, true, true),
+            new Pass("promotePrivateByteSpillsToW", AsmPatterns::promotePrivateByteSpillsToW, true),
             new Pass("eliminateDeadPrivateStackStores", AsmPatterns::eliminateDeadPrivateStackStores, true),
+            new Pass("compactPrivateLeafFrames[late]", AsmPatterns::compactPrivateLeafFrames, true),
+            new Pass("foldImmediateAddIntoDisplacement", AsmPatterns::foldImmediateAddIntoDisplacement, true),
             new Pass("eliminateDeadZeroExtensions[late]", AsmPatterns::eliminateDeadZeroExtensions, true),
             new Pass("narrowLocalRegisterSaves", AsmPatterns::narrowLocalRegisterSaves, true, true),
+            new Pass("forwardAvailablePointerCopy[late]", AsmPatterns::forwardAvailablePointerCopy, true),
+            new Pass("promoteShortByteTempToW", AsmPatterns::promoteShortByteTempToW, true),
             new Pass("eliminateDeadRegisterCopies[final]", AsmPatterns::eliminateDeadRegisterCopies, true),
+            new Pass("removeUnusedRegisterSaves[late]", AsmPatterns::removeUnusedRegisterSaves, true),
             new Pass("shrinkWrapEarlyExits", AsmOptimizer::shrinkWrapEarlyExits, true),
+            new Pass("shrinkWrapDisjointPaths", AsmOptimizer::shrinkWrapDisjointPaths, true),
             new Pass("selectTier2Instructions", AsmPatterns::selectTier2Instructions, true),
             new Pass("branchOnMaterializedCondition[late]", AsmOptimizerBooleanBranches::branchOnSetCondition, true, true),
             new Pass("strengthReduceAffineLoopAddresses", AsmPatterns::strengthReduceAffineLoopAddresses, true),
@@ -2595,6 +2601,381 @@ public class AsmOptimizer {
         var flat = new ArrayList<String>();
         for (String s : out) flat.addAll(Arrays.asList(s.split("\n", -1)));
         return flat;
+    }
+
+    /** Generalized shrink-wrapping for functions whose entry branches into two
+     *  CFG-disjoint paths (rejoining only at the shared epilogue). Each callee-saved
+     *  register untouched by the entry prefix is pushed/popped only on the path(s)
+     *  that actually use it, with exact stack-offset rebasing on both paths. */
+    static List<String> shrinkWrapDisjointPaths(List<String> lines) {
+        var out = new ArrayList<>(lines);
+        if (!lines.contains(AsmPatterns.BANK_ZERO_ABI)) return out;
+        String allText = String.join("\n", out);
+        Pattern slotRef = Pattern.compile("\\((xsp)\\+(\\d+)\\)", Pattern.CASE_INSENSITIVE);
+        Pattern identTok = Pattern.compile("(?<![\\w.$])[a-z][a-z0-9]*(?![\\w.$])");
+
+        for (int start = out.size() - 1; start >= 0; start--) {
+            String header = out.get(start).split(";", 2)[0].strip();
+            if (!header.matches("_[\\w.$]+:")) continue;
+            int end = start + 1;
+            while (end < out.size() && !out.get(end).split(";", 2)[0].strip().matches("_[\\w.$]+:")
+                    && !out.get(end).split(";", 2)[0].strip().equalsIgnoreCase("end")) end++;
+            if (out.subList(Math.max(0, start - 3), end).stream()
+                    .anyMatch(s -> s.startsWith(PROTECTED_BEGIN) || s.startsWith(PROTECTED_END))) continue;
+            if (!AsmPatterns.frameAddressUnescaped(out, start)) continue;
+
+            var pos = new ArrayList<Integer>();
+            var code = new ArrayList<AsmPatterns.Instruction>();
+            for (int k = start + 1; k < end; k++) {
+                String c = out.get(k).split(";", 2)[0].strip();
+                if (c.isEmpty() || c.toLowerCase(Locale.ROOT).matches("[\\w.$]+\\s+(?:equ|eval)\\s+.+")) continue;
+                pos.add(k); code.add(AsmPatterns.parse(out.get(k)));
+            }
+            int saves = 0, origSavedBytes = 0;
+            var origSaveRegs = new ArrayList<String>();
+            var allSavedLanes = new HashSet<String>();
+            boolean savesOk = true;
+            while (saves < code.size() && code.get(saves).op().equals("push")) {
+                String r = code.get(saves).left();
+                var lb = AsmPatterns.registerBytes(r);
+                if (lb.size() < 2) break;
+                if (r.matches("x?(?:wa|hl)")) { savesOk = false; break; }
+                origSaveRegs.add(r);
+                allSavedLanes.addAll(lb);
+                origSavedBytes += lb.size();
+                saves++;
+            }
+            if (!savesOk || saves < 2) continue;
+            int last = code.size() - 1;
+            if (last <= 2 * saves || !code.get(last).equals(new AsmPatterns.Instruction("ret", "", ""))) continue;
+            boolean mirrored = true;
+            for (int k = 0; k < saves; k++)
+                if (!code.get(last - 1 - k).equals(new AsmPatterns.Instruction("pop", origSaveRegs.get(k), ""))) mirrored = false;
+            if (!mirrored) continue;
+
+            int body = saves, epilogueEnd = last - saves;
+            int frame = 0;
+            String allocLine = null, freeLine = null;
+            if (body < epilogueEnd && code.get(body).op().equals("add")
+                    && code.get(body).left().equals("xsp") && code.get(body).right().matches("-\\d+")) {
+                frame = Integer.parseInt(code.get(body).right().substring(1));
+                epilogueEnd--;
+                if (epilogueEnd <= body || !(code.get(epilogueEnd).equals(new AsmPatterns.Instruction("add", "xsp", Integer.toString(frame)))
+                        || (frame <= 8 && code.get(epilogueEnd).equals(new AsmPatterns.Instruction("inc", Integer.toString(frame), "xsp"))))) continue;
+                allocLine = out.get(pos.get(body));
+                freeLine = out.get(pos.get(epilogueEnd));
+                body++;
+            } else if (body < epilogueEnd && code.get(body).op().equals("dec")
+                    && code.get(body).right().equals("xsp") && code.get(body).left().matches("[1-8]")) {
+                frame = Integer.parseInt(code.get(body).left());
+                epilogueEnd--;
+                if (epilogueEnd <= body || !(code.get(epilogueEnd).equals(new AsmPatterns.Instruction("add", "xsp", Integer.toString(frame)))
+                        || code.get(epilogueEnd).equals(new AsmPatterns.Instruction("inc", Integer.toString(frame), "xsp")))) continue;
+                allocLine = out.get(pos.get(body));
+                freeLine = out.get(pos.get(epilogueEnd));
+                body++;
+            }
+
+            // Collect labels immediately before epilogueEnd as shared exit labels.
+            int exitStart = epilogueEnd;
+            var exitLabels = new HashSet<String>();
+            while (exitStart > body && code.get(exitStart - 1).op().endsWith(":")) {
+                String lbl = code.get(exitStart - 1).op();
+                exitLabels.add(lbl.substring(0, lbl.length() - 1));
+                exitStart--;
+            }
+            if (exitStart <= body + 2) continue;
+
+            // Validate bank stability, unique labels, no mid-ret, no indirect jumps.
+            var labelPos = new HashMap<String, Integer>();
+            boolean valid = true;
+            for (int k = body; k < epilogueEnd; k++) {
+                var n = code.get(k);
+                String core = out.get(pos.get(k)).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+                if (core.matches(".*\\b(?:sr|rfp|f)\\b.*") || core.matches("(?:incf|decf|ldf|ex|exx)\\b.*")
+                        || n.op().matches("ret|reti|retd")) { valid = false; break; }
+                if (n.op().endsWith(":")) {
+                    String lbl = n.op().substring(0, n.op().length() - 1);
+                    if (labelPos.put(lbl, k) != null) { valid = false; break; }
+                }
+            }
+            if (!valid) continue;
+
+            var depths = AsmPatterns.saveRemovalStackDepths(code, body, epilogueEnd);
+            if (depths == null || depths.size() != epilogueEnd - body) continue;
+
+            // Find the first conditional branch after a straight-line entry prefix.
+            int branchIdx = -1;
+            for (int k = body; k < exitStart; k++) {
+                var n = code.get(k);
+                if (n.op().endsWith(":")) { branchIdx = -1; break; }
+                if (n.op().matches("call|calr|pushw?|pop|djnz") || n.left().equals("xsp") || n.right().equals("xsp")) {
+                    branchIdx = -1; break;
+                }
+                if (n.op().matches("jr|jrl|jp")) {
+                    if (n.right().isEmpty() || n.left().startsWith("(")) { branchIdx = -1; break; }
+                    branchIdx = k;
+                    break;
+                }
+            }
+            if (branchIdx < body || branchIdx + 1 >= exitStart) continue;
+
+            String takenLabel = code.get(branchIdx).right();
+            Integer takenIdx = labelPos.get(takenLabel);
+            if (takenIdx == null || takenIdx <= branchIdx) continue;
+            int fallIdx = branchIdx + 1;
+
+            // Build CFG reachability from fallIdx and takenIdx, stopping at exitStart.
+            Set<Integer> reachA = new LinkedHashSet<>(), reachB = new LinkedHashSet<>();
+            boolean cfgOk = true;
+            for (int side = 0; side < 2 && cfgOk; side++) {
+                int seed = side == 0 ? fallIdx : takenIdx;
+                Set<Integer> reach = side == 0 ? reachA : reachB;
+                var q = new ArrayDeque<Integer>();
+                if (seed < exitStart) { reach.add(seed); q.add(seed); }
+                while (!q.isEmpty()) {
+                    int cur = q.removeFirst();
+                    var n = code.get(cur);
+                    if (n.op().endsWith(":")) {
+                        if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
+                        continue;
+                    }
+                    if (n.op().matches("jr|jrl|jp|djnz")) {
+                        String tgt = n.right().isEmpty() ? n.left() : n.right();
+                        Integer tIdx = labelPos.get(tgt);
+                        if (tIdx == null || tgt.startsWith("(")) { cfgOk = false; break; }
+                        if (tIdx < exitStart && reach.add(tIdx)) q.add(tIdx);
+                        if (tIdx >= exitStart && depths.get(cur) != 0) { cfgOk = false; break; }
+                        boolean conditional = !n.right().isEmpty() || n.op().equals("djnz");
+                        if (conditional) {
+                            if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
+                            else if (cur + 1 >= exitStart && depths.get(cur) != 0) { cfgOk = false; break; }
+                        }
+                        continue;
+                    }
+                    if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
+                    else if (cur + 1 >= exitStart && depths.get(cur) != 0) { cfgOk = false; break; }
+                }
+            }
+            if (!cfgOk) continue;
+
+            // Paths A and B must be strictly disjoint and never jump back into the entry prefix.
+            if (!Collections.disjoint(reachA, reachB)) continue;
+            boolean reentersPrefix = false;
+            for (int idx : reachA) if (idx <= branchIdx) { reentersPrefix = true; break; }
+            for (int idx : reachB) if (idx <= branchIdx) { reentersPrefix = true; break; }
+            if (reentersPrefix) continue;
+
+            // Compute saved registers used by prefix, Path A, and Path B.
+            var prefixSet = new LinkedHashSet<Integer>();
+            for (int k = body; k <= branchIdx; k++) prefixSet.add(k);
+            Set<String> lanesPrefix = collectUsedLanes(out, pos, code, prefixSet, allSavedLanes, identTok);
+            Set<String> lanesA = collectUsedLanes(out, pos, code, reachA, allSavedLanes, identTok);
+            Set<String> lanesB = collectUsedLanes(out, pos, code, reachB, allSavedLanes, identTok);
+
+            var commonSaves = new ArrayList<String>();
+            var savesA = new ArrayList<String>();
+            var savesB = new ArrayList<String>();
+            int commonBytes = 0, bytesA = 0, bytesB = 0;
+            for (String r : origSaveRegs) {
+                Set<String> rl = AsmPatterns.registerBytes(r);
+                if (!Collections.disjoint(rl, lanesPrefix)) {
+                    commonSaves.add(r); commonBytes += rl.size();
+                } else {
+                    if (!Collections.disjoint(rl, lanesA)) { savesA.add(r); bytesA += rl.size(); }
+                    if (!Collections.disjoint(rl, lanesB)) { savesB.add(r); bytesB += rl.size(); }
+                }
+            }
+            int nonCommon = origSaveRegs.size() - commonSaves.size();
+            int minDrop = Math.max(nonCommon - savesA.size(), nonCommon - savesB.size());
+            if (minDrop < 2) continue;
+
+            // Validate every (xsp+off) reference in prefix / reachA / reachB before mutating.
+            boolean offsetsOk = true;
+            for (int k = body; k < exitStart && offsetsOk; k++) {
+                int pathBytes;
+                if (k <= branchIdx) pathBytes = 0;
+                else if (reachA.contains(k)) pathBytes = bytesA;
+                else if (reachB.contains(k)) pathBytes = bytesB;
+                else continue;
+                String rawCore = out.get(pos.get(k)).split(";", 2)[0].strip();
+                String lower = rawCore.toLowerCase(Locale.ROOT);
+                if (lower.contains("xsp") && code.get(k).op().equals("lda")) { offsetsOk = false; break; }
+                Matcher m = slotRef.matcher(rawCore);
+                int d = depths.get(k);
+                while (m.find()) {
+                    int off = Integer.parseInt(m.group(2));
+                    int norm = off - d;
+                    int w = AsmPatterns.stackAccessWidth(code.get(k));
+                    if (w == 0) { offsetsOk = false; break; }
+                    int newOff;
+                    if (norm < 0) {
+                        newOff = off;
+                    } else if (norm + w <= frame) {
+                        newOff = off + pathBytes;
+                    } else if (norm >= frame + origSavedBytes + 4) {
+                        newOff = off - origSavedBytes + commonBytes + pathBytes;
+                    } else {
+                        offsetsOk = false; break;
+                    }
+                    if (newOff < 0 || newOff > 32767) { offsetsOk = false; break; }
+                }
+            }
+            if (!offsetsOk) continue;
+
+            // Determine which side falls through into exitStart (if any).
+            int lastBody = exitStart - 1;
+            var lastInsn = code.get(lastBody);
+            boolean fallsThrough = !(lastInsn.op().matches("jr|jrl|jp") && lastInsn.right().isEmpty());
+            boolean bFallsThrough = fallsThrough && reachB.contains(lastBody);
+
+            // Decide epilogue placement: whichever side falls through keeps the inline epilogue at epilogueEnd.
+            String altExitLbl = (bFallsThrough ? ".Lsw_ea_" : ".Lsw_eb_") + start;
+            while (allText.contains(altExitLbl)) altExitLbl += "_";
+            allText += "\n" + altExitLbl;
+
+            // Check whether takenIdx has any predecessor other than branchIdx (needs trampoline if so).
+            boolean takenNeedsTrampoline = false;
+            if (!savesB.isEmpty() && takenIdx < exitStart) {
+                if (takenIdx > body) {
+                    var prev = code.get(takenIdx - 1);
+                    boolean prevUncond = prev.op().matches("jr|jrl|jp") && prev.right().isEmpty();
+                    if (!prevUncond && (reachA.contains(takenIdx - 1) || reachB.contains(takenIdx - 1) || takenIdx - 1 <= branchIdx))
+                        takenNeedsTrampoline = true;
+                }
+                for (int k = body; k < exitStart && !takenNeedsTrampoline; k++) {
+                    if (k == branchIdx) continue;
+                    var n = code.get(k);
+                    if (n.op().matches("jr|jrl|jp|djnz")) {
+                        String tgt = n.right().isEmpty() ? n.left() : n.right();
+                        if (tgt.equals(takenLabel)) takenNeedsTrampoline = true;
+                    }
+                }
+            }
+            String trampLbl = null;
+            if (takenNeedsTrampoline) {
+                trampLbl = ".Lsw_tb_" + start;
+                while (allText.contains(trampLbl)) trampLbl += "_";
+                allText += "\n" + trampLbl;
+            }
+
+            // 1) Rewrite (xsp+off) across prefix, reachA, reachB.
+            for (int k = body; k < exitStart; k++) {
+                int pathBytes;
+                if (k <= branchIdx) pathBytes = 0;
+                else if (reachA.contains(k)) pathBytes = bytesA;
+                else if (reachB.contains(k)) pathBytes = bytesB;
+                else continue;
+                String line = out.get(pos.get(k));
+                int semi = line.indexOf(';');
+                String head = semi < 0 ? line : line.substring(0, semi);
+                String tail = semi < 0 ? "" : line.substring(semi);
+                Matcher m = slotRef.matcher(head);
+                if (!m.find()) continue;
+                int d = depths.get(k);
+                var sb = new StringBuffer();
+                m.reset();
+                while (m.find()) {
+                    int off = Integer.parseInt(m.group(2));
+                    int norm = off - d;
+                    int newOff = norm < 0 ? off
+                        : norm < frame ? off + pathBytes
+                        : off - origSavedBytes + commonBytes + pathBytes;
+                    m.appendReplacement(sb, "(" + m.group(1) + "+" + newOff + ")");
+                }
+                m.appendTail(sb);
+                out.set(pos.get(k), sb + tail);
+            }
+
+            // 2) Rewrite jumps to exitLabels on the non-fallthrough side to altExitLbl.
+            Set<Integer> altReach = bFallsThrough ? reachA : reachB;
+            for (int k : altReach) {
+                var n = code.get(k);
+                if (!n.op().matches("jr|jrl|jp|djnz")) continue;
+                String tgt = n.right().isEmpty() ? n.left() : n.right();
+                if (!exitLabels.contains(tgt)) continue;
+                String rawCore = out.get(pos.get(k)).split(";", 2)[0].strip();
+                String newOp = n.op().equals("jr") ? "jrl" : n.op();
+                String rebuilt = n.right().isEmpty()
+                    ? newOp + " " + altExitLbl
+                    : newOp + " " + rawCore.substring(rawCore.indexOf(' ') + 1, rawCore.lastIndexOf(',')).trim() + ", " + altExitLbl;
+                out.set(pos.get(k), "\t" + rebuilt);
+            }
+
+            // 3) Rewrite entry branch target if takenIdx is an exitLabel or needs a trampoline.
+            {
+                String rawBr = out.get(pos.get(branchIdx)).split(";", 2)[0].strip();
+                String cc = rawBr.substring(rawBr.indexOf(' ') + 1, rawBr.lastIndexOf(',')).trim();
+                if (takenIdx >= exitStart && !bFallsThrough) {
+                    out.set(pos.get(branchIdx), "\tjrl " + cc + ", " + altExitLbl);
+                } else if (trampLbl != null) {
+                    out.set(pos.get(branchIdx), "\tjrl " + cc + ", " + trampLbl);
+                }
+            }
+
+            // 4) Insert Path A pushes right after branchIdx, and Path B pushes at takenIdx (if no trampoline).
+            if (!savesA.isEmpty()) {
+                var sb = new StringBuilder(out.get(pos.get(branchIdx)));
+                for (String r : savesA) sb.append("\n\tpush ").append(r);
+                out.set(pos.get(branchIdx), sb.toString());
+            }
+            if (!savesB.isEmpty() && trampLbl == null && takenIdx < exitStart) {
+                var sb = new StringBuilder(out.get(pos.get(takenIdx)));
+                for (String r : savesB) sb.append("\n\tpush ").append(r);
+                out.set(pos.get(takenIdx), sb.toString());
+            }
+
+            // 5) Replace prologue saves with commonSaves only.
+            var commonSet = new HashSet<>(commonSaves);
+            for (int k = 0; k < saves; k++) {
+                if (!commonSet.contains(origSaveRegs.get(k))) out.set(pos.get(k), null);
+            }
+
+            // 6) Replace epilogue with inline side epilogue + altExitLbl epilogue (+ optional trampoline).
+            List<String> inlineSaves = bFallsThrough ? savesB : savesA;
+            List<String> altSaves = bFallsThrough ? savesA : savesB;
+            for (int k = epilogueEnd; k < last; k++) out.set(pos.get(k), null);
+            var ep = new StringBuilder();
+            for (int k = inlineSaves.size() - 1; k >= 0; k--) ep.append("\tpop ").append(inlineSaves.get(k)).append('\n');
+            if (freeLine != null) ep.append(freeLine).append('\n');
+            for (int k = commonSaves.size() - 1; k >= 0; k--) ep.append("\tpop ").append(commonSaves.get(k)).append('\n');
+            ep.append("\tret\n");
+            ep.append(altExitLbl).append(":\n");
+            for (int k = altSaves.size() - 1; k >= 0; k--) ep.append("\tpop ").append(altSaves.get(k)).append('\n');
+            if (freeLine != null) ep.append(freeLine).append('\n');
+            for (int k = commonSaves.size() - 1; k >= 0; k--) ep.append("\tpop ").append(commonSaves.get(k)).append('\n');
+            ep.append("\tret");
+            if (trampLbl != null) {
+                ep.append('\n').append(trampLbl).append(":\n");
+                for (String r : savesB) ep.append("\tpush ").append(r).append('\n');
+                ep.append("\tjrl ").append(out.get(pos.get(takenIdx)).split(";", 2)[0].strip().replaceFirst(":$", ""));
+            }
+            out.set(pos.get(last), ep.toString());
+        }
+        var flat = new ArrayList<String>();
+        for (String s : out) {
+            if (s == null) continue;
+            flat.addAll(Arrays.asList(s.split("\n", -1)));
+        }
+        return flat;
+    }
+
+    private static Set<String> collectUsedLanes(List<String> lines, List<Integer> pos,
+            List<AsmPatterns.Instruction> code, Set<Integer> region, Set<String> allSavedLanes, Pattern identTok) {
+        var used = new HashSet<String>();
+        for (int idx : region) {
+            var n = code.get(idx);
+            if (n.op().endsWith(":")) continue;
+            if (n.op().matches("call|calr")) {
+                used.addAll(allSavedLanes);
+                continue;
+            }
+            String core = lines.get(pos.get(idx)).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+            used.addAll(AsmPatterns.operandBytes(core));
+            Matcher m = identTok.matcher(core);
+            while (m.find()) used.addAll(AsmOptimizerQAllocation.lanes(m.group()));
+        }
+        return used;
     }
 
     /** Replace CALL _sym with 3-byte PC-relative CALR _sym when _sym is uniquely

@@ -423,6 +423,373 @@ public final class Ir2Tlcs900XenonFixesTest {
         require(mem.readDword(0x400c) == 500, "word MULS neg imm: " + mem.readDword(0x400c));
     }
 
+    private static void testPtrToIntAndRawAsmLdcClobbers(Path dir) throws Exception {
+        // 1) ptrtoint constant expression in both store and call arguments, plus
+        //    raw-asm DMA helper using ldc dmas0..dmam0 with xwa only -> zero caller saves.
+        // 2) raw-asm helper using ldc dmas0,xbc -> must still save/restore xbc.
+        String ir = """
+            @pad = dso_local global i8 0, align 1
+            @tbl = dso_local global [4 x i16] zeroinitializer, align 16
+            @saved_ptr = dso_local global i32 0, align 4
+
+            define dso_local void @dma_wa(i32 %0, i32 %1, i32 %2) {
+              tail call void asm sideeffect "", "r,r,r"(i32 %0, i32 %1, i32 %2)
+              tail call void asm sideeffect "ld xwa,(xsp+4)", ""()
+              tail call void asm sideeffect "ldc dmas0,xwa", ""()
+              tail call void asm sideeffect "ld xwa,(xsp+8)", ""()
+              tail call void asm sideeffect "ldc dmad0,xwa", ""()
+              tail call void asm sideeffect "ld xwa,(xsp+12)", ""()
+              tail call void asm sideeffect "ldc dmac0,wa", ""()
+              tail call void asm sideeffect "ld a,9", ""()
+              tail call void asm sideeffect "ldc dmam0,a", ""()
+              ret void
+            }
+
+            define dso_local void @dma_bc(i32 %0) {
+              tail call void asm sideeffect "", "r"(i32 %0)
+              tail call void asm sideeffect "ld xbc,(xsp+4)", ""()
+              tail call void asm sideeffect "ldc dmas1,xbc", ""()
+              ret void
+            }
+
+            define dso_local void @trigger_dma() {
+              store i32 ptrtoint (ptr @tbl to i32), ptr @saved_ptr, align 4
+              tail call void @dma_wa(i32 ptrtoint (ptr @tbl to i32), i32 32818, i32 152)
+              ret void
+            }
+
+            define dso_local void @trigger_bc() {
+              tail call void @dma_bc(i32 ptrtoint (ptr @tbl to i32))
+              ret void
+            }
+            """;
+        String asm = translate(dir, "dma_ldc", ir);
+        require(!asm.contains("unresolved val"), "ptrtoint constant expressions must resolve cleanly");
+        require(asm.contains("START_OF_RAM\tEVAL\tSTART_OF_RAM+15"), "align 16 RAM global must pad START_OF_RAM");
+        int waStart = asm.indexOf("_trigger_dma:");
+        int waEnd   = asm.indexOf("_trigger_bc:");
+        String waFn = asm.substring(waStart, waEnd);
+        require(waFn.contains("lda xwa, _tbl"), "trigger_dma must load _tbl via lda");
+        require(!waFn.contains("push xbc") && !waFn.contains("push xwa1") && !waFn.contains("push xde"),
+            "dma_wa touches only xwa -> zero callee-save pushes around call:\n" + waFn);
+        String bcFn = asm.substring(waEnd);
+        require(bcFn.contains("push xbc") && bcFn.contains("pop xbc"),
+            "dma_bc touches xbc -> caller must save/restore xbc:\n" + bcFn);
+        require(!bcFn.contains("push xde") && !bcFn.contains("push xwa1"),
+            "dma_bc touches only xbc -> must not save untouched registers:\n" + bcFn);
+    }
+
+    private static void testRawAsmPoisonArgGuard(Path dir) throws Exception {
+        Path sub = Files.createDirectories(dir.resolve("badpoison"));
+        Path in = sub.resolve("badpoison.ll"), out = sub.resolve("badpoison.asm");
+        Files.writeString(in, """
+            define dso_local void @raw_helper(i32 %0) {
+              tail call void asm sideeffect "ld xwa,(xsp+4)", ""()
+              ret void
+            }
+            define dso_local void @caller() {
+              tail call void @raw_helper(i32 poison)
+              ret void
+            }
+            """);
+        String cp = Path.of("").toAbsolutePath().toString();
+        Process p = new ProcessBuilder("java", "-cp", cp, "Ir2Tlcs900", in.toString(), "-o", out.toString())
+            .redirectErrorStream(true).redirectOutput(sub.resolve("badpoison.log").toFile()).start();
+        require(p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() != 0,
+            "poison argument to raw-asm callee must fail");
+        require(Files.readString(sub.resolve("badpoison.log")).contains("Dead Argument Elimination"),
+            "diagnostic should explain LLVM Dead Argument Elimination on raw-asm callee");
+    }
+
+    private static void testByteAluPreservesXhlAndPromotesSpillToW(Path dir) throws Exception {
+        // Exact SpriteControl shape: load byte via pointer, mask, combine two stack-arg bytes,
+        // OR together, and store back via the same pointer.
+        // Must keep xhl live (no push xbc / save-restore of xhl), promote the intermediate
+        // byte spill to w, and eliminate the stack frame completely.
+        String ir = """
+            define dso_local void @sprite_ctrl_like(i8 noundef zeroext %0, i8 noundef zeroext %1, i8 noundef zeroext %2) {
+              %4 = zext i8 %0 to i32
+              %5 = shl nuw nsw i32 %4, 2
+              %6 = getelementptr inbounds nuw i8, ptr inttoptr (i32 34816 to ptr), i32 %5
+              %7 = getelementptr inbounds nuw i8, ptr %6, i32 1
+              %8 = load i8, ptr %7, align 1
+              %9 = and i8 %8, 39
+              %10 = or i8 %2, %1
+              %11 = or i8 %10, %9
+              store i8 %11, ptr %7, align 1
+              ret void
+            }
+
+            define dso_local void @run_sprite_ctrl() {
+              call void @sprite_ctrl_like(i8 zeroext 3, i8 zeroext 24, i8 zeroext 64)
+              ret void
+            }
+            """;
+        String asm = translate(dir, "sprite_ctrl_like", ir);
+        int fnStart = asm.indexOf("_sprite_ctrl_like:");
+        int fnEnd = asm.indexOf("_run_sprite_ctrl:");
+        String fn = asm.substring(fnStart, fnEnd);
+        require(!fn.contains("push ") && !fn.contains("pop "),
+            "sprite_ctrl_like must preserve xhl without pushing any register:\n" + fn);
+        require(!fn.contains("add xsp,") && !fn.contains("dec ") && !fn.contains("inc 2, xsp"),
+            "sprite_ctrl_like must eliminate its stack frame:\n" + fn);
+        require(fn.contains("ld w, a") && fn.contains("or a, w"),
+            "sprite_ctrl_like must keep masked byte in w:\n" + fn);
+
+        // Execute in simulator and verify exact byte update at 0x8800 + idx*4 + 1.
+        List<String> lines = new ArrayList<>(Arrays.asList(asm.split("\\R")));
+        lines.removeIf(s -> s.strip().startsWith("include") || s.strip().equals("end") || s.strip().startsWith("org")
+            || s.strip().startsWith("START_OF_RAM") || s.strip().startsWith("cpu\t") || s.strip().startsWith("maxmode"));
+        List<String> wrapped = new ArrayList<>();
+        wrapped.add("    org 0200000h");
+        wrapped.add("_start:");
+        wrapped.add("    ld xsp, 06b00h");
+        wrapped.add("    ldb (0880dh), 0d5h"); // idx=3 -> 0x880C + 1 = 0x880D; 0xD5 & 0x27 = 0x05
+        wrapped.add("    pushw 040h");         // %2 = 0x40
+        wrapped.add("    pushw 018h");         // %1 = 0x18
+        wrapped.add("    pushw 3");            // %0 = 3
+        wrapped.add("    call _sprite_ctrl_like");
+        wrapped.add("    add xsp, 6");
+        wrapped.add("    halt");
+        wrapped.addAll(lines);
+        byte[] bin = AsmOptimizerOldIndexTest.assemble(dir, "sprite_ctrl_like_run", wrapped);
+        Memory mem = new Memory(bin);
+        Registers reg = new Registers();
+        reg.setPC(0x200000);
+        reg.setSR(0x0800);
+        Cpu cpu = new Cpu(mem, reg);
+        int steps = 0;
+        while (!cpu.isHalted() && steps++ < 1000) cpu.step();
+        require(cpu.isHalted(), "sprite_ctrl_like halted");
+        int got = mem.readByte(0x880D) & 0xFF;
+        int want = (0xD5 & 0x27) | 0x40 | 0x18; // 0x05 | 0x58 = 0x5D
+        require(got == want, String.format("sprite_ctrl_like result: got 0x%02X want 0x%02X", got, want));
+    }
+
+    private static void testSetSpritePositionShape(Path dir) throws Exception {
+        // Exact SetSpritePosition shape: pack (y<<8)|x directly into bc, keep shadow pointer
+        // in xhl without saving/restoring xix, store bc directly to (xhl+0), and fold
+        // 0x8800 + idx*4 + 2 into 0x8802.
+        String ir = """
+            @shadow = dso_local global [16 x i16] zeroinitializer, align 2
+
+            define dso_local void @set_spr_pos_like(i16 noundef zeroext %0, i16 noundef zeroext %1, i16 noundef zeroext %2) {
+              %4 = shl i16 %2, 8
+              %5 = or i16 %4, %1
+              %6 = zext i16 %0 to i32
+              %7 = getelementptr inbounds nuw i16, ptr @shadow, i32 %6
+              %8 = load i16, ptr %7, align 2
+              %9 = icmp eq i16 %8, %5
+              br i1 %9, label %14, label %10
+
+            10:
+              store i16 %5, ptr %7, align 2
+              %11 = shl nuw nsw i32 %6, 2
+              %12 = getelementptr inbounds nuw i8, ptr inttoptr (i32 34816 to ptr), i32 %11
+              %13 = getelementptr inbounds nuw i8, ptr %12, i32 2
+              store i16 %5, ptr %13, align 2
+              br label %14
+
+            14:
+              ret void
+            }
+
+            define dso_local void @run_set_spr_pos() {
+              call void @set_spr_pos_like(i16 zeroext 3, i16 zeroext 40, i16 zeroext 90)
+              ret void
+            }
+            """;
+        String asm = translate(dir, "set_spr_pos_like", ir);
+        int fnStart = asm.indexOf("_set_spr_pos_like:");
+        int fnEnd = asm.indexOf("_run_set_spr_pos:");
+        String fn = asm.substring(fnStart, fnEnd);
+        require(!fn.contains("xix"), "set_spr_pos_like must keep pointer in xhl without xix:\n" + fn);
+        require(fn.contains("ld bc, (xsp+") && fn.contains("or b, (xsp+"),
+            "set_spr_pos_like must pack (y<<8)|x directly into bc:\n" + fn);
+        require(fn.contains("08802h") && !fn.contains("add xhl, 2"),
+            "set_spr_pos_like must fold 0x8800+2 into 0x8802:\n" + fn);
+        require(fn.contains("ld (xhl+0), bc"),
+            "set_spr_pos_like must store bc directly without wa roundtrip:\n" + fn);
+
+        List<String> lines = new ArrayList<>(Arrays.asList(asm.split("\\R")));
+        lines.removeIf(s -> s.strip().startsWith("include") || s.strip().equals("end") || s.strip().startsWith("org")
+            || s.strip().startsWith("START_OF_RAM") || s.strip().startsWith("RAMBUF")
+            || s.strip().startsWith("cpu\t") || s.strip().startsWith("maxmode"));
+        List<String> wrapped = new ArrayList<>();
+        wrapped.add("    org 0200000h");
+        wrapped.add("_shadow equ 04100h");
+        wrapped.add("_start:");
+        wrapped.add("    ld xsp, 06b00h");
+        wrapped.add("    ldw (04106h), 0");
+        wrapped.add("    ldw (0880eh), 0");
+        wrapped.add("    pushw 90");           // y = 0x5A
+        wrapped.add("    pushw 40");           // x = 0x28
+        wrapped.add("    pushw 3");            // idx = 3 -> shadow+6=0x4106, oam+14=0x880E
+        wrapped.add("    call _set_spr_pos_like");
+        wrapped.add("    add xsp, 6");
+        wrapped.add("    halt");
+        wrapped.addAll(lines);
+        byte[] bin = AsmOptimizerOldIndexTest.assemble(dir, "set_spr_pos_like_run", wrapped);
+        Memory mem = new Memory(bin);
+        Registers reg = new Registers();
+        reg.setPC(0x200000);
+        reg.setSR(0x0800);
+        Cpu cpu = new Cpu(mem, reg);
+        int steps = 0;
+        while (!cpu.isHalted() && steps++ < 1000) cpu.step();
+        require(cpu.isHalted(), "set_spr_pos_like halted");
+        int want = (90 << 8) | 40;
+        require(mem.readWord(0x4106) == want, "shadow updated: " + Integer.toHexString(mem.readWord(0x4106)));
+        require(mem.readWord(0x880E) == want, "OAM pos updated: " + Integer.toHexString(mem.readWord(0x880E)));
+    }
+
+    private static void testDisjointPathShrinkWrapping(Path dir) throws Exception {
+        // Function with a straight-line entry prefix branching into two disjoint paths:
+        //   - Path B (mode == 0): tiny loop using only 1 callee-saved reg + local frame/arg
+        //   - Path A (mode != 0): heavy computation using many callee-saved regs
+        // shrinkWrapDisjointPaths must push only Path B's minimal register set on Path B,
+        // while keeping both paths bit-exact and stack-balanced (including incoming args).
+        String ir = """
+            @buf = dso_local global [8 x i16] zeroinitializer, align 2
+            @res = dso_local global i16 0, align 2
+
+            define dso_local void @disjoint_sw(i16 noundef zeroext %0, i16 noundef zeroext %1, i16 noundef zeroext %2) {
+              %4 = shl i16 %1, 1
+              %5 = icmp eq i16 %0, 0
+              br i1 %5, label %6, label %14
+
+            6:
+              %7 = phi i32 [ 0, %3 ], [ %10, %6 ]
+              %8 = getelementptr inbounds nuw i16, ptr @buf, i32 %7
+              store i16 %4, ptr %8, align 2
+              %10 = add nuw nsw i32 %7, 1
+              %11 = icmp eq i32 %10, 4
+              br i1 %11, label %12, label %6
+
+            12:
+              store i16 %4, ptr @res, align 2
+              br label %27
+
+            14:
+              %15 = phi i32 [ 0, %3 ], [ %25, %14 ]
+              %16 = phi i16 [ %1, %3 ], [ %21, %14 ]
+              %17 = phi i16 [ %2, %3 ], [ %22, %14 ]
+              %18 = phi i16 [ 3, %3 ], [ %23, %14 ]
+              %19 = phi i16 [ 5, %3 ], [ %24, %14 ]
+              %20 = add i16 %16, %17
+              %21 = add i16 %20, %18
+              %22 = xor i16 %17, %19
+              %23 = add i16 %18, %4
+              %24 = add i16 %19, %2
+              %25 = add nuw nsw i32 %15, 1
+              %26 = icmp eq i32 %25, 4
+              br i1 %26, label %260, label %14
+
+            260:
+              store i16 %21, ptr @res, align 2
+              br label %27
+
+            27:
+              ret void
+            }
+            """;
+        String asm = translate(dir, "disjoint_sw", ir);
+        int fnStart = asm.indexOf("_disjoint_sw:");
+        String fn = asm.substring(fnStart);
+        require(fn.contains(".Lsw_e"), "disjoint_sw should be split by shrinkWrapDisjointPaths:\n" + fn);
+
+        // Count prologue pushes before the first non-push instruction: should be strictly fewer
+        // than the heavy path's pushes.
+        int entryPushes = 0;
+        for (String line : fn.split("\\R")) {
+            String t = line.split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+            if (t.isEmpty() || t.equals("_disjoint_sw:")) continue;
+            if (t.startsWith("push ")) entryPushes++;
+            else break;
+        }
+        int totalPushes = 0;
+        for (String line : fn.split("\\R")) {
+            String t = line.split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+            if (t.startsWith("push ")) totalPushes++;
+        }
+        require(entryPushes < totalPushes,
+            "entry pushes (" + entryPushes + ") must be fewer than total pushes (" + totalPushes + "):\n" + fn);
+
+        // Simulate BOTH Path B (mode=0) and Path A (mode=1) and verify exact return values,
+        // buffer writes, and callee-saved register preservation!
+        List<String> lines = new ArrayList<>(Arrays.asList(asm.split("\\R")));
+        lines.removeIf(s -> s.strip().startsWith("include") || s.strip().equals("end") || s.strip().startsWith("org")
+            || s.strip().startsWith("START_OF_RAM") || s.strip().startsWith("RAMBUF") || s.strip().startsWith("RAMDW")
+            || s.strip().startsWith("cpu\t") || s.strip().startsWith("maxmode"));
+        List<String> wrapped = new ArrayList<>();
+        wrapped.add("    org 0200000h");
+        wrapped.add("_buf equ 04200h");
+        wrapped.add("_res equ 04240h");
+        wrapped.add("_start:");
+        wrapped.add("    ld xsp, 06b00h");
+        wrapped.add("    ld xbc, 011223344h");
+        wrapped.add("    ld xde, 055667788h");
+        wrapped.add("    ld xix, 099aabbcdh");
+        wrapped.add("    ld xiy, 013572468h");
+        wrapped.add("    ld xiz, 024681357h");
+        // Call Path B: disjoint_sw(0, 7, 11) -> stores 14 into buf[0..3] and _res
+        wrapped.add("    pushw 11");
+        wrapped.add("    pushw 7");
+        wrapped.add("    pushw 0");
+        wrapped.add("    call _disjoint_sw");
+        wrapped.add("    add xsp, 6");
+        wrapped.add("    ld wa, (_res)");
+        wrapped.add("    ld (04000h), wa");
+        wrapped.add("    ld (04010h), xbc");
+        wrapped.add("    ld (04014h), xde");
+        wrapped.add("    ld (04018h), xix");
+        wrapped.add("    ld (0401ch), xiy");
+        wrapped.add("    ld (04020h), xiz");
+        // Call Path A: disjoint_sw(1, 7, 11)
+        wrapped.add("    pushw 11");
+        wrapped.add("    pushw 7");
+        wrapped.add("    pushw 1");
+        wrapped.add("    call _disjoint_sw");
+        wrapped.add("    add xsp, 6");
+        wrapped.add("    ld wa, (_res)");
+        wrapped.add("    ld (04002h), wa");
+        wrapped.add("    ld (04030h), xbc");
+        wrapped.add("    ld (04034h), xde");
+        wrapped.add("    ld (04038h), xix");
+        wrapped.add("    ld (0403ch), xiy");
+        wrapped.add("    ld (04040h), xiz");
+        wrapped.add("    halt");
+        wrapped.addAll(lines);
+        byte[] bin = AsmOptimizerOldIndexTest.assemble(dir, "disjoint_sw_run", wrapped);
+        Memory mem = new Memory(bin);
+        Registers reg = new Registers();
+        reg.setPC(0x200000);
+        reg.setSR(0x0800);
+        Cpu cpu = new Cpu(mem, reg);
+        int steps = 0;
+        while (!cpu.isHalted() && steps++ < 5000) cpu.step();
+        require(cpu.isHalted(), "disjoint_sw halted");
+        require(reg.getXSP() == 0x6b00, "SP balanced: " + Integer.toHexString(reg.getXSP()));
+        require(mem.readWord(0x4000) == 14, "Path B return: " + mem.readWord(0x4000));
+        for (int k = 0; k < 4; k++)
+            require(mem.readWord(0x4200 + k * 2) == 14, "Path B buf[" + k + "]=" + mem.readWord(0x4200 + k * 2));
+        // Compute expected Path A return in Java:
+        int v16 = 7, v17 = 11, v18 = 3, v19 = 5, v4 = 14, v2 = 11;
+        for (int k = 0; k < 4; k++) {
+            int n21 = (v16 + v17 + v18) & 0xFFFF;
+            int n22 = (v17 ^ v19) & 0xFFFF;
+            int n23 = (v18 + v4) & 0xFFFF;
+            int n24 = (v19 + v2) & 0xFFFF;
+            v16 = n21; v17 = n22; v18 = n23; v19 = n24;
+        }
+        require(mem.readWord(0x4002) == v16, "Path A return: got " + mem.readWord(0x4002) + " want " + v16);
+        int[] expectedRegs = {0x11223344, 0x55667788, 0x99aabbcd, 0x13572468, 0x24681357};
+        for (int k = 0; k < expectedRegs.length; k++) {
+            require(mem.readDword(0x4010 + k * 4) == expectedRegs[k], "Path B preserved reg " + k);
+            require(mem.readDword(0x4030 + k * 4) == expectedRegs[k], "Path A preserved reg " + k);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Path dir = Files.createTempDirectory("ir-xenon-fixes-");
         testSelectPtr(dir);
@@ -435,6 +802,11 @@ public final class Ir2Tlcs900XenonFixesTest {
         testThreeCompareSelect(dir);
         testInlineAsmXspGuard(dir);
         testCpuLdcAndByteMulDiv(dir);
+        testPtrToIntAndRawAsmLdcClobbers(dir);
+        testRawAsmPoisonArgGuard(dir);
+        testByteAluPreservesXhlAndPromotesSpillToW(dir);
+        testSetSpritePositionShape(dir);
+        testDisjointPathShrinkWrapping(dir);
         System.out.println("Ir2Tlcs900XenonFixesTest: PASS (" + checks + " checks)");
     }
 }

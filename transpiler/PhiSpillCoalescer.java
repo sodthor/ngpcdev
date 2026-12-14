@@ -11,6 +11,11 @@ final class PhiSpillCoalescer {
     record Copy(String destination, String source) {}
     static Map<String, Set<String>> interference(List<Ir2Tlcs900.FuncTranslator.BasicBlock> blocks,
                                                 Set<String> candidates) {
+        return interference(blocks, candidates, Map.of());
+    }
+    static Map<String, Set<String>> interference(List<Ir2Tlcs900.FuncTranslator.BasicBlock> blocks,
+                                                Set<String> candidates,
+                                                Map<String, String> refAliases) {
         Map<String, Set<String>> graph = new LinkedHashMap<>(), use = new LinkedHashMap<>(), def = new LinkedHashMap<>();
         Map<String, Set<String>> in = new LinkedHashMap<>(), out = new LinkedHashMap<>();
         Map<String, Set<String>> phiDefs = new LinkedHashMap<>();
@@ -34,7 +39,7 @@ final class PhiSpillCoalescer {
                     continue;
                 }
                 String rhs = m.matches() ? m.group(2) : line;
-                for (String name : references(rhs, candidates)) if (!d.contains(name)) u.add(name);
+                for (String name : references(rhs, candidates, refAliases)) if (!d.contains(name)) u.add(name);
                 if (m.matches() && candidates.contains(m.group(1))) d.add(m.group(1));
             }
             use.put(block.label(), u); def.put(block.label(), d); phiDefs.put(block.label(), phis);
@@ -72,7 +77,7 @@ final class PhiSpillCoalescer {
                         live.remove(destination);
                     }
                 }
-                live.addAll(references(rhs, candidates)); clique(graph, live);
+                live.addAll(references(rhs, candidates, refAliases)); clique(graph, live);
             }
             // PHI destinations are assigned simultaneously, including dead ones:
             // an emitted dead copy must not overwrite another destination's value.
@@ -86,9 +91,15 @@ final class PhiSpillCoalescer {
         }
         return graph;
     }
-    private static Set<String> references(String line, Set<String> candidates) {
+    private static Set<String> references(String line, Set<String> candidates, Map<String, String> refAliases) {
         Set<String> result = new LinkedHashSet<>(); Matcher m = REF.matcher(line.split(";", 2)[0]);
-        while (m.find()) if (candidates.contains(m.group(1))) result.add(m.group(1));
+        while (m.find()) {
+            String cur = m.group(1);
+            for (int hops = 0; cur != null && hops < 8; hops++) {
+                if (candidates.contains(cur)) result.add(cur);
+                cur = refAliases.get(cur);
+            }
+        }
         return result;
     }
     private static void clique(Map<String, Set<String>> graph, Set<String> names) {
@@ -110,7 +121,7 @@ final class PhiSpillCoalescer {
         candidates.removeIf(n -> !ft.slots.containsKey(n));
         if (candidates.size() < 2) return false;
         Map<String, Set<String>> graph;
-        try { graph = interference(blocks, candidates); }
+        try { graph = interference(blocks, candidates, ft.deferredRefAliases(false)); }
         catch (IllegalArgumentException ex) { return false; }
         List<List<String>> groups = new ArrayList<>();
         for (String name : candidates) {
