@@ -1720,6 +1720,8 @@ u8 initLink() {
         // Send and receive the joystick state between the two machines
         u8 iLoop;
 
+        Sleep(1);
+
         if (!ReadyHost)
         {
             myBuffer[0] = LINK_HANDSHAKE;
