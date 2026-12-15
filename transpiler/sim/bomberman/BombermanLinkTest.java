@@ -133,7 +133,12 @@ public final class BombermanLinkTest {
                 + "/" + b.call("ngpc_linkkit_state") + " packets " + a.packets + "/" + b.packets);
         }
         a.begin("initLink"); b.begin("initLink");
+        int vbA = a.address("VBCounter"), vbB = b.address("VBCounter");
         for (int i = 0; i < 5_000_000; i++) {
+            if (i > 0 && (i % 4000) == 0) {
+                a.mem.writeByte(vbA, (a.mem.readByte(vbA) + 1) & 0xff);
+                b.mem.writeByte(vbB, (b.mem.readByte(vbB) + 1) & 0xff);
+            }
             if (a.reg.getPC() != RETURN) a.step();
             if (b.reg.getPC() != RETURN) b.step();
             if (a.reg.getPC() == RETURN && b.reg.getPC() == RETURN) {
