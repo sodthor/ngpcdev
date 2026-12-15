@@ -121,7 +121,8 @@ public final class AsmOptimizerRegisterLivenessTest {
         List<String> clean = AsmPatterns.cleanupRegisterValuesAndSaves(module);
         require(!clean.contains("\tld ix, wa") && !clean.contains("\tpush ix") && !clean.contains("\tpop ix"), "dead index across proven callee and remove saves");
         require(clean.contains("\tpush rbc1") && clean.contains("\tpop rbc1") && !clean.contains("\tpush xbc1"), "narrow bank save to live word");
-        require(clean.contains("\tld wa, (xsp+14)") && clean.contains("\tld wa, (xsp+16)"), "rebase incoming arguments including nested push");
+        require(clean.contains("\tadd xsp, -4\t; frame: 4 bytes") && clean.contains("\tadd xsp, 4"), "compact unused half of non-leaf frame across known callee");
+        require(clean.contains("\tld wa, (xsp+10)") && clean.contains("\tld wa, (xsp+12)"), "rebase incoming arguments including nested push and compacted frame");
         require(clean.contains("\tld (xsp+0), wa"), "retain frame-local offset");
         require(AsmPatterns.cleanupRegisterValuesAndSaves(clean).equals(clean), "cleanup fixed point");
         List<String> opaque = new ArrayList<>(module);

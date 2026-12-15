@@ -790,6 +790,608 @@ public final class Ir2Tlcs900XenonFixesTest {
         }
     }
 
+    private static void testForwardAvailableStackStoreToCompare() {
+        List<String> asm = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_fn:",
+            "\tadd xsp, -8",
+            "\tcall _alloc",
+            "\tld (xsp+4), l",
+            "\tcpb (xsp+4), 0ffh",
+            "\tjr Z, .Lexit",
+            "\tld (xsp+2), a",
+            "\tcpb (xsp+0), 0",
+            "\tjr Z, .Lexit",
+            "\tcpb (xsp+2), 0ffh",
+            "\tjr NZ, .Lexit",
+            "\tld l, 7",
+            "\tcpb (xsp+4), 0ffh", // l was overwritten -> must NOT rewrite to cp l, 0ffh!
+            ".Lexit:",
+            "\tadd xsp, 8",
+            "\tret"
+        );
+        List<String> opt = AsmPatterns.forwardAvailableStackStores(asm);
+        String joined = String.join("\n", opt);
+        require(joined.contains("cp l, 0ffh"), "immediate cpb after ld (xsp+4), l must become cp l, 0ffh:\n" + joined);
+        require(joined.contains("cp a, 0ffh"), "cpb after conditional jr fallthrough must become cp a, 0ffh:\n" + joined);
+        require(joined.contains("cpb (xsp+4), 0ffh"), "cpb after l clobber must stay cpb (xsp+4), 0ffh:\n" + joined);
+
+        // Self-test `or a, a` / `and a, a` must not break availability of `a`.
+        List<String> selfTest = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_fn2:",
+            "\tadd xsp, -4",
+            "\tld a, (_g_dir)",
+            "\tld (xsp+0), a",
+            "\tor a, a",
+            "\tjr Z, .Lexit",
+            "\tcpb (xsp+0), 2",
+            ".Lexit:",
+            "\tadd xsp, 4",
+            "\tret"
+        );
+        String stJoined = String.join("\n", AsmPatterns.forwardAvailableStackStores(selfTest));
+        require(stJoined.contains("cp a, 2"), "cpb after `or a, a` self-test must become `cp a, 2`:\n" + stJoined);
+    }
+
+    private static void testCallArgDeferredLoadsAndPartialFramePrivacy(Path dir) throws Exception {
+        String ir = """
+            @g_a = dso_local global i8 0, align 1
+            @g_b = dso_local global i8 0, align 1
+            @g_arr = dso_local global [8 x i8] zeroinitializer, align 1
+            @g_idx = dso_local global i8 0, align 1
+            declare dso_local void @sink2(i8 noundef zeroext, i8 noundef zeroext)
+            declare dso_local void @use_buf(ptr noundef)
+
+            define dso_local void @caller_with_alloca() {
+              %buf = alloca [4 x i8], align 1
+              %a = load i8, ptr @g_a, align 1
+              %b = load i8, ptr @g_b, align 1
+              call void @sink2(i8 noundef zeroext %a, i8 noundef zeroext %b)
+              %i = load i8, ptr @g_idx, align 1
+              %ix = sext i8 %i to i32
+              %p1 = getelementptr i8, ptr @g_arr, i32 %ix
+              %p2 = getelementptr i8, ptr %p1, i32 2
+              %v = load i8, ptr %p2, align 1
+              store i8 %v, ptr %buf, align 1
+              call void @use_buf(ptr noundef %buf)
+              ret void
+            }
+            """;
+        String asm = translate(dir, "call_defer_privacy", ir);
+        int fnStart = asm.indexOf("_caller_with_alloca:");
+        require(fnStart >= 0, "expected _caller_with_alloca:\n" + asm);
+        String fn = asm.substring(fnStart);
+        require(fn.contains("escaped: 4"), "escaping alloca must emit escaped prefix metadata:\n" + fn);
+        // Neither %a nor %b should spill to stack before calling _sink2; %ix and %p1 should stay regOnly/xhlOnly.
+        int sinkCall = fn.indexOf("call _sink2");
+        require(sinkCall > 0, "expected call _sink2:\n" + fn);
+        String beforeSink = fn.substring(0, sinkCall);
+        require(!beforeSink.contains("(xsp+"), "deferred call-arg loads + last-arg regOnly must not spill to stack:\n" + fn);
+        require(fn.contains("ld a, (xhl+2)"), "chained const-GEP must fold into (xhl+2) without spilling %p1:\n" + fn);
+        require(!fn.contains("xhl\n\tld a, (xhl+2)"), "must not spill xhl before (xhl+2):\n" + fn);
+
+        // Partial-frame privacy must keep stores to [0..escaped) alive while removing dead stores in [escaped..frame).
+        List<String> partial = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_partial:",
+            "\tadd xsp, -12\t; frame: 12 bytes, escaped: 4",
+            "\tld (xsp+0), a",
+            "\tld (xsp+8), a",
+            "\tlda xwa, xsp+0",
+            "\tpush xwa",
+            "\tcall _leaf",
+            "\tadd xsp, 4",
+            "\tadd xsp, 12",
+            "\tret",
+            "_leaf:",
+            "\tret"
+        );
+        String pOut = String.join("\n", AsmPatterns.eliminateDeadPrivateStackStores(partial));
+        require(pOut.contains("ld (xsp+0), a"), "store inside escaped prefix [0..4) must be preserved:\n" + pOut);
+        require(!pOut.contains("ld (xsp+8), a"), "dead store in private tail [4..12) must be removed:\n" + pOut);
+    }
+
+    private static void testIncDecDisplacementFoldAndInternalFastccAbi(Path dir) throws Exception {
+        // 1) inc/dec n, xhl followed by ldb/ldw/cpb/cpw or intervening non-xhl ops folds into (xhl+d)/(xhl-d).
+        List<String> asm = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_fn_inc_fold:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tinc 3, xhl",
+            "\tldb (xhl+0), 0",
+            "\tret",
+            "_fn_dec_word:",
+            AsmPatterns.WORD_RETURN_ABI,
+            "\tdec 2, xhl",
+            "\t; intervening op not touching xhl",
+            "\tld wa, 7",
+            "\tcpw (xhl+0), 0ffffh",
+            "\tld hl, wa",
+            "\tret",
+            "_fn_live_copy:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tinc 3, xhl",
+            "\tld xbc, xhl",
+            "\tld a, (xhl+0)",
+            "\tret"
+        );
+        String opt = String.join("\n", AsmPatterns.foldImmediateAddIntoDisplacement(asm));
+        require(opt.contains("ldb (xhl+3), 0") && !opt.contains("inc 3, xhl\n\tldb"),
+            "inc 3, xhl + ldb (xhl+0), 0 must fold into ldb (xhl+3), 0:\n" + opt);
+        require(opt.contains("cpw (xhl-2), 0ffffh") && !opt.contains("dec 2, xhl"),
+            "dec 2, xhl + ld wa, 7 + cpw (xhl+0), 0ffffh must fold under WORD_RETURN_ABI:\n" + opt);
+        require(opt.contains("inc 3, xhl\n\tld xbc, xhl"),
+            "inc 3, xhl copied to live xbc must NOT be folded:\n" + opt);
+
+        // 2) `internal fastcc void` and `internal fastcc zeroext i8` must receive function-abi tags.
+        String ir = """
+            @g = dso_local global [8 x i8] zeroinitializer, align 1
+            define internal fastcc void @sv_fn(i8 noundef zeroext %v) {
+              %p = getelementptr inbounds nuw i8, ptr @g, i32 4
+              store i8 %v, ptr %p, align 1
+              ret void
+            }
+            define internal fastcc zeroext i8 @sb_fn() {
+              %v = load i8, ptr @g, align 1
+              ret i8 %v
+            }
+            define dso_local void @entry() {
+              %v = call fastcc zeroext i8 @sb_fn()
+              call fastcc void @sv_fn(i8 noundef zeroext %v)
+              ret void
+            }
+            """;
+        String out = translate(dir, "internal_fastcc_abi", ir);
+        require(out.contains("_sv_fn:\n" + AsmPatterns.VOID_SCRATCH_ABI),
+            "internal fastcc void must get VOID_SCRATCH_ABI:\n" + out);
+        require(out.contains("_sb_fn:\n" + AsmPatterns.BYTE_RETURN_ABI),
+            "internal fastcc zeroext i8 must get BYTE_RETURN_ABI:\n" + out);
+    }
+
+    private static void testKnownExtzDeadLoadCopyIndirectAluAndShift16(Path dir) throws Exception {
+        // 1) Redundant extz when upper half is already known zero, plus `and wa, 0ffh` before call killing flags.
+        List<String> knownAsm = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_fn_known:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld xwa, 0",
+            "\tld a, l",
+            "\tlda xhl, _arr",
+            "\tld a, (xhl+wa)",
+            "\tand wa, 0ffh",
+            "\tpush wa",
+            "\tcall _flag_killer",
+            "\tinc 2, xsp",
+            "\tld wa, iz",
+            "\textz wa",
+            "\textz xwa",
+            "\tld xbc, xwa",
+            "\tld wa, de",
+            "\textz xwa",
+            "\tsub xwa, xbc",
+            "\tret",
+            "_flag_killer:",
+            "\tcp wa, 0",
+            "\tret"
+        );
+        String kOut = String.join("\n", AsmPatterns.eliminateKnownRegisterAssignments(knownAsm));
+        require(!kOut.contains("and wa, 0ffh"), "redundant and wa, 0ffh before flag-killing call must be removed:\n" + kOut);
+        require(kOut.indexOf("extz xwa") == kOut.lastIndexOf("extz xwa"),
+            "second redundant extz xwa must be removed:\n" + kOut);
+
+        // 2) foldDeadLoadRegisterCopy: ld a, (xhl+12) ; ld w, a ; ld a, (xhl+10) -> ld w, (xhl+12) ; ld a, (xhl+10)
+        List<String> loadCopyAsm = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_fn_lc:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld a, (xhl+12)",
+            "\tld w, a",
+            "\tld a, (xhl+10)",
+            "\tcp a, w",
+            "\tret"
+        );
+        String lcOut = String.join("\n", AsmPatterns.foldDeadLoadRegisterCopy(loadCopyAsm));
+        require(lcOut.contains("ld w, (xhl+12)") && !lcOut.contains("ld w, a"),
+            "dead load+copy must fold to direct ld w, (xhl+12):\n" + lcOut);
+
+        // 3) foldIndirectAluOperand: ld l, (xhl+0) ; ld a, (xsp+4) ; add a, l -> ld a, (xsp+4) ; add a, (xhl+0)
+        List<String> aluAsm = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_fn_alu:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld l, (xhl+0)",
+            "\tld a, (xsp+4)",
+            "\tadd a, l",
+            "\tret"
+        );
+        String aluOut = String.join("\n", AsmPatterns.foldIndirectAluOperand(aluAsm));
+        require(aluOut.contains("add a, (xhl+0)") && !aluOut.contains("ld l, (xhl+0)"),
+            "indirect load + alu must fold to add a, (xhl+0):\n" + aluOut);
+
+        // 4) Single-instruction shift up to 16 (shl i16 %x, 9 -> sla 9, wa).
+        String ir = """
+            define dso_local zeroext i16 @shl9(i8 noundef zeroext %0) {
+              %2 = zext i8 %0 to i16
+              %3 = shl nuw nsw i16 %2, 9
+              ret i16 %3
+            }
+            """;
+        String shOut = translate(dir, "shl9_single", ir);
+        require(shOut.contains("sla 9, wa") && !shOut.contains("sla 7, wa"),
+            "shl i16 by 9 must emit a single sla 9, wa:\n" + shOut);
+    }
+
+    private static void testHoistCompareFillLoopUminAndPhiBankUnits(Path dir) throws Exception {
+        // 1) Task 0: hoist cpb (xsp+N), imm across flag-neutral ld into cp a, imm, then fold to cpb (_g_a), 0.
+        List<String> hoistAsm = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_fn_hoist:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tadd xsp, -4",
+            "\tld a, (_g_a)",
+            "\tld (xsp+0), a",
+            "\tld a, (_g_b)",
+            "\tcpb (xsp+0), 0",
+            "\tjr Z, .Lexit",
+            "\tcp a, 0ffh",
+            "\tjr NZ, .Lexit",
+            "\tldb (_g_c), 1",
+            ".Lexit:",
+            "\tadd xsp, 4",
+            "\tret"
+        );
+        List<String> h1 = AsmPatterns.forwardAvailableStackStores(hoistAsm);
+        List<String> h2 = AsmPatterns.eliminateDeadPrivateStackStores(h1);
+        List<String> h3 = AsmPatterns.foldLoadIntoImmediateCompare(h2);
+        String hOut = String.join("\n", h3);
+        require(!hOut.contains("(xsp+0)"), "hoisted compare must eliminate stack slot (xsp+0):\n" + hOut);
+        require(hOut.contains("cpb (_g_a), 0"), "hoisted compare should fold to cpb (_g_a), 0:\n" + hOut);
+
+        // 2) Task 1: contiguous word fill loop strength-reduction (unrolled 4x for count >= 16).
+        List<String> fillAsm = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_fn_fill:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush xwa1",
+            "\tadd xsp, -4",
+            "\tld wa, 01234h",
+            "\tld (xsp+0), wa",
+            "\tld xwa1, 0",
+            ".Lloop:",
+            "\tld xwa, xwa1",
+            "\tsla 1, xwa",
+            "\tlda xhl, _buf",
+            "\tadd xhl, xwa",
+            "\tld wa, (xsp+0)",
+            "\tld (xhl+0), wa",
+            "\tinc 1, xwa1",
+            "\tcp xwa1, 20",
+            "\tjr NZ, .Lloop",
+            "\tadd xsp, 4",
+            "\tpop xwa1",
+            "\tret",
+            "_caller:",
+            "\tcall _fn_fill",
+            "\tret"
+        );
+        String fOut = String.join("\n", AsmPatterns.strengthReduceContiguousFillLoops(fillAsm));
+        require(fOut.contains("inc 8, xhl") && fOut.contains("cp xhl, _buf+40") && !fOut.contains("cp xwa1"),
+            "contiguous word fill loop must strength-reduce to 4x-unrolled pointer loop without xwa1:\n" + fOut);
+
+        // 3) Task 2: immediate llvm.umin, GEP mul without push xhl, and exts+cp->bit 7, a.
+        String ir = """
+            @grid = dso_local global [32 x [20 x i8]] zeroinitializer, align 1
+            declare i16 @llvm.umin.i16(i16, i16)
+
+            define dso_local zeroext i16 @umin_and_gep(i16 noundef zeroext %x, i32 noundef %row, i32 noundef %col) {
+              %clamped = call i16 @llvm.umin.i16(i16 %x, i16 255)
+              %p = getelementptr inbounds [32 x [20 x i8]], ptr @grid, i32 0, i32 %row, i32 %col
+              %b = load i8, ptr %p, align 1
+              %se = sext i8 %b to i16
+              %neg = icmp sle i16 %se, -1
+              br i1 %neg, label %hit, label %done
+            hit:
+              ret i16 0
+            done:
+              ret i16 %clamped
+            }
+            """;
+        String uOut = translate(dir, "umin_gep_exts", ir);
+        require(uOut.contains("cp wa, 0ffh") && !uOut.contains("ld hl, 0ffh"),
+            "llvm.umin with immediate must compare directly with immediate:\n" + uOut);
+        require(!uOut.contains("push xhl"), "global-base GEP mul-by-20 must not push xhl:\n" + uOut);
+        require(uOut.contains("bit 7, a"), "exts wa ; cp wa, -1 ; jr LE must fold to bit 7, a:\n" + uOut);
+
+        // 4) switch i8 must compare on 8-bit `a`, and Rule 2 must not drop `ld wa, 0` while `w` is live.
+        String swIr = """
+            declare zeroext i8 @menu()
+            define dso_local zeroext i16 @dispatch() {
+              %m = call zeroext i8 @menu()
+              switch i8 %m, label %def [
+                i8 0, label %c0
+                i8 1, label %c1
+                i8 2, label %c2
+              ]
+            c0:
+              ret i16 10
+            c1:
+              ret i16 20
+            c2:
+              ret i16 30
+            def:
+              ret i16 99
+            }
+            """;
+        String swOut = translate(dir, "switch_i8_byte_cmp", swIr);
+        require(swOut.contains("cp a, 1") && swOut.contains("cp a, 2") && !swOut.contains("cp wa, 1"),
+            "switch i8 must compare on 8-bit `a` (not `wa`):\n" + swOut);
+        List<String> rule2Live = List.of(
+            "_fn_r2:",
+            "\tld wa, 0",
+            "\tld a, (xsp+6)",
+            "\tcp wa, 0",
+            "\tjrl Z, .Lzero",
+            "\tcp wa, 1",
+            "\tjrl Z, .Lone",
+            "\tret",
+            ".Lzero:",
+            "\tld wa, 0",
+            "\tret",
+            ".Lone:",
+            "\tld wa, 1",
+            "\tret"
+        );
+        String r2Out = String.join("\n", Ir2Tlcs900.simplifyBoolBranchPatterns(rule2Live));
+        require(r2Out.contains("ld wa, 0") && r2Out.contains("cp wa, 0"),
+            "simplifyBoolBranchPatterns Rule 2 must not drop `ld wa, 0` when `w` is live on fallthrough:\n" + r2Out);
+
+        // 5) Direct 16-bit div/rem in xwa (no push xbc), multi-save frame compaction + non-leaf frame removal,
+        //    and scope-aware local label check in removeUnusedRegisterSaves.
+        String divIr = """
+            define dso_local zeroext i16 @divrem16(i16 noundef zeroext %a, i16 noundef zeroext %b) {
+              %q = udiv i16 %a, %b
+              %r = urem i16 %a, %b
+              %s = add i16 %q, %r
+              ret i16 %s
+            }
+            """;
+        String divOut = translate(dir, "divrem16_xwa", divIr);
+        require(divOut.contains("div xwa, hl") && divOut.contains("srl 16, xwa") && !divOut.contains("div xbc"),
+            "16-bit udiv/urem must use div xwa, hl + srl 16, xwa directly without xbc:\n" + divOut);
+
+        List<String> multiSaveCompact = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_caller:",
+            "\tpushw 20",
+            "\tcall _callee",
+            "\tadd xsp, 2",
+            "\tret",
+            "_callee:",
+            "\tpush bc",
+            "\tpush de",
+            "\tpush iy",
+            "\tdec 8, xsp",
+            "\tcpb (xsp+18), 20",
+            "\tjr Z, .Lsel_f_3",
+            "\tld a, 1",
+            "\tjr .Lsel_d_3",
+            ".Lsel_f_3:",
+            "\tld a, 2",
+            ".Lsel_d_3:",
+            "\tld (xsp+4), a",
+            "\tld b, a",
+            "\tld e, a",
+            "\tld a, (xsp+4)",
+            "\tld (_g_out), a",
+            "\tadd xsp, 8",
+            "\tpop iy",
+            "\tpop de",
+            "\tpop bc",
+            "\tret",
+            "_other:",
+            "\tjr Z, .Lsel_f_3",
+            ".Lsel_f_3:",
+            "\tjr .Lsel_d_3",
+            ".Lsel_d_3:",
+            "\tret"
+        );
+        List<String> ms1 = AsmPatterns.removeUnusedRegisterSaves(multiSaveCompact);
+        List<String> ms2 = AsmPatterns.compactPrivateLeafFrames(ms1);
+        String msOut = String.join("\n", ms2);
+        require(!msOut.contains("push iy") && !msOut.contains("pop iy"),
+            "removeUnusedRegisterSaves must ignore reused local .L labels in other functions:\n" + msOut);
+        require(msOut.contains("dec 2, xsp") && msOut.contains("ld (xsp+0), a") && msOut.contains("cpb (xsp+10), 20"),
+            "compactPrivateLeafFrames must handle >=2 saves and cpb (xsp+N), imm:\n" + msOut);
+
+        List<String> nonLeafEmpty = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_caller:",
+            "\tcall _seed",
+            "\tadd xsp, 2",
+            "\tret",
+            "_seed:",
+            "\tdec 4, xsp",
+            "\tpushw 100",
+            "\tcalr _wrap",
+            "\tinc 2, xsp",
+            "\tadd xsp, 4",
+            "\tret",
+            "_wrap:",
+            "\tjp _impl",
+            "_impl:",
+            "\tld wa, (xsp+4)",
+            "\tld hl, wa",
+            "\tret"
+        );
+        String nlOut = String.join("\n", AsmPatterns.compactPrivateLeafFrames(nonLeafEmpty));
+        require(!nlOut.contains("dec 4, xsp") && !nlOut.contains("add xsp, 4"),
+            "compactPrivateLeafFrames must remove unused frame in non-leaf caller of known/tail-jump callee:\n" + nlOut);
+
+        // 6) promoteShortByteTempToW with memory def/use (_input_update shape) and across
+        //    conditional branch to dead target (_oam_pool_free shape).
+        List<String> memTemp = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_input_like:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush bc",
+            "\tld a, (_g_pad)",
+            "\tld b, (06f82h)",
+            "\tld (_g_pad), b",
+            "\txor a, 0ffh",
+            "\tand a, b",
+            "\tld (_g_pad_pressed), a",
+            "\tpop bc",
+            "\tret"
+        );
+        List<String> memTempOut = AsmPatterns.removeUnusedRegisterSaves(AsmPatterns.promoteShortByteTempToW(memTemp));
+        String mtStr = String.join("\n", memTempOut);
+        require(!mtStr.contains("push bc") && !mtStr.contains("pop bc")
+                && mtStr.contains("ld w, (06f82h)") && mtStr.contains("ld (_g_pad), w") && mtStr.contains("and a, w"),
+            "promoteShortByteTempToW must promote memory-loaded/stored byte temp to w and drop push/pop bc:\n" + mtStr);
+
+        List<String> branchTemp = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_pool_like:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush bc",
+            "\tld a, (_g_n)",
+            "\tld b, a",
+            "\tcp a, 038h",
+            "\tjr NC, .Ldone",
+            "\tinc 1, a",
+            "\tld (_g_n), a",
+            "\tld a, b",
+            "\textz wa",
+            "\tld (_g_last), wa",
+            ".Ldone:",
+            "\tpop bc",
+            "\tret"
+        );
+        List<String> branchTempOut = AsmPatterns.removeUnusedRegisterSaves(AsmPatterns.promoteShortByteTempToW(branchTemp));
+        String btStr = String.join("\n", branchTempOut);
+        require(!btStr.contains("push bc") && !btStr.contains("pop bc")
+                && btStr.contains("ld w, a") && btStr.contains("ld a, w"),
+            "promoteShortByteTempToW must cross conditional branch when both R and w are dead at target:\n" + btStr);
+
+        // 7) removeUnusedRegisterSaves with calleePreservesBytes + escapedFrameBytes, and
+        //    multi-stage shrinkWrapDisjointPaths with call prefix + escaped frame + shared exit tail.
+        List<String> multiStage = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_caller:",
+            "\tpushw 1",
+            "\tcall _probe_caller",
+            "\tinc 2, xsp",
+            "\tor l, l",
+            "\tret",
+            "_probe_callee:",
+            "\tpush xbc",
+            "\tpush iz",
+            "\tld xhl, (xsp+12)",
+            "\tldb (xhl+0), 1",
+            "\tld iz, 0",
+            "\tcp wa, 0",
+            "\tpop iz",
+            "\tpop xbc",
+            "\tret",
+            "_probe_caller:",
+            AsmPatterns.BYTE_RETURN_ABI,
+            "\tpush xbc",
+            "\tpush xde",
+            "\tpush ix",
+            "\tpush iz",
+            "\tpush rwa1",
+            "\tpush xbc2",
+            "\tpush rde2",
+            "\tadd xsp, -16\t; frame: 16 bytes, escaped: 8",
+            "\tlda xwa, xsp+0",
+            "\tpush xwa",
+            "\tcalr _probe_callee",
+            "\tinc 4, xsp",
+            "\tld a, (xsp+0)",
+            "\tld ra1, a",
+            "\tor a, a",
+            "\tjr NZ, .Lstage1",
+            "\tldb (xsp+8), 0",
+            "\tjrl .Lexit",
+            ".Lstage1:",
+            "\tld a, (_g_vrow)",
+            "\tld re2, a",
+            "\tld a, (xsp+2)",
+            "\tld rc2, a",
+            "\tor a, a",
+            "\tjr NZ, .Lstage2",
+            "\tldb (xsp+8), 0",
+            "\tjrl .Lexit",
+            ".Lstage2:",
+            "\tlda xhl, xsp+0",
+            "\tld xbc, 0",
+            "\tld xde, 0",
+            "\tld ix, 0",
+            "\tld a, ra1",
+            "\tadd a, rc2",
+            "\tadd a, re2",
+            "\tadd a, (xhl+0)",
+            "\tld (xsp+8), a",
+            ".Lexit:",
+            "\tld l, (xsp+8)",
+            "\tadd xsp, 16",
+            "\tpop rde2",
+            "\tpop xbc2",
+            "\tpop rwa1",
+            "\tpop iz",
+            "\tpop ix",
+            "\tpop xde",
+            "\tpop xbc",
+            "\tret"
+        );
+        List<String> msOpt1 = AsmPatterns.removeUnusedRegisterSaves(multiStage);
+        String msOpt1Str = String.join("\n", msOpt1);
+        require(!msOpt1Str.contains("push iz\n\tpush rwa1"),
+            "removeUnusedRegisterSaves must drop dead save iz across preserving callee with escaped local frame:\n" + msOpt1Str);
+        List<String> msOpt2 = AsmOptimizer.shrinkWrapDisjointPaths(msOpt1);
+        String msOpt2Str = String.join("\n", msOpt2);
+        String pcFn = msOpt2Str.substring(msOpt2Str.indexOf("_probe_caller:"));
+        require(pcFn.contains("_probe_caller:\n; function-abi: return=i8 clobbers=xwa,xhl\n\tpush rwa1\n\tadd xsp, -16")
+                && pcFn.contains(".Lstage1:\n\tpush rbc2\n\tpush rde2")
+                && pcFn.contains(".Lstage2:\n\tpush xbc\n\tpush xde\n\tpush ix")
+                && pcFn.contains("lda xhl, xsp+14")
+                && pcFn.contains(".Lsw_ep1_") && pcFn.contains(".Lsw_ep0_"),
+            "shrinkWrapDisjointPaths must cascade 3 save tiers with escaped-frame lda rebasing and shared pop-chain epilogue:\n" + pcFn);
+
+        // 8) Memoized callee summaries: preserve / clobber / nested / recursive, and invalidation after edits.
+        var sumMod = new ArrayList<>(List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_leaf_pres:", "\tpush bc", "\tld b, 1", "\tpop bc", "\tret",
+            "_leaf_clob:", "\tld b, 1", "\tret",
+            "_nested:", "\tcall _leaf_clob", "\tret",
+            "_rec:", "\tcall _rec", "\tret",
+            "_wrap:", "\tjp _leaf_pres"));
+        Set<String> bcLanes = AsmPatterns.registerBytes("bc"), deLanes = AsmPatterns.registerBytes("de");
+        Set<String> xbcLanes = AsmOptimizerQAllocation.lanes("xbc");
+        for (boolean packed : new boolean[]{false, true}) {
+            java.util.function.BiPredicate<String, Set<String>> pres = (fn, lanes) -> packed
+                ? AsmOptimizerBytePacking.preserves(sumMod, fn, lanes, new HashSet<>())
+                : AsmPatterns.calleePreservesBytes(sumMod, fn, lanes, new HashSet<>());
+            Set<String> bc = packed ? xbcLanes : bcLanes;
+            require(pres.test("_leaf_pres", bc), "callee saving/restoring bc preserves it (packed=" + packed + ")");
+            require(pres.test("_leaf_pres", deLanes), "callee never touching de preserves it (packed=" + packed + ")");
+            require(!pres.test("_leaf_clob", bc), "callee overwriting b clobbers bc (packed=" + packed + ")");
+            require(!pres.test("_nested", bc), "nested clobber propagates to caller (packed=" + packed + ")");
+            require(!pres.test("_rec", bc), "recursive callee is conservative (packed=" + packed + ")");
+            require(!pres.test("_missing", bc), "unknown callee is conservative (packed=" + packed + ")");
+        }
+        require(AsmPatterns.calleePreservesBytes(sumMod, "_wrap", bcLanes, new HashSet<>()),
+            "single-jp trampoline forwards to its target summary");
+        sumMod.set(sumMod.indexOf("\tpop bc"), "\tpop de");
+        require(!AsmPatterns.calleePreservesBytes(sumMod, "_leaf_pres", bcLanes, new HashSet<>())
+                && !AsmOptimizerBytePacking.preserves(sumMod, "_leaf_pres", xbcLanes, new HashSet<>()),
+            "editing a callee invalidates memoized summaries (unmirrored restore)");
+        sumMod.set(sumMod.indexOf("\tpop de"), "\tpop bc");
+        require(AsmPatterns.calleePreservesBytes(sumMod, "_leaf_pres", bcLanes, new HashSet<>()),
+            "restoring the callee re-validates the summary");
+    }
+
     public static void main(String[] args) throws Exception {
         Path dir = Files.createTempDirectory("ir-xenon-fixes-");
         testSelectPtr(dir);
@@ -807,6 +1409,11 @@ public final class Ir2Tlcs900XenonFixesTest {
         testByteAluPreservesXhlAndPromotesSpillToW(dir);
         testSetSpritePositionShape(dir);
         testDisjointPathShrinkWrapping(dir);
+        testForwardAvailableStackStoreToCompare();
+        testCallArgDeferredLoadsAndPartialFramePrivacy(dir);
+        testIncDecDisplacementFoldAndInternalFastccAbi(dir);
+        testKnownExtzDeadLoadCopyIndirectAluAndShift16(dir);
+        testHoistCompareFillLoopUminAndPhiBankUnits(dir);
         System.out.println("Ir2Tlcs900XenonFixesTest: PASS (" + checks + " checks)");
     }
 }

@@ -6,13 +6,17 @@ import java.util.regex.*;
  * A relocated byte home's old save is removed only with stack/flag proofs. */
 final class AsmOptimizerBytePacking {
     private AsmOptimizerBytePacking() {}
-    private static String core(String raw) { return raw.split(";", 2)[0].strip().toLowerCase(Locale.ROOT); }
+    private static String core(String raw) { return AsmPatterns.coreLower(raw); }
     private static Pattern token(String name) {
         return Pattern.compile("(?<![\\w.$])" + Pattern.quote(name) + "(?![\\w.$])", Pattern.CASE_INSENSITIVE);
     }
     record Context(List<Integer> positions, List<AsmPatterns.Instruction> code,
-            int saves, int body, int end, int frame, Map<Integer,Integer> depths) {}
+            int saves, int body, int end, int frame, int privateStart, Map<Integer,Integer> depths) {}
     static Context context(List<String> lines, int start, int end) {
+        Context c = contextWithPrivateStart(lines, start, end);
+        return (c != null && c.privateStart() == 0) ? c : null;
+    }
+    static Context contextWithPrivateStart(List<String> lines, int start, int end) {
         var positions=new ArrayList<Integer>();var code=new ArrayList<AsmPatterns.Instruction>();
         for(int i=start+1;i<end;i++) if(!core(lines.get(i)).isEmpty()) {
             positions.add(i);code.add(AsmPatterns.parse(lines.get(i)));
@@ -28,111 +32,69 @@ final class AsmOptimizerBytePacking {
         if(!allocation.op().equals("add")||!allocation.left().equals("xsp")
                 ||!allocation.right().matches("-\\d+"))return null;
         int frame=Integer.parseInt(allocation.right().substring(1));
-        if(!code.get(release).equals(new AsmPatterns.Instruction("add","xsp",Integer.toString(frame)))
-                ||!AsmPatterns.frameAddressUnescaped(lines,start))return null;
+        if(!code.get(release).equals(new AsmPatterns.Instruction("add","xsp",Integer.toString(frame))))return null;
         var depths=AsmPatterns.saveRemovalStackDepths(code,saves+1,release);
         if(depths==null||depths.size()!=release-saves-1)return null;
+        int privateStart=AsmPatterns.escapedFrameBytes(lines,start,code,positions,saves,release,frame,depths);
+        if(privateStart<0)return null;
         int saved=0;for(int k=0;k<saves;k++)saved+=AsmPatterns.registerBytes(code.get(k).left()).size();
         for(int k=saves+1;k<release;k++) {
-            Matcher refs=Pattern.compile("\\(xsp\\+(\\d+)\\)").matcher(core(lines.get(positions.get(k))));
+            Matcher refs=XSP_REF.matcher(core(lines.get(positions.get(k))));
             while(refs.find()) {
                 int offset=Integer.parseInt(refs.group(1))-depths.get(k);
-                int width=Math.max(AsmPatterns.registerBytes(code.get(k).left()).size(),AsmPatterns.registerBytes(code.get(k).right()).size());
+                int width=AsmPatterns.stackAccessWidth(code.get(k));
                 if(width==0||offset<frame+saved+4&&offset+width>frame)return null;
             }
         }
-        return new Context(positions,code,saves,saves+1,release,frame,depths);
+        return new Context(positions,code,saves,saves+1,release,frame,privateStart,depths);
     }
+    private static final Pattern NAME_TOKEN=Pattern.compile("(?<![\\w.$])[a-z][a-z0-9]*(?![\\w.$])");
+    private static final Pattern ADDB_SUBB_IMM=Pattern.compile("(?:addb|subb) \\([^)]*\\), (?:[0-9]+|0[0-9a-f]+h)");
+    private static final Pattern JUMP_OPS=Pattern.compile("jr|jrl|jp");
+    private static final Pattern GLOBAL_LABEL=Pattern.compile("_[\\w.$]+:");
+    private static final Pattern XSP_REF=Pattern.compile("\\(xsp\\+(\\d+)\\)");
     /** A byte is never accessed as an alias or implicit wide operand. Calls are
      * checked separately; conditional C is a condition, not a register use. */
     private static boolean byteHome(List<String> lines,Context c,String pair,String used) {
         var bytes=AsmOptimizerQAllocation.lanes("x"+pair);boolean found=false;
+        Pattern usedToken=token(used);Set<String> usedBytes=AsmPatterns.registerBytes(used);
         for(int k=c.body();k<c.end();k++) {
             var n=c.code().get(k);String raw=core(lines.get(c.positions().get(k)));
             if(n.op().endsWith(":"))continue;
-            if(n.op().matches("jr|jrl|jp"))continue;
+            if(JUMP_OPS.matcher(n.op()).matches())continue;
             if(n.op().equals("call")) {
                 if(!preserves(lines,n.left(),bytes,new HashSet<>()))return false;
                 continue;
             }
             if(!AsmPatterns.dataflowInstruction(n,raw)
-                    &&!raw.matches("(?:addb|subb) \\([^)]*\\), (?:[0-9]+|0[0-9a-f]+h)"))return false;
+                    &&!ADDB_SUBB_IMM.matcher(raw).matches())return false;
             var touched=new HashSet<>(AsmPatterns.operandBytes(raw));
-            Matcher names=Pattern.compile("(?<![\\w.$])[a-z][a-z0-9]*(?![\\w.$])").matcher(raw);
+            Matcher names=NAME_TOKEN.matcher(raw);
             while(names.find())touched.addAll(AsmOptimizerQAllocation.lanes(names.group()));
             touched.retainAll(bytes);
             if(touched.isEmpty())continue;
-            String withoutByte=token(used).matcher(raw).replaceAll("");
+            String withoutByte=usedToken.matcher(raw).replaceAll("");
             if(!Collections.disjoint(AsmPatterns.operandBytes(withoutByte),bytes))return false;
-            if(!touched.equals(AsmPatterns.registerBytes(used))||n.op().matches("mul|muls|div|divs")
-                    ||n.left().contains("(")&&token(used).matcher(n.left()).find()
-                    ||n.right().contains("(")&&token(used).matcher(n.right()).find())return false;
+            if(!touched.equals(usedBytes)||n.op().matches("mul|muls|div|divs")
+                    ||n.left().contains("(")&&usedToken.matcher(n.left()).find()
+                    ||n.right().contains("(")&&usedToken.matcher(n.right()).find())return false;
             found=true;
         }
         return found;
     }
-    /** Recognize actual mirrored callee saves, not an ABI comment alone. */
+    /** Recognize actual mirrored callee saves, not an ABI comment alone.
+     *  Backed by memoized per-callee summaries; `visiting` is accepted for compatibility. */
     static boolean preserves(List<String> lines,String target,Set<String> bytes,Set<String> visiting) {
-        if(!target.matches("_[\\w.$]+")||!visiting.add(target)||visiting.size()>32)return false;
-        int start=-1,end=lines.size();
-        for(int i=0;i<lines.size();i++) {
-            if(core(lines.get(i)).equals(target+":")){if(start>=0)return false;start=i;}
-            else if(start>=0&&(core(lines.get(i)).matches("_[\\w.$]+:")||core(lines.get(i)).equals("end"))){end=i;break;}
-        }
-        if(start<0)return false;
-        var p=new ArrayList<Integer>();var code=new ArrayList<AsmPatterns.Instruction>();
-        for(int i=start+1;i<end;i++)if(!core(lines.get(i)).isEmpty()){p.add(i);code.add(AsmPatterns.parse(lines.get(i)));}
-        int last=code.size()-1,saves=0;
-        if(last<0||!code.get(last).op().equals("ret"))return false;
-        while(saves<last&&code.get(saves).op().equals("push")
-                &&!AsmOptimizerQAllocation.lanes(code.get(saves).left()).isEmpty())saves++;
-        if(last-saves<saves)return false;
-        var saved=new HashSet<String>();int saveSize=0;
-        for(int k=0;k<saves;k++) {
-            if(!code.get(last-1-k).equals(new AsmPatterns.Instruction("pop",code.get(k).left(),"")))return false;
-            var lanes=AsmOptimizerQAllocation.lanes(code.get(k).left());saved.addAll(lanes);saveSize+=lanes.size();
-        }
-        var depths=AsmPatterns.saveRemovalStackDepths(code,saves,last-saves);
-        if(depths==null)return false;
-        var unprotected=new HashSet<>(bytes);unprotected.removeAll(saved);
-        for(int k=saves;k<last-saves;k++) {
-            String raw=core(lines.get(p.get(k)));var n=code.get(k);
-            if(n.op().endsWith(":"))continue;
-            if(n.op().equals("call")) {
-                if(!unprotected.isEmpty()&&!preserves(lines,n.left(),unprotected,visiting))return false;
-                // Even protected registers need a known, balanced generated callee.
-                if(unprotected.isEmpty()&&!preserves(lines,n.left(),Set.of(),visiting))return false;
-                continue;
-            }
-            if(n.op().matches("jr|jrl|jp"))continue;
-            // Q aliases are understood here only; do not relax other analyses.
-            if(!AsmPatterns.dataflowInstruction(n,raw.replaceAll("\\bq(wa|bc|de|hl)\\b","x$1")))return false;
-            if(raw.contains("xsp")&&!raw.matches("(?:add|sub) xsp, -?\\d+")
-                    &&!raw.matches("(?:inc|dec) [1-8], xsp")) {
-                if(n.op().equals("lda")||raw.replaceAll("\\(xsp\\+\\d+\\)","").contains("xsp"))return false;
-                Matcher refs=Pattern.compile("\\(xsp\\+(\\d+)\\)").matcher(raw);
-                while(refs.find()) {
-                    Integer depth=depths.get(k);if(depth==null)return false;
-                    int at=Integer.parseInt(refs.group(1))-depth;
-                    int width=Math.max(AsmOptimizerQAllocation.lanes(n.left()).size(),AsmOptimizerQAllocation.lanes(n.right()).size());
-                    if(width==0||at<saveSize+4&&at+width>0)return false;
-                }
-            }
-            var touched=new HashSet<>(AsmPatterns.operandBytes(raw));
-            Matcher names=Pattern.compile("(?<![\\w.$])[a-z][a-z0-9]*(?![\\w.$])").matcher(raw);
-            while(names.find())touched.addAll(AsmOptimizerQAllocation.lanes(names.group()));
-            if(!Collections.disjoint(touched,unprotected))return false;
-        }
-        visiting.remove(target);return true;
+        return AsmOptimizerCalleeSummaries.of(lines).preservesPacked(target,bytes);
     }
     static List<String> run(List<String> lines) {
         var out=new ArrayList<>(lines);
         if(!lines.contains(AsmPatterns.BANK_ZERO_ABI)
                 ||!Boolean.parseBoolean(System.getProperty("ngpc.byteHomePacking","true")))return out;
         for(int start=out.size()-1;start>=0;start--) {
-            if(!core(out.get(start)).matches("_[\\w.$]+:"))continue;
+            if(!AsmPatterns.isGlobalLabelRaw(out.get(start)))continue;
             int end=start+1;
-            while(end<out.size()&&!core(out.get(end)).matches("_[\\w.$]+:")
+            while(end<out.size()&&!AsmPatterns.isGlobalLabelRaw(out.get(end))
                     &&!core(out.get(end)).equals("end")&&!out.get(end).startsWith(AsmOptimizer.PROTECTED_END))end++;
             if(out.subList(Math.max(0,start-2),end).stream().anyMatch(s->s.startsWith(AsmOptimizer.PROTECTED_BEGIN)))continue;
             Context c=context(out,start,end);if(c==null)continue;
@@ -212,9 +174,10 @@ final class AsmOptimizerBytePacking {
                     &&!AsmPatterns.flagsDeadAlongSuccessors(out,at)
                     &&!AsmPatterns.saveFlagsKilledBeforeRead(out,at+1,new HashSet<>()))return false;
             if(n.op().endsWith(":")) {
-                Pattern ref=token(n.op().replaceFirst(":$",""));
+                String label=n.op().replaceFirst(":$","");
+                Pattern ref=token(label);
                 long local=c.positions().stream().filter(p->ref.matcher(core(out.get(p))).find()).count();
-                long total=out.stream().filter(s->ref.matcher(core(s)).find()).count();
+                long total=AsmOptimizerCalleeSummaries.of(out).tokenLineCount(label.toLowerCase(Locale.ROOT));
                 if(local!=total)return false;
             }
         }

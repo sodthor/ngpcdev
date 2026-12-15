@@ -219,6 +219,7 @@ public class AsmOptimizer {
             new Pass("forwardStackStoresToFreeRegisters[after-compares]", AsmPatterns::forwardStackStoresToFreeRegisters, true, true),
             new Pass("hoistCommonBranchAddress", AsmOptimizerAddressReuse::hoistCommonBranchAddress, true),
             new Pass("foldLoadIntoImmediateCompare", AsmPatterns::foldLoadIntoImmediateCompare, true),
+            new Pass("forwardAvailableStackStores", AsmPatterns::forwardAvailableStackStores, true),
             new Pass("foldInPlaceCounterIncrements", AsmPatterns::foldInPlaceCounterIncrements, true),
             new Pass("strengthReduceStridedZeroLoops", AsmPatterns::strengthReduceStridedZeroLoops, true),
             new Pass("foldAdjacentStackReloads", AsmPatterns::foldAdjacentStackReloads, true, true),
@@ -231,14 +232,22 @@ public class AsmOptimizer {
             new Pass("eliminateRepeatedRegisterCopies", AsmPatterns::eliminateRepeatedRegisterCopies, true, true),
             new Pass("promotePrivateByteSpillsToW", AsmPatterns::promotePrivateByteSpillsToW, true),
             new Pass("eliminateDeadPrivateStackStores", AsmPatterns::eliminateDeadPrivateStackStores, true),
+            new Pass("foldLoadIntoImmediateCompare[late]", AsmPatterns::foldLoadIntoImmediateCompare, true),
             new Pass("compactPrivateLeafFrames[late]", AsmPatterns::compactPrivateLeafFrames, true),
             new Pass("foldImmediateAddIntoDisplacement", AsmPatterns::foldImmediateAddIntoDisplacement, true),
+            new Pass("foldSingleUseSymbolOffsets[late]", AsmPatterns::foldSingleUseSymbolOffsets, true),
             new Pass("eliminateDeadZeroExtensions[late]", AsmPatterns::eliminateDeadZeroExtensions, true),
             new Pass("narrowLocalRegisterSaves", AsmPatterns::narrowLocalRegisterSaves, true, true),
             new Pass("forwardAvailablePointerCopy[late]", AsmPatterns::forwardAvailablePointerCopy, true),
             new Pass("promoteShortByteTempToW", AsmPatterns::promoteShortByteTempToW, true),
+            new Pass("foldDeadLoadRegisterCopy", AsmPatterns::foldDeadLoadRegisterCopy, true),
+            new Pass("foldIndirectAluOperand", AsmPatterns::foldIndirectAluOperand, true),
+            new Pass("foldSignedByteExtendCompare", AsmPatterns::foldSignedByteExtendCompare, true),
+            new Pass("eliminateKnownRegisterAssignments[late]", AsmPatterns::eliminateKnownRegisterAssignments, true),
+            new Pass("strengthReduceContiguousFillLoops", AsmPatterns::strengthReduceContiguousFillLoops, true),
             new Pass("eliminateDeadRegisterCopies[final]", AsmPatterns::eliminateDeadRegisterCopies, true),
             new Pass("removeUnusedRegisterSaves[late]", AsmPatterns::removeUnusedRegisterSaves, true),
+            new Pass("compactPrivateLeafFrames[final]", AsmPatterns::compactPrivateLeafFrames, true),
             new Pass("shrinkWrapEarlyExits", AsmOptimizer::shrinkWrapEarlyExits, true),
             new Pass("shrinkWrapDisjointPaths", AsmOptimizer::shrinkWrapDisjointPaths, true),
             new Pass("selectTier2Instructions", AsmPatterns::selectTier2Instructions, true),
@@ -1733,7 +1742,8 @@ public class AsmOptimizer {
             // shift (carry = different bit position). Only merge if flags are dead after the
             // last run instruction (i.e., no consumer of the post-shift flags).
             int lastRunLine = runIdx.get(runIdx.size() - 1);
-            if (!flagsAreDeadAfterLine(out, lastRunLine, pLabel)) { i++; continue; }
+            if (!flagsAreDeadAfterLine(out, lastRunLine, pLabel)
+                    && !AsmPatterns.flagsDeadAlongSuccessors(lines, lastRunLine)) { i++; continue; }
 
             // Decompose total into <=16-count instructions. TLCS-900 SLA/SRL/SRA
             // take a 4-bit immediate count encoded as 1..15 and 0 => 16, so a SINGLE
@@ -2612,6 +2622,7 @@ public class AsmOptimizer {
         if (!lines.contains(AsmPatterns.BANK_ZERO_ABI)) return out;
         String allText = String.join("\n", out);
         Pattern slotRef = Pattern.compile("\\((xsp)\\+(\\d+)\\)", Pattern.CASE_INSENSITIVE);
+        Pattern ldaXspRef = Pattern.compile("\\b(xsp)(?:\\+(\\d+))?\\b", Pattern.CASE_INSENSITIVE);
         Pattern identTok = Pattern.compile("(?<![\\w.$])[a-z][a-z0-9]*(?![\\w.$])");
 
         for (int start = out.size() - 1; start >= 0; start--) {
@@ -2622,7 +2633,6 @@ public class AsmOptimizer {
                     && !out.get(end).split(";", 2)[0].strip().equalsIgnoreCase("end")) end++;
             if (out.subList(Math.max(0, start - 3), end).stream()
                     .anyMatch(s -> s.startsWith(PROTECTED_BEGIN) || s.startsWith(PROTECTED_END))) continue;
-            if (!AsmPatterns.frameAddressUnescaped(out, start)) continue;
 
             var pos = new ArrayList<Integer>();
             var code = new ArrayList<AsmPatterns.Instruction>();
@@ -2633,7 +2643,6 @@ public class AsmOptimizer {
             }
             int saves = 0, origSavedBytes = 0;
             var origSaveRegs = new ArrayList<String>();
-            var allSavedLanes = new HashSet<String>();
             boolean savesOk = true;
             while (saves < code.size() && code.get(saves).op().equals("push")) {
                 String r = code.get(saves).left();
@@ -2641,7 +2650,6 @@ public class AsmOptimizer {
                 if (lb.size() < 2) break;
                 if (r.matches("x?(?:wa|hl)")) { savesOk = false; break; }
                 origSaveRegs.add(r);
-                allSavedLanes.addAll(lb);
                 origSavedBytes += lb.size();
                 saves++;
             }
@@ -2676,16 +2684,6 @@ public class AsmOptimizer {
                 body++;
             }
 
-            // Collect labels immediately before epilogueEnd as shared exit labels.
-            int exitStart = epilogueEnd;
-            var exitLabels = new HashSet<String>();
-            while (exitStart > body && code.get(exitStart - 1).op().endsWith(":")) {
-                String lbl = code.get(exitStart - 1).op();
-                exitLabels.add(lbl.substring(0, lbl.length() - 1));
-                exitStart--;
-            }
-            if (exitStart <= body + 2) continue;
-
             // Validate bank stability, unique labels, no mid-ret, no indirect jumps.
             var labelPos = new HashMap<String, Integer>();
             boolean valid = true;
@@ -2704,20 +2702,44 @@ public class AsmOptimizer {
             var depths = AsmPatterns.saveRemovalStackDepths(code, body, epilogueEnd);
             if (depths == null || depths.size() != epilogueEnd - body) continue;
 
-            // Find the first conditional branch after a straight-line entry prefix.
-            int branchIdx = -1;
-            for (int k = body; k < exitStart; k++) {
-                var n = code.get(k);
-                if (n.op().endsWith(":")) { branchIdx = -1; break; }
-                if (n.op().matches("call|calr|pushw?|pop|djnz") || n.left().equals("xsp") || n.right().equals("xsp")) {
-                    branchIdx = -1; break;
-                }
-                if (n.op().matches("jr|jrl|jp")) {
-                    if (n.right().isEmpty() || n.left().startsWith("(")) { branchIdx = -1; break; }
-                    branchIdx = k;
-                    break;
+            int escaped = frame > 0
+                ? AsmPatterns.escapedFrameBytes(out, start, code, pos, saves, epilogueEnd, frame, depths)
+                : (AsmPatterns.frameAddressUnescaped(out, start) ? 0 : -1);
+            if (escaped < 0) continue;
+
+            // Collect shared exit labels immediately before epilogueEnd, allowing a 0..2-instruction
+            // pure straight-line shared exit tail (e.g. `ld l, (xsp+12)` or `ld l, re2`).
+            int exitTailStart = epilogueEnd;
+            for (int tailLen = 0; tailLen <= 2; tailLen++) {
+                int cand = epilogueEnd - tailLen;
+                if (cand - 1 < body) break;
+                if (code.get(cand - 1).op().endsWith(":")) {
+                    boolean tailOk = true;
+                    for (int k = cand; k < epilogueEnd; k++) {
+                        var tn = code.get(k);
+                        String tCore = out.get(pos.get(k)).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+                        if (tn.op().endsWith(":")
+                                || tn.op().matches("jr|jrl|jp|djnz|call|calr|ret|reti|retd|pushw?|pop")
+                                || tn.left().equals("xsp") || tn.right().equals("xsp")
+                                || !AsmPatterns.dataflowInstruction(AsmPatterns.memoryImmediateEffect(tn), tCore)
+                                || depths.get(k) != 0) {
+                            tailOk = false; break;
+                        }
+                    }
+                    if (tailOk) { exitTailStart = cand; break; }
                 }
             }
+            int exitStart = exitTailStart;
+            var exitLabels = new HashSet<String>();
+            while (exitStart > body && code.get(exitStart - 1).op().endsWith(":")) {
+                String lbl = code.get(exitStart - 1).op();
+                exitLabels.add(lbl.substring(0, lbl.length() - 1));
+                exitStart--;
+            }
+            if (exitStart <= body + 2) continue;
+
+            // Find the first conditional branch after a straight-line entry prefix (stack-balanced at branch).
+            int branchIdx = findShrinkWrapBranch(code, depths, body, exitStart, false);
             if (branchIdx < body || branchIdx + 1 >= exitStart) continue;
 
             String takenLabel = code.get(branchIdx).right();
@@ -2727,51 +2749,19 @@ public class AsmOptimizer {
 
             // Build CFG reachability from fallIdx and takenIdx, stopping at exitStart.
             Set<Integer> reachA = new LinkedHashSet<>(), reachB = new LinkedHashSet<>();
-            boolean cfgOk = true;
-            for (int side = 0; side < 2 && cfgOk; side++) {
-                int seed = side == 0 ? fallIdx : takenIdx;
-                Set<Integer> reach = side == 0 ? reachA : reachB;
-                var q = new ArrayDeque<Integer>();
-                if (seed < exitStart) { reach.add(seed); q.add(seed); }
-                while (!q.isEmpty()) {
-                    int cur = q.removeFirst();
-                    var n = code.get(cur);
-                    if (n.op().endsWith(":")) {
-                        if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
-                        continue;
-                    }
-                    if (n.op().matches("jr|jrl|jp|djnz")) {
-                        String tgt = n.right().isEmpty() ? n.left() : n.right();
-                        Integer tIdx = labelPos.get(tgt);
-                        if (tIdx == null || tgt.startsWith("(")) { cfgOk = false; break; }
-                        if (tIdx < exitStart && reach.add(tIdx)) q.add(tIdx);
-                        if (tIdx >= exitStart && depths.get(cur) != 0) { cfgOk = false; break; }
-                        boolean conditional = !n.right().isEmpty() || n.op().equals("djnz");
-                        if (conditional) {
-                            if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
-                            else if (cur + 1 >= exitStart && depths.get(cur) != 0) { cfgOk = false; break; }
-                        }
-                        continue;
-                    }
-                    if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
-                    else if (cur + 1 >= exitStart && depths.get(cur) != 0) { cfgOk = false; break; }
-                }
-            }
-            if (!cfgOk) continue;
+            if (!buildDisjointReach(code, labelPos, depths, fallIdx, takenIdx, exitStart, branchIdx, reachA, reachB)) continue;
 
-            // Paths A and B must be strictly disjoint and never jump back into the entry prefix.
-            if (!Collections.disjoint(reachA, reachB)) continue;
-            boolean reentersPrefix = false;
-            for (int idx : reachA) if (idx <= branchIdx) { reentersPrefix = true; break; }
-            for (int idx : reachB) if (idx <= branchIdx) { reentersPrefix = true; break; }
-            if (reentersPrefix) continue;
-
-            // Compute saved registers used by prefix, Path A, and Path B.
+            var calleeClobberCache = new HashMap<String, Set<String>>();
             var prefixSet = new LinkedHashSet<Integer>();
             for (int k = body; k <= branchIdx; k++) prefixSet.add(k);
-            Set<String> lanesPrefix = collectUsedLanes(out, pos, code, prefixSet, allSavedLanes, identTok);
-            Set<String> lanesA = collectUsedLanes(out, pos, code, reachA, allSavedLanes, identTok);
-            Set<String> lanesB = collectUsedLanes(out, pos, code, reachB, allSavedLanes, identTok);
+            var exitTailSet = new LinkedHashSet<Integer>();
+            for (int k = exitTailStart; k < epilogueEnd; k++) exitTailSet.add(k);
+            Set<String> lanesPrefix = collectUsedLanes(lines, out, pos, code, prefixSet, origSaveRegs, identTok, calleeClobberCache);
+            Set<String> lanesExitTail = collectUsedLanes(lines, out, pos, code, exitTailSet, origSaveRegs, identTok, calleeClobberCache);
+            Set<String> lanesCommon = new HashSet<>(lanesPrefix);
+            lanesCommon.addAll(lanesExitTail);
+            Set<String> lanesA = collectUsedLanes(lines, out, pos, code, reachA, origSaveRegs, identTok, calleeClobberCache);
+            Set<String> lanesB = collectUsedLanes(lines, out, pos, code, reachB, origSaveRegs, identTok, calleeClobberCache);
 
             var commonSaves = new ArrayList<String>();
             var savesA = new ArrayList<String>();
@@ -2779,7 +2769,7 @@ public class AsmOptimizer {
             int commonBytes = 0, bytesA = 0, bytesB = 0;
             for (String r : origSaveRegs) {
                 Set<String> rl = AsmPatterns.registerBytes(r);
-                if (!Collections.disjoint(rl, lanesPrefix)) {
+                if (!Collections.disjoint(rl, lanesCommon)) {
                     commonSaves.add(r); commonBytes += rl.size();
                 } else {
                     if (!Collections.disjoint(rl, lanesA)) { savesA.add(r); bytesA += rl.size(); }
@@ -2790,7 +2780,192 @@ public class AsmOptimizer {
             int minDrop = Math.max(nonCommon - savesA.size(), nonCommon - savesB.size());
             if (minDrop < 2) continue;
 
-            // Validate every (xsp+off) reference in prefix / reachA / reachB before mutating.
+            int lastBody = exitStart - 1;
+            var lastInsn = code.get(lastBody);
+            boolean fallsThrough = !(lastInsn.op().matches("jr|jrl|jp") && lastInsn.right().isEmpty());
+            boolean bFallsThrough = fallsThrough && reachB.contains(lastBody);
+
+            // Check whether takenIdx has any predecessor other than branchIdx (needs trampoline if so).
+            boolean takenHasOtherPred = takenIdx < exitStart
+                && hasOtherPredecessor(code, body, exitStart, branchIdx, takenIdx, takenLabel, reachA, reachB);
+
+            // Try multi-stage early-exit guard chain when Path A is a zero-extra-save early exit
+            // and Path B is a single-entry continuation ending at the inline epilogue.
+            if (savesA.isEmpty() && savesB.size() >= 2 && bFallsThrough && takenIdx < exitStart && !takenHasOtherPred) {
+                record Stage(int entryIdx, int branchIdx, Set<Integer> prefix, Set<Integer> exitReach,
+                             List<String> pushRegs, int cumBytes) {}
+                var stages = new ArrayList<Stage>();
+                stages.add(new Stage(-1, branchIdx, prefixSet, reachA, commonSaves, 0));
+                int curStart = takenIdx;
+                var curRem = new ArrayList<>(savesB);
+                int curCum = 0;
+                Set<Integer> curRegion = reachB;
+                while (stages.size() < 4 && curRem.size() >= 2) {
+                    int br = findShrinkWrapBranch(code, depths, curStart, exitStart, true);
+                    if (br < curStart || br + 1 >= exitStart) break;
+                    String tLbl = code.get(br).right();
+                    Integer tIdx = labelPos.get(tLbl);
+                    if (tIdx == null || tIdx <= br || tIdx >= exitStart) break;
+                    if (hasOtherPredecessor(code, body, exitStart, br, tIdx, tLbl, curRegion, Set.of())) break;
+                    Set<Integer> rExit = new LinkedHashSet<>(), rCont = new LinkedHashSet<>();
+                    if (!buildDisjointReach(code, labelPos, depths, br + 1, tIdx, exitStart, br, rExit, rCont)) break;
+                    if (!curRegion.containsAll(rExit) || !curRegion.containsAll(rCont)) break;
+                    if (fallsThrough && !rCont.contains(lastBody)) break;
+                    var pfx = new LinkedHashSet<Integer>();
+                    for (int k = curStart; k <= br; k++) pfx.add(k);
+                    var stageSet = new LinkedHashSet<Integer>(pfx);
+                    stageSet.addAll(rExit);
+                    Set<String> stageLanes = collectUsedLanes(lines, out, pos, code, stageSet, curRem, identTok, calleeClobberCache);
+                    var stagePush = new ArrayList<String>();
+                    var nextRem = new ArrayList<String>();
+                    int stagePushBytes = 0;
+                    for (String r : curRem) {
+                        Set<String> rl = AsmPatterns.registerBytes(r);
+                        if (!Collections.disjoint(rl, stageLanes)) { stagePush.add(r); stagePushBytes += rl.size(); }
+                        else nextRem.add(r);
+                    }
+                    if (nextRem.size() < 2) break;
+                    curCum += stagePushBytes;
+                    stages.add(new Stage(curStart, br, pfx, rExit, stagePush, curCum));
+                    curStart = tIdx;
+                    curRem = nextRem;
+                    curRegion = rCont;
+                }
+                if (stages.size() >= 2) {
+                    int finalPushBytes = 0;
+                    for (String r : curRem) finalPushBytes += AsmPatterns.registerBytes(r).size();
+                    int finalCum = curCum + finalPushBytes;
+                    // Map every body instruction to its cumulative pathBytes below local frame.
+                    int[] instPathBytes = new int[exitStart];
+                    Arrays.fill(instPathBytes, -1);
+                    for (Stage st : stages) {
+                        for (int k : st.prefix()) instPathBytes[k] = st.cumBytes();
+                        for (int k : st.exitReach()) instPathBytes[k] = st.cumBytes();
+                    }
+                    for (int k : curRegion) instPathBytes[k] = finalCum;
+                    boolean chainOk = true;
+                    for (int k = body; k < exitStart && chainOk; k++) {
+                        if (instPathBytes[k] < 0) continue;
+                        if (!validateShrinkWrapOffsets(out.get(pos.get(k)), code.get(k), depths.get(k),
+                                frame, escaped, origSavedBytes, commonBytes, instPathBytes[k], slotRef, ldaXspRef))
+                            chainOk = false;
+                    }
+                    for (int k = exitTailStart; k < epilogueEnd && chainOk; k++) {
+                        if (!validateShrinkWrapOffsets(out.get(pos.get(k)), code.get(k), 0,
+                                frame, escaped, origSavedBytes, commonBytes, finalCum, slotRef, ldaXspRef))
+                            chainOk = false;
+                        for (Stage st : stages) {
+                            if (!validateShrinkWrapOffsets(out.get(pos.get(k)), code.get(k), 0,
+                                    frame, escaped, origSavedBytes, commonBytes, st.cumBytes(), slotRef, ldaXspRef)) {
+                                chainOk = false; break;
+                            }
+                        }
+                    }
+                    if (chainOk) {
+                        // 1) Allocate pop-chain labels (shared when stage pushed nothing) and optional exit-tail stubs.
+                        String[] popLabels = new String[stages.size()];
+                        String[] exitStubLabels = new String[stages.size()];
+                        boolean hasExitTail = exitTailStart < epilogueEnd;
+                        for (int s = 0; s < stages.size(); s++) {
+                            if (s > 0 && stages.get(s).pushRegs().isEmpty()) {
+                                popLabels[s] = popLabels[s - 1];
+                                exitStubLabels[s] = exitStubLabels[s - 1];
+                            } else {
+                                String pl = ".Lsw_ep" + s + "_" + start;
+                                while (allText.contains(pl)) pl += "_";
+                                allText += "\n" + pl;
+                                popLabels[s] = pl;
+                                if (hasExitTail) {
+                                    String el = ".Lsw_e" + s + "_" + start;
+                                    while (allText.contains(el)) el += "_";
+                                    allText += "\n" + el;
+                                    exitStubLabels[s] = el;
+                                } else {
+                                    exitStubLabels[s] = pl;
+                                }
+                            }
+                        }
+                        // 2) Capture raw exitTail lines before mutating out.
+                        var rawExitTail = new ArrayList<String>();
+                        for (int k = exitTailStart; k < epilogueEnd; k++) rawExitTail.add(out.get(pos.get(k)));
+                        // 3) Rewrite all stack/lda offsets across stages and final region.
+                        for (int k = body; k < exitStart; k++) {
+                            if (instPathBytes[k] < 0) continue;
+                            out.set(pos.get(k), rewriteShrinkWrapOffsets(out.get(pos.get(k)), code.get(k), depths.get(k),
+                                frame, origSavedBytes, commonBytes, instPathBytes[k], slotRef, ldaXspRef));
+                        }
+                        // 4) Rewrite jumps to exitLabels inside each early-exit stage.
+                        for (int s = 0; s < stages.size(); s++) {
+                            String targetLbl = exitStubLabels[s];
+                            for (int k : stages.get(s).exitReach()) {
+                                var n = code.get(k);
+                                if (!n.op().matches("jr|jrl|jp|djnz")) continue;
+                                String tgt = n.right().isEmpty() ? n.left() : n.right();
+                                if (!exitLabels.contains(tgt)) continue;
+                                String rawCore = out.get(pos.get(k)).split(";", 2)[0].strip();
+                                String newOp = n.op().equals("jr") ? "jrl" : n.op();
+                                String rebuilt = n.right().isEmpty()
+                                    ? newOp + " " + targetLbl
+                                    : newOp + " " + rawCore.substring(rawCore.indexOf(' ') + 1, rawCore.lastIndexOf(',')).trim() + ", " + targetLbl;
+                                out.set(pos.get(k), "\t" + rebuilt);
+                            }
+                        }
+                        // 5) Insert pushes at each stage's entry label (s >= 1) and at curStart (final region).
+                        for (int s = 1; s < stages.size(); s++) {
+                            Stage st = stages.get(s);
+                            if (st.pushRegs().isEmpty()) continue;
+                            var sb = new StringBuilder(out.get(pos.get(st.entryIdx())));
+                            for (String r : st.pushRegs()) sb.append("\n\tpush ").append(r);
+                            out.set(pos.get(st.entryIdx()), sb.toString());
+                        }
+                        if (!curRem.isEmpty()) {
+                            var sb = new StringBuilder(out.get(pos.get(curStart)));
+                            for (String r : curRem) sb.append("\n\tpush ").append(r);
+                            out.set(pos.get(curStart), sb.toString());
+                        }
+                        // 6) Keep only commonSaves in entry prologue.
+                        var commonSet = new HashSet<>(commonSaves);
+                        for (int k = 0; k < saves; k++) {
+                            if (!commonSet.contains(origSaveRegs.get(k))) out.set(pos.get(k), null);
+                        }
+                        // 7) Emit shared fallthrough pop-chain epilogue + optional exitTail stubs.
+                        for (int k = exitTailStart; k < last; k++) out.set(pos.get(k), null);
+                        var ep = new StringBuilder();
+                        for (int t = 0; t < rawExitTail.size(); t++) {
+                            ep.append(rewriteShrinkWrapOffsets(rawExitTail.get(t), code.get(exitTailStart + t), 0,
+                                frame, origSavedBytes, commonBytes, finalCum, slotRef, ldaXspRef)).append('\n');
+                        }
+                        for (int k = curRem.size() - 1; k >= 0; k--) ep.append("\tpop ").append(curRem.get(k)).append('\n');
+                        for (int s = stages.size() - 1; s >= 1; s--) {
+                            Stage st = stages.get(s);
+                            if (st.pushRegs().isEmpty()) continue;
+                            ep.append(popLabels[s]).append(":\n");
+                            for (int k = st.pushRegs().size() - 1; k >= 0; k--)
+                                ep.append("\tpop ").append(st.pushRegs().get(k)).append('\n');
+                        }
+                        ep.append(popLabels[0]).append(":\n");
+                        if (freeLine != null) ep.append(freeLine).append('\n');
+                        for (int k = commonSaves.size() - 1; k >= 0; k--)
+                            ep.append("\tpop ").append(commonSaves.get(k)).append('\n');
+                        ep.append("\tret");
+                        if (hasExitTail) {
+                            for (int s = stages.size() - 1; s >= 0; s--) {
+                                if (s > 0 && stages.get(s).pushRegs().isEmpty()) continue;
+                                ep.append('\n').append(exitStubLabels[s]).append(":\n");
+                                for (int t = 0; t < rawExitTail.size(); t++) {
+                                    ep.append(rewriteShrinkWrapOffsets(rawExitTail.get(t), code.get(exitTailStart + t), 0,
+                                        frame, origSavedBytes, commonBytes, stages.get(s).cumBytes(), slotRef, ldaXspRef)).append('\n');
+                                }
+                                ep.append("\tjrl ").append(popLabels[s]);
+                            }
+                        }
+                        out.set(pos.get(last), ep.toString());
+                        continue;
+                    }
+                }
+            }
+
+            // Validate every (xsp+off) / lda reference in prefix / reachA / reachB / exitTail before mutating.
             boolean offsetsOk = true;
             for (int k = body; k < exitStart && offsetsOk; k++) {
                 int pathBytes;
@@ -2798,60 +2973,29 @@ public class AsmOptimizer {
                 else if (reachA.contains(k)) pathBytes = bytesA;
                 else if (reachB.contains(k)) pathBytes = bytesB;
                 else continue;
-                String rawCore = out.get(pos.get(k)).split(";", 2)[0].strip();
-                String lower = rawCore.toLowerCase(Locale.ROOT);
-                if (lower.contains("xsp") && code.get(k).op().equals("lda")) { offsetsOk = false; break; }
-                Matcher m = slotRef.matcher(rawCore);
-                int d = depths.get(k);
-                while (m.find()) {
-                    int off = Integer.parseInt(m.group(2));
-                    int norm = off - d;
-                    int w = AsmPatterns.stackAccessWidth(code.get(k));
-                    if (w == 0) { offsetsOk = false; break; }
-                    int newOff;
-                    if (norm < 0) {
-                        newOff = off;
-                    } else if (norm + w <= frame) {
-                        newOff = off + pathBytes;
-                    } else if (norm >= frame + origSavedBytes + 4) {
-                        newOff = off - origSavedBytes + commonBytes + pathBytes;
-                    } else {
-                        offsetsOk = false; break;
-                    }
-                    if (newOff < 0 || newOff > 32767) { offsetsOk = false; break; }
+                if (!validateShrinkWrapOffsets(out.get(pos.get(k)), code.get(k), depths.get(k),
+                        frame, escaped, origSavedBytes, commonBytes, pathBytes, slotRef, ldaXspRef)) {
+                    offsetsOk = false;
+                }
+            }
+            int inlineBytes = bFallsThrough ? bytesB : bytesA;
+            int altBytes = bFallsThrough ? bytesA : bytesB;
+            for (int k = exitTailStart; k < epilogueEnd && offsetsOk; k++) {
+                if (!validateShrinkWrapOffsets(out.get(pos.get(k)), code.get(k), 0,
+                        frame, escaped, origSavedBytes, commonBytes, inlineBytes, slotRef, ldaXspRef)
+                    || !validateShrinkWrapOffsets(out.get(pos.get(k)), code.get(k), 0,
+                        frame, escaped, origSavedBytes, commonBytes, altBytes, slotRef, ldaXspRef)) {
+                    offsetsOk = false;
                 }
             }
             if (!offsetsOk) continue;
-
-            // Determine which side falls through into exitStart (if any).
-            int lastBody = exitStart - 1;
-            var lastInsn = code.get(lastBody);
-            boolean fallsThrough = !(lastInsn.op().matches("jr|jrl|jp") && lastInsn.right().isEmpty());
-            boolean bFallsThrough = fallsThrough && reachB.contains(lastBody);
 
             // Decide epilogue placement: whichever side falls through keeps the inline epilogue at epilogueEnd.
             String altExitLbl = (bFallsThrough ? ".Lsw_ea_" : ".Lsw_eb_") + start;
             while (allText.contains(altExitLbl)) altExitLbl += "_";
             allText += "\n" + altExitLbl;
 
-            // Check whether takenIdx has any predecessor other than branchIdx (needs trampoline if so).
-            boolean takenNeedsTrampoline = false;
-            if (!savesB.isEmpty() && takenIdx < exitStart) {
-                if (takenIdx > body) {
-                    var prev = code.get(takenIdx - 1);
-                    boolean prevUncond = prev.op().matches("jr|jrl|jp") && prev.right().isEmpty();
-                    if (!prevUncond && (reachA.contains(takenIdx - 1) || reachB.contains(takenIdx - 1) || takenIdx - 1 <= branchIdx))
-                        takenNeedsTrampoline = true;
-                }
-                for (int k = body; k < exitStart && !takenNeedsTrampoline; k++) {
-                    if (k == branchIdx) continue;
-                    var n = code.get(k);
-                    if (n.op().matches("jr|jrl|jp|djnz")) {
-                        String tgt = n.right().isEmpty() ? n.left() : n.right();
-                        if (tgt.equals(takenLabel)) takenNeedsTrampoline = true;
-                    }
-                }
-            }
+            boolean takenNeedsTrampoline = !savesB.isEmpty() && takenHasOtherPred;
             String trampLbl = null;
             if (takenNeedsTrampoline) {
                 trampLbl = ".Lsw_tb_" + start;
@@ -2859,32 +3003,18 @@ public class AsmOptimizer {
                 allText += "\n" + trampLbl;
             }
 
-            // 1) Rewrite (xsp+off) across prefix, reachA, reachB.
+            var rawExitTail = new ArrayList<String>();
+            for (int k = exitTailStart; k < epilogueEnd; k++) rawExitTail.add(out.get(pos.get(k)));
+
+            // 1) Rewrite (xsp+off) and lda xsp across prefix, reachA, reachB.
             for (int k = body; k < exitStart; k++) {
                 int pathBytes;
                 if (k <= branchIdx) pathBytes = 0;
                 else if (reachA.contains(k)) pathBytes = bytesA;
                 else if (reachB.contains(k)) pathBytes = bytesB;
                 else continue;
-                String line = out.get(pos.get(k));
-                int semi = line.indexOf(';');
-                String head = semi < 0 ? line : line.substring(0, semi);
-                String tail = semi < 0 ? "" : line.substring(semi);
-                Matcher m = slotRef.matcher(head);
-                if (!m.find()) continue;
-                int d = depths.get(k);
-                var sb = new StringBuffer();
-                m.reset();
-                while (m.find()) {
-                    int off = Integer.parseInt(m.group(2));
-                    int norm = off - d;
-                    int newOff = norm < 0 ? off
-                        : norm < frame ? off + pathBytes
-                        : off - origSavedBytes + commonBytes + pathBytes;
-                    m.appendReplacement(sb, "(" + m.group(1) + "+" + newOff + ")");
-                }
-                m.appendTail(sb);
-                out.set(pos.get(k), sb + tail);
+                out.set(pos.get(k), rewriteShrinkWrapOffsets(out.get(pos.get(k)), code.get(k), depths.get(k),
+                    frame, origSavedBytes, commonBytes, pathBytes, slotRef, ldaXspRef));
             }
 
             // 2) Rewrite jumps to exitLabels on the non-fallthrough side to altExitLbl.
@@ -2934,13 +3064,21 @@ public class AsmOptimizer {
             // 6) Replace epilogue with inline side epilogue + altExitLbl epilogue (+ optional trampoline).
             List<String> inlineSaves = bFallsThrough ? savesB : savesA;
             List<String> altSaves = bFallsThrough ? savesA : savesB;
-            for (int k = epilogueEnd; k < last; k++) out.set(pos.get(k), null);
+            for (int k = exitTailStart; k < last; k++) out.set(pos.get(k), null);
             var ep = new StringBuilder();
+            for (int t = 0; t < rawExitTail.size(); t++) {
+                ep.append(rewriteShrinkWrapOffsets(rawExitTail.get(t), code.get(exitTailStart + t), 0,
+                    frame, origSavedBytes, commonBytes, inlineBytes, slotRef, ldaXspRef)).append('\n');
+            }
             for (int k = inlineSaves.size() - 1; k >= 0; k--) ep.append("\tpop ").append(inlineSaves.get(k)).append('\n');
             if (freeLine != null) ep.append(freeLine).append('\n');
             for (int k = commonSaves.size() - 1; k >= 0; k--) ep.append("\tpop ").append(commonSaves.get(k)).append('\n');
             ep.append("\tret\n");
             ep.append(altExitLbl).append(":\n");
+            for (int t = 0; t < rawExitTail.size(); t++) {
+                ep.append(rewriteShrinkWrapOffsets(rawExitTail.get(t), code.get(exitTailStart + t), 0,
+                    frame, origSavedBytes, commonBytes, altBytes, slotRef, ldaXspRef)).append('\n');
+            }
             for (int k = altSaves.size() - 1; k >= 0; k--) ep.append("\tpop ").append(altSaves.get(k)).append('\n');
             if (freeLine != null) ep.append(freeLine).append('\n');
             for (int k = commonSaves.size() - 1; k >= 0; k--) ep.append("\tpop ").append(commonSaves.get(k)).append('\n');
@@ -2960,17 +3098,165 @@ public class AsmOptimizer {
         return flat;
     }
 
-    private static Set<String> collectUsedLanes(List<String> lines, List<Integer> pos,
-            List<AsmPatterns.Instruction> code, Set<Integer> region, Set<String> allSavedLanes, Pattern identTok) {
+    private static int findShrinkWrapBranch(List<AsmPatterns.Instruction> code, Map<Integer, Integer> depths,
+            int fromIdx, int exitStart, boolean skipLeadingLabels) {
+        int k = fromIdx;
+        if (skipLeadingLabels && k < exitStart && code.get(k).op().endsWith(":")) k++;
+        for (; k < exitStart; k++) {
+            var n = code.get(k);
+            if (n.op().endsWith(":")) return -1;
+            if (n.op().equals("djnz")) return -1;
+            if (n.op().matches("jr|jrl|jp")) {
+                if (n.right().isEmpty() || n.left().startsWith("(")) return -1;
+                return Integer.valueOf(0).equals(depths.get(k)) ? k : -1;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean buildDisjointReach(List<AsmPatterns.Instruction> code, Map<String, Integer> labelPos,
+            Map<Integer, Integer> depths, int fallIdx, int takenIdx, int exitStart, int branchIdx,
+            Set<Integer> reachA, Set<Integer> reachB) {
+        for (int side = 0; side < 2; side++) {
+            int seed = side == 0 ? fallIdx : takenIdx;
+            Set<Integer> reach = side == 0 ? reachA : reachB;
+            var q = new ArrayDeque<Integer>();
+            if (seed < exitStart) { reach.add(seed); q.add(seed); }
+            while (!q.isEmpty()) {
+                int cur = q.removeFirst();
+                var n = code.get(cur);
+                if (n.op().endsWith(":")) {
+                    if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
+                    continue;
+                }
+                if (n.op().matches("jr|jrl|jp|djnz")) {
+                    String tgt = n.right().isEmpty() ? n.left() : n.right();
+                    Integer tIdx = labelPos.get(tgt);
+                    if (tIdx == null || tgt.startsWith("(")) return false;
+                    if (tIdx < exitStart && reach.add(tIdx)) q.add(tIdx);
+                    if (tIdx >= exitStart && depths.get(cur) != 0) return false;
+                    boolean conditional = !n.right().isEmpty() || n.op().equals("djnz");
+                    if (conditional) {
+                        if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
+                        else if (cur + 1 >= exitStart && depths.get(cur) != 0) return false;
+                    }
+                    continue;
+                }
+                if (cur + 1 < exitStart && reach.add(cur + 1)) q.add(cur + 1);
+                else if (cur + 1 >= exitStart && depths.get(cur) != 0) return false;
+            }
+        }
+        if (!Collections.disjoint(reachA, reachB)) return false;
+        for (int idx : reachA) if (idx <= branchIdx) return false;
+        for (int idx : reachB) if (idx <= branchIdx) return false;
+        return true;
+    }
+
+    private static boolean hasOtherPredecessor(List<AsmPatterns.Instruction> code, int body, int exitStart,
+            int branchIdx, int takenIdx, String takenLabel, Set<Integer> region1, Set<Integer> region2) {
+        if (takenIdx > body) {
+            var prev = code.get(takenIdx - 1);
+            boolean prevUncond = prev.op().matches("jr|jrl|jp") && prev.right().isEmpty();
+            if (!prevUncond && (region1.contains(takenIdx - 1) || region2.contains(takenIdx - 1) || takenIdx - 1 <= branchIdx))
+                return true;
+        }
+        for (int k = body; k < exitStart; k++) {
+            if (k == branchIdx) continue;
+            var n = code.get(k);
+            if (n.op().matches("jr|jrl|jp|djnz")) {
+                String tgt = n.right().isEmpty() ? n.left() : n.right();
+                if (tgt.equals(takenLabel)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean validateShrinkWrapOffsets(String line, AsmPatterns.Instruction inst, int depth,
+            int frame, int escaped, int origSavedBytes, int commonBytes, int pathBytes,
+            Pattern slotRef, Pattern ldaXspRef) {
+        String rawCore = line.split(";", 2)[0].strip();
+        String lower = rawCore.toLowerCase(Locale.ROOT);
+        if (!lower.contains("xsp")) return true;
+        if (inst.op().equals("lda")) {
+            if (escaped <= 0 || inst.left().contains("xsp")) return false;
+            int rawOff;
+            if (inst.right().equals("xsp")) rawOff = 0;
+            else if (inst.right().matches("xsp\\+\\d+")) rawOff = Integer.parseInt(inst.right().substring(4));
+            else return false;
+            int norm = rawOff - depth;
+            int newOff = rawOff + pathBytes;
+            return norm >= 0 && norm < escaped && newOff >= 0 && newOff <= 32767;
+        }
+        Matcher m = slotRef.matcher(rawCore);
+        while (m.find()) {
+            int off = Integer.parseInt(m.group(2));
+            int norm = off - depth;
+            int w = AsmPatterns.stackAccessWidth(inst);
+            if (w == 0) return false;
+            int newOff;
+            if (norm < 0) newOff = off;
+            else if (norm + w <= frame) newOff = off + pathBytes;
+            else if (norm >= frame + origSavedBytes + 4) newOff = off - origSavedBytes + commonBytes + pathBytes;
+            else return false;
+            if (newOff < 0 || newOff > 32767) return false;
+        }
+        return true;
+    }
+
+    private static String rewriteShrinkWrapOffsets(String line, AsmPatterns.Instruction inst, int depth,
+            int frame, int origSavedBytes, int commonBytes, int pathBytes,
+            Pattern slotRef, Pattern ldaXspRef) {
+        int semi = line.indexOf(';');
+        String head = semi < 0 ? line : line.substring(0, semi);
+        String tail = semi < 0 ? "" : line.substring(semi);
+        if (inst.op().equals("lda") && head.toLowerCase(Locale.ROOT).contains("xsp")) {
+            if (pathBytes == 0) return line;
+            Matcher m = ldaXspRef.matcher(head);
+            if (!m.find()) return line;
+            int rawOff = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+            int newOff = rawOff + pathBytes;
+            var sb = new StringBuffer();
+            m.appendReplacement(sb, m.group(1) + "+" + newOff);
+            m.appendTail(sb);
+            return sb + tail;
+        }
+        Matcher m = slotRef.matcher(head);
+        if (!m.find()) return line;
+        var sb = new StringBuffer();
+        m.reset();
+        while (m.find()) {
+            int off = Integer.parseInt(m.group(2));
+            int norm = off - depth;
+            int newOff = norm < 0 ? off
+                : norm < frame ? off + pathBytes
+                : off - origSavedBytes + commonBytes + pathBytes;
+            m.appendReplacement(sb, "(" + m.group(1) + "+" + newOff + ")");
+        }
+        m.appendTail(sb);
+        return sb + tail;
+    }
+
+    private static Set<String> collectUsedLanes(List<String> origLines, List<String> curLines, List<Integer> pos,
+            List<AsmPatterns.Instruction> code, Set<Integer> region, List<String> origSaveRegs,
+            Pattern identTok, Map<String, Set<String>> calleeClobberCache) {
         var used = new HashSet<String>();
         for (int idx : region) {
             var n = code.get(idx);
             if (n.op().endsWith(":")) continue;
             if (n.op().matches("call|calr")) {
-                used.addAll(allSavedLanes);
+                Set<String> clobbered = calleeClobberCache.computeIfAbsent(n.left(), callee -> {
+                    var c = new HashSet<String>();
+                    var summaries = AsmOptimizerCalleeSummaries.of(origLines);
+                    for (String reg : origSaveRegs) {
+                        Set<String> rl = AsmPatterns.registerBytes(reg);
+                        if (!summaries.preservesPatterns(callee, rl)) c.addAll(rl);
+                    }
+                    return c;
+                });
+                used.addAll(clobbered);
                 continue;
             }
-            String core = lines.get(pos.get(idx)).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+            String core = curLines.get(pos.get(idx)).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
             used.addAll(AsmPatterns.operandBytes(core));
             Matcher m = identTok.matcher(core);
             while (m.find()) used.addAll(AsmOptimizerQAllocation.lanes(m.group()));

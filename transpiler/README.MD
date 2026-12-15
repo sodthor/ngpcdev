@@ -137,7 +137,7 @@ Current project defaults:
 | MIX | clang-22 | -O1 |
 | PDROMS3 | clang-22 | -O3 -DSET_SPRITE_INLINE |
 | PDROMS4 | clang-22 | -O3 |
-| XENON | clang-22 | -O1 |
+| XENON | clang-22 | -O3 |
 
 The makefiles track changes to `CC` and `OPT` in `.llvm-flags`, causing the
 LLVM IR to be rebuilt when those settings change.
