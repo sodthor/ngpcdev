@@ -17,10 +17,16 @@ import java.util.*;
  *   instructions, VBlank ISR cost, 30/20 fps frame-budget fit, per-function
  *   active-cycle profile, and strict VRAM/sprite/pixel/DMA equivalence.
  *
- * Pass 2 (60 Hz real-time cadence):
- *   Injects one VBlank every NgpcTiming.CYCLES_PER_FRAME cycles for
- *   `-Dxb.realtimeFrames` VBlanks (default 1800 = 30 s; 0 to skip) and reports
- *   achieved game frames, effective FPS, avg ISR cycles, and async-ISR min SP.
+ * Pass 2 (60 Hz real-time gameplay):
+ *   Boots each ROM at real-time cadence for `-Dxb.realtimeWarmup` VBlanks (default 700: title, intro
+ *   and GET READY, excluded), then
+ *   injects one VBlank every NgpcTiming.CYCLES_PER_FRAME cycles for
+ *   `-Dxb.realtimeFrames` VBlanks (default 1800 = 30 s; 0 to skip) while a scripted pad
+ *   (`-Dxb.realtimeScript`: U/D/L/R move, lower-case u/d/l/r move + tap fire, A tap fire, F hold fire)
+ *   moves and fires; the default avoids Down, which scrolls the level backwards. Use a longer
+ *   `-Dxb.realtimeFrames` (about 7200 = 2 min; `make -f makefile.llvm bench-long`) to reach the later
+ *   enemy waves, mid-level boss and wall worms; `-Dxb.realtimeSegment` (default 600) prints per-segment
+ *   frame counts with the candidate's scroll row and g_state. Reports achieved game frames, effective FPS, avg ISR cycles, async-ISR min SP.
  *
  * Usage:
  *   XenonBench <baseRom> <baseMap> <candRom> <candMap> [gameplayFrames] [script]
@@ -71,11 +77,16 @@ public final class XenonBench {
         };
     }
 
+    /** Upper-case: direction/tap only. Lower-case u/d/l/r: direction while tapping fire. */
     static int joyForRealtime(int vbl, String script) {
         if (script == null || script.isEmpty()) return 0;
         int phase = (vbl / 6) % script.length();
         char c = script.charAt(phase);
         boolean tap = (vbl % 6) < 3;
+        if ("udlr".indexOf(c) >= 0) {
+            int dir = switch (c) { case 'u' -> 1; case 'd' -> 2; case 'l' -> 4; default -> 8; };
+            return dir | (tap ? 0x10 : 0);
+        }
         return switch (c) {
             case 'A' -> tap ? 0x10 : 0;
             case 'B' -> tap ? 0x20 : 0;
@@ -284,9 +295,18 @@ public final class XenonBench {
         }
     }
 
-    record RealtimeResult(long gameFrames, long isrCycles, int minSp) {}
+    record RealtimeResult(long gameFrames, long isrCycles, int minSp, long[] segFrames, int[] segRow, int[] segState) {}
+    static final int REALTIME_SEGMENT = Integer.getInteger("xb.realtimeSegment", 600);
 
-    static RealtimeResult runRealtime(String rom, String map, int vblanks, String script) throws Exception {
+    static final String DEFAULT_REALTIME_SCRIPT =
+        "rrrrllllrrrrFFFFllllrrrrllllrrrrAAAAllllrrrrFFFFrrrrllll";
+    static final int DEFAULT_REALTIME_WARMUP = 700;
+
+    /** Boots with `warmupScript` for `warmup` VBlanks (title, intro and GET READY; the slowest build
+     *  reaches gameplay by about VBlank 500), then measures `vblanks` VBlanks of `script` (moves and
+     *  fire) at 60 Hz. Both ROMs use the same window so the measured gameplay is aligned. */
+    static RealtimeResult runRealtime(String rom, String map, int vblanks, int warmup,
+            String warmupScript, String script) throws Exception {
         int syncPc = requireSymbol(map, "_Sounds_Update");
         var r = NgpLoader.load(rom);
         Memory mem = new Memory(r.data);
@@ -315,9 +335,16 @@ public final class XenonBench {
         int minSp = 0x6C00;
         long gameFrames = 0, isrCycles = 0;
         long nextVbl = NgpcTiming.CYCLES_PER_FRAME;
+        int scrollYSym = findSymbol(map, "_g_scroll_y");
+        List<Long> segFrames = new ArrayList<>();
+        List<Integer> segRow = new ArrayList<>();
+        List<Integer> segState = new ArrayList<>();
+        int stateSym = findSymbol(map, "_g_state");
+        long segStartFrames = 0;
 
-        for (int f = 0; f < vblanks; f++) {
-            joy[0] = joyForRealtime(f, script);
+        for (int f = 0; f < warmup + vblanks; f++) {
+            boolean started = f >= warmup;
+            joy[0] = started ? joyForRealtime(f - warmup, script) : joyForRealtime(f, warmupScript);
             long frameStartInstr = instr[0];
             while (cpu.getCycles() < nextVbl) {
                 if (inIsr && reg.getXSP() > isrSp) inIsr = false;
@@ -328,17 +355,23 @@ public final class XenonBench {
                     reg.setXSP(sp + 4);
                     continue;
                 }
-                if (pc == syncPc) gameFrames++;
+                if (started && pc == syncPc) gameFrames++;
                 long cyBefore = cpu.getCycles();
                 cpu.step();
                 instr[0]++;
-                if (inIsr) isrCycles += cpu.getCycles() - cyBefore;
+                if (started && inIsr) isrCycles += cpu.getCycles() - cyBefore;
                 int sp = reg.getXSP();
-                if (sp < minSp && sp >= 0x4000) minSp = sp;
+                if (started && sp < minSp && sp >= 0x4000) minSp = sp;
                 if (cpu.isHalted() || instr[0] - frameStartInstr > 5_000_000L)
                     throw new IllegalStateException("realtime stuck at PC=" + Integer.toHexString(reg.getPC()));
             }
             nextVbl += NgpcTiming.CYCLES_PER_FRAME;
+            if (started && ((f - warmup + 1) % REALTIME_SEGMENT == 0 || f == warmup + vblanks - 1)) {
+                segFrames.add(gameFrames - segStartFrames);
+                segStartFrames = gameFrames;
+                segRow.add(scrollYSym >= 0 ? (mem.readWord(scrollYSym) & 0xFFFF) >> 3 : -1);
+                segState.add(stateSym >= 0 ? mem.readByte(stateSym) & 0xFF : -1);
+            }
             int h = mem.readDword(0x6FCC) & 0xFFFFFF;
             if (h != 0 && !inIsr) {
                 int xsp = reg.getXSP() - 2; mem.writeWord(xsp, reg.getSR());
@@ -347,7 +380,10 @@ public final class XenonBench {
                 inIsr = true; isrSp = xsp;
             }
         }
-        return new RealtimeResult(gameFrames, isrCycles, minSp);
+        return new RealtimeResult(gameFrames, isrCycles, minSp,
+            segFrames.stream().mapToLong(Long::longValue).toArray(),
+            segRow.stream().mapToInt(Integer::intValue).toArray(),
+            segState.stream().mapToInt(Integer::intValue).toArray());
     }
 
     static double pct(double base, double cand) {
@@ -567,13 +603,15 @@ public final class XenonBench {
         }
 
         if (realtimeFrames > 0) {
-            RealtimeResult rtBase = runRealtime(baseRom, baseMap, realtimeFrames, script);
-            RealtimeResult rtCand = runRealtime(candRom, candMap, realtimeFrames, script);
+            String rtScript = System.getProperty("xb.realtimeScript", DEFAULT_REALTIME_SCRIPT);
+            int rtWarmup = Integer.getInteger("xb.realtimeWarmup", DEFAULT_REALTIME_WARMUP);
+            RealtimeResult rtBase = runRealtime(baseRom, baseMap, realtimeFrames, rtWarmup, script, rtScript);
+            RealtimeResult rtCand = runRealtime(candRom, candMap, realtimeFrames, rtWarmup, script, rtScript);
             double baseFps = 60.0 * rtBase.gameFrames() / realtimeFrames;
             double candFps = 60.0 * rtCand.gameFrames() / realtimeFrames;
             System.out.println();
-            System.out.printf(Locale.ROOT, "=== 60 Hz Real-Time Cadence (%d VBlanks = %.1f s) ===%n",
-                realtimeFrames, realtimeFrames / 60.0);
+            System.out.printf(Locale.ROOT, "=== 60 Hz Real-Time Gameplay (%d VBlanks = %.1f s after %d warm-up VBlanks, moves + fire) ===%n",
+                realtimeFrames, realtimeFrames / 60.0, rtWarmup);
             System.out.printf(Locale.ROOT, "%-26s %14s %14s %10s%n", "Metric", "Baseline", "Candidate", "Delta");
             System.out.println("--------------------------------------------------------------------");
             System.out.printf(Locale.ROOT, "%-26s %,14d %,14d %+9.2f%%%n", "Completed game frames",
@@ -585,6 +623,17 @@ public final class XenonBench {
                 pct(rtBase.isrCycles(), rtCand.isrCycles()));
             System.out.printf(Locale.ROOT, "%-26s %14s %14s%n", "Min SP (async ISR)",
                 String.format("0x%04X", rtBase.minSp()), String.format("0x%04X", rtCand.minSp()));
+            if (rtCand.segFrames().length > 1) {
+                System.out.println();
+                System.out.printf(Locale.ROOT, "Per %d-VBlank segment (game frames; candidate scroll row = g_scroll_y>>3)%n",
+                    REALTIME_SEGMENT);
+                System.out.printf(Locale.ROOT, "%-8s %10s %10s %9s %12s%n", "Segment", "Baseline", "Candidate", "Delta", "Cand row/state");
+                for (int i = 0; i < rtCand.segFrames().length; i++) {
+                    long b = i < rtBase.segFrames().length ? rtBase.segFrames()[i] : 0, c = rtCand.segFrames()[i];
+                    System.out.printf(Locale.ROOT, "%-8d %10d %10d %+8.2f%% %12s%n", i + 1, b, c, pct(b, c),
+                        rtCand.segRow()[i] >= 0 ? rtCand.segRow()[i] + "/" + rtCand.segState()[i] : "n/a");
+                }
+            }
         }
 
         if (vramDiffs != 0 || pixelDiffs != 0 || dmaDiffs != 0) {
