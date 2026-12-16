@@ -228,6 +228,7 @@ final class AsmOptimizerCalleeSummaries {
                 acc = acc.union(nested);
                 continue;
             }
+            if (n.op().equals("djnz")) { touchedAll.addAll(touchedPacked(raw)); continue; }
             if (JUMP_OPS.matcher(n.op()).matches()) continue;
             if (!AsmPatterns.dataflowInstruction(n, Q_ALIAS.matcher(raw).replaceAll("x$1"))) return null;
             if (raw.contains("xsp") && !ADD_SUB_XSP.matcher(raw).matches() && !INC_DEC_XSP.matcher(raw).matches()) {
@@ -316,6 +317,12 @@ final class AsmOptimizerCalleeSummaries {
             if (op.equals("call") || op.equals("calr")) {
                 Summary nested = clobberPatterns(n.left());
                 acc = acc.union(nested == null ? ALL : nested);
+                continue;
+            }
+            if (op.equals("djnz")) {
+                // Local back/forward branch that also decrements its register (B when omitted).
+                if (!f.labels.contains(n.right().isEmpty() ? n.left() : n.right())) return finish(acc, ALL, savedLanes);
+                touchedAll.addAll(AsmPatterns.registerBytes(n.right().isEmpty() ? "b" : n.left()));
                 continue;
             }
             if (JUMP_OPS.matcher(op).matches()) {

@@ -33,12 +33,17 @@ final class AsmOptimizerQAllocation {
         return result;
     }
     static List<String> run(List<String> lines) {
-        return run(lines, false);
+        return run(lines, false, false);
+    }
+    /** Same allocation, but also homes whose uses include byte aliases (RA1/RW1 -> QA/QW, ...). Runs after the
+     *  late scratch-register promotions so it only takes homes that nothing cheaper (W, H, ...) could claim. */
+    static List<String> runLanes(List<String> lines) {
+        return run(lines, false, true);
     }
     static List<String> allocateOrdinary(List<String> lines) {
-        return run(lines, true);
+        return run(lines, true, false);
     }
-    private static List<String> run(List<String> lines, boolean ordinary) {
+    private static List<String> run(List<String> lines, boolean ordinary, boolean allowBytes) {
         var out = new ArrayList<>(lines);
         if (!lines.contains(AsmPatterns.BANK_ZERO_ABI)) return out;
         Map<String, Integer> totalTokenLines = null;
@@ -130,17 +135,27 @@ final class AsmOptimizerQAllocation {
             for (int bankSave = 0; bankSave < saves; bankSave++) {
                 String bank = code.get(bankSave).substring(5);
                 if (!bank.matches("r(?:wa|bc|de|hl)[12]")) continue;
-                Set<String> sourceLanes = lanes(bank); boolean eligible = true; int uses = 0;
+                // The banked word and its two byte aliases (RWA1 -> RW1/RA1) form one home.
+                String bankPair = bank.substring(1, 3), bankNumber = bank.substring(3);
+                String highAlias = "r" + bankPair.charAt(0) + bankNumber, lowAlias = "r" + bankPair.charAt(1) + bankNumber;
+                Set<String> sourceLanes = lanes(bank); boolean eligible = true, byteUse = false; int uses = 0;
+                Set<String> usedNames = new LinkedHashSet<>();
                 for (int i = body; i < bodyEnd; i++) {
                     String s = code.get(i); var n = AsmPatterns.parse(s);
                     if (Collections.disjoint(touched(s), sourceLanes)) continue;
-                    if (!token(bank).matcher(s).find() || !legalUse(n, bank)) { eligible = false; break; }
-                    uses++;
+                    String home = homeOperand(n, sourceLanes, bank, highAlias, lowAlias);
+                    if (home == null || !legalUse(n, home, bank) || !allowBytes && !home.equals(bank)) { eligible = false; break; }
+                    byteUse |= !home.equals(bank); usedNames.add(home); uses++;
                 }
-                if (!eligible || uses == 0 || !definedBeforeReads(code, body, bodyEnd, bank)) continue;
+                if (!eligible || uses == 0) continue;
+                // Each name must be written before it is read: the incoming bank value is the caller's.
+                for (String name : usedNames) if (!definedBeforeReads(code, body, bodyEnd, name)) eligible = false;
+                if (!eligible) continue;
                 for (String pair : PAIRS) {
                     String q = "q" + pair; int lowSave = code.indexOf("push " + pair);
                     if (lowSave < 0 || lowSave >= saves || usedQ.contains(q)) continue;
+                    // Q byte lanes (QA, QW, QC, ...) only exist for the general registers.
+                    if (byteUse && pair.startsWith("i")) continue;
                     Set<String> upper = lanes(q); boolean free = Collections.disjoint(savedLanes, upper);
                     for (int i = body; i < bodyEnd; i++) if (!Collections.disjoint(touched(code.get(i)), upper)) { free = false; break; }
                     if (!free) continue;
@@ -148,10 +163,14 @@ final class AsmOptimizerQAllocation {
                     // offsets and flag-producing SP adjustments remain identical.
                     out.set(positions.get(lowSave), AsmPatterns.emit(out.get(positions.get(lowSave)), "push x" + pair));
                     out.set(positions.get(last - 1 - lowSave), AsmPatterns.emit(out.get(positions.get(last - 1 - lowSave)), "pop x" + pair));
+                    Map<String, String> rename = new LinkedHashMap<>();
+                    rename.put(bank, q);
+                    if (byteUse) { rename.put(highAlias, "q" + pair.charAt(0)); rename.put(lowAlias, "q" + pair.charAt(1)); }
                     for (int i = body; i < bodyEnd; i++) {
                         int at = positions.get(i); String raw = out.get(at); int comment = raw.indexOf(';');
                         String instruction = comment < 0 ? raw : raw.substring(0, comment);
-                        out.set(at, token(bank).matcher(instruction).replaceAll(q) + (comment < 0 ? "" : raw.substring(comment)));
+                        for (var name : rename.entrySet()) instruction = token(name.getKey()).matcher(instruction).replaceAll(name.getValue());
+                        out.set(at, instruction + (comment < 0 ? "" : raw.substring(comment)));
                     }
                     removed.add(positions.get(bankSave)); removed.add(positions.get(last - 1 - bankSave)); usedQ.add(q); break;
                 }
@@ -249,14 +268,31 @@ final class AsmOptimizerQAllocation {
         }
         return true;
     }
-    // Both banked and Q word operands use R-direct forms. Do not invent
-    // memory, address, byte, two-R, multiply or arbitrary ALU-destination forms.
-    private static boolean legalUse(AsmPatterns.Instruction n, String bank) {
-        if (n.op().equals("ld")) return n.left().equals(bank)
-            ? AsmPatterns.width(n.right()) == 16 || AsmOptimizer.parseAsmImmediate(n.right()).isPresent()
-            : n.right().equals(bank) && AsmPatterns.width(n.left()) == 16;
-        if (n.op().matches("add|sub|adc|sbc|and|or|xor|cp")) return n.right().equals(bank) && AsmPatterns.width(n.left()) == 16;
-        return n.op().matches("inc|dec") && n.right().equals(bank) && n.left().matches("[1-8]");
+    // Both banked and Q operands use R-direct forms. Do not invent memory, address,
+    // two-R, multiply or arbitrary ALU-destination forms. `home` is the banked word
+    // or one of its byte aliases; the other operand must be an ordinary register of
+    // the same width (or an immediate for LD).
+    private static boolean legalUse(AsmPatterns.Instruction n, String home, String bank) {
+        int width = home.equals(bank) ? 16 : 8;
+        if (n.op().equals("ld")) {
+            if (n.left().equals(home)) {
+                if (AsmPatterns.width(n.right()) == width) return true;
+                var imm = AsmOptimizer.parseAsmImmediate(n.right());
+                return imm.isPresent() && (width == 16 || imm.getAsLong() >= -128 && imm.getAsLong() <= 255);
+            }
+            return n.right().equals(home) && AsmPatterns.width(n.left()) == width;
+        }
+        if (n.op().matches("add|sub|adc|sbc|and|or|xor|cp")) return n.right().equals(home) && AsmPatterns.width(n.left()) == width;
+        return n.op().matches("inc|dec") && n.right().equals(home) && n.left().matches("[1-8]");
+    }
+    /** The home name used as exactly one whole operand of the instruction, else null
+     *  (neither operand, both operands, or the home hidden inside an address). */
+    private static String homeOperand(AsmPatterns.Instruction n, Set<String> homeLanes, String... names) {
+        String left = null, right = null;
+        for (String name : names) { if (n.left().equals(name)) left = name; if (n.right().equals(name)) right = name; }
+        if ((left == null) == (right == null)) return null;
+        String other = left != null ? n.right() : n.left();
+        return Collections.disjoint(touched(other), homeLanes) ? (left != null ? left : right) : null;
     }
     private static boolean definedBeforeReads(List<String> code, int first, int end, String bank) {
         Map<String, Integer> labels = new HashMap<>();

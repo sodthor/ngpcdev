@@ -12,10 +12,12 @@ import java.util.OptionalLong;
  *
  * Usage:
  *   java AsmOptimizer input.asm [output.asm] [-v] [--dry-run]
+ *   java AsmOptimizer --dialect cc900 [--passes a,b,...] input.asm [output.asm] [-v] [--dry-run]
  *
  * With no output file: writes back to input.asm.
  * -v          : print per-pass statistics to stderr.
  * --dry-run   : print statistics but do not write any file.
+ * --dialect cc900 : input is Toshiba cc900 output (asm900 syntax); see AsmOptimizerCc900.
  */
 public class AsmOptimizer {
 
@@ -25,7 +27,7 @@ public class AsmOptimizer {
             System.exit(1);
         }
 
-        String inputPath = null, outputPath = null, preOptOutput = null;
+        String inputPath = null, outputPath = null, preOptOutput = null, dialect = null, passList = null;
         boolean verbose = false, dryRun = false, stripComments = false;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
@@ -33,14 +35,24 @@ public class AsmOptimizer {
             else if ("--dry-run".equals(a)) { dryRun = true; verbose = true; }
             else if ("--strip-comments".equals(a)) { stripComments = true; }
             else if ("--pre-opt-output".equals(a) && i + 1 < args.length) { preOptOutput = args[++i]; }
+            else if ("--dialect".equals(a) && i + 1 < args.length) { dialect = args[++i]; }
+            else if ("--passes".equals(a) && i + 1 < args.length) { passList = args[++i]; }
             else if (inputPath == null)  { inputPath = a; }
             else if (outputPath == null) { outputPath = a; }
         }
         if (inputPath == null) { System.err.println("No input file"); System.exit(1); }
         if (outputPath == null) outputPath = inputPath;
 
+        if (dialect != null) {
+            if (!"cc900".equals(dialect)) { System.err.println("Unknown dialect: " + dialect); System.exit(1); }
+            AsmOptimizerCc900.run(inputPath, outputPath, passList, verbose, dryRun, preOptOutput);
+            return;
+        }
+        if (passList != null) { System.err.println("--passes requires --dialect cc900"); System.exit(1); }
+
         List<String> lines = Files.readAllLines(Path.of(inputPath));
         int before = lines.size();
+        AsmPatterns.EXTERNAL_SYMBOLS.set(collectIncludedSymbols(Path.of(inputPath), lines));
 
         if (preOptOutput != null && !dryRun) {
             Files.writeString(Path.of(preOptOutput), String.join("\n", lines) + "\n");
@@ -58,6 +70,35 @@ public class AsmOptimizer {
         if (!dryRun) {
             Files.writeString(Path.of(outputPath), String.join("\n", lines) + "\n");
         }
+    }
+
+    /** Lower-case identifiers referenced by `include`d files that sit next to the
+     *  input (generated data such as `--data-output` tables may hold function
+     *  addresses). Returns null when an include cannot be read, which disables
+     *  whole-module address-not-taken proofs. System includes from the assembler's
+     *  include path (../asm) are resolved too. */
+    static Set<String> collectIncludedSymbols(Path asm, List<String> lines) {
+        Set<String> out = new HashSet<>();
+        Path dir = asm.toAbsolutePath().getParent();
+        Pattern inc = Pattern.compile("^\\s*include\\s+\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+        Pattern ident = Pattern.compile("(?<![\\w.$])_[\\w$]+");
+        for (String l : lines) {
+            Matcher m = inc.matcher(l);
+            if (!m.find()) continue;
+            Path p = dir.resolve(m.group(1));
+            if (!Files.exists(p) && dir.getParent() != null) p = dir.getParent().resolve("asm").resolve(m.group(1));
+            if (!Files.exists(p)) return null;
+            try {
+                for (String il : Files.readAllLines(p, java.nio.charset.StandardCharsets.ISO_8859_1)) {
+                    String code = il.split(";", 2)[0];
+                    Matcher im = ident.matcher(code);
+                    while (im.find()) out.add(im.group().toLowerCase(Locale.ROOT));
+                }
+            } catch (IOException e) {
+                return null;
+            }
+        }
+        return out;
     }
 
     static List<String> stripExplanatoryComments(List<String> lines) {
@@ -100,6 +141,11 @@ public class AsmOptimizer {
     }
 
     static List<String> runPasses(List<String> lines, boolean verbose) {
+        return runPasses(lines, verbose, null);
+    }
+
+    /** @param onlyPasses when non-null, only passes with these exact names run (in pipeline order). */
+    static List<String> runPasses(List<String> lines, boolean verbose, Set<String> onlyPasses) {
         if (lines.contains("; experimental-loop-register-allocation") && protectedFunctions(lines).isEmpty()) {
             System.err.println("[AsmOptimizer] old experimental output without function fences: leaving unchanged");
             return new ArrayList<>(lines);
@@ -219,6 +265,7 @@ public class AsmOptimizer {
             new Pass("forwardStackStoresToFreeRegisters[after-compares]", AsmPatterns::forwardStackStoresToFreeRegisters, true, true),
             new Pass("hoistCommonBranchAddress", AsmOptimizerAddressReuse::hoistCommonBranchAddress, true),
             new Pass("foldLoadIntoImmediateCompare", AsmPatterns::foldLoadIntoImmediateCompare, true),
+            new Pass("narrowDeadHighByteStackLoads", AsmPatterns::narrowDeadHighByteStackLoads, true, true),
             new Pass("forwardAvailableStackStores", AsmPatterns::forwardAvailableStackStores, true),
             new Pass("foldInPlaceCounterIncrements", AsmPatterns::foldInPlaceCounterIncrements, true),
             new Pass("strengthReduceStridedZeroLoops", AsmPatterns::strengthReduceStridedZeroLoops, true),
@@ -245,19 +292,38 @@ public class AsmOptimizer {
             new Pass("foldSignedByteExtendCompare", AsmPatterns::foldSignedByteExtendCompare, true),
             new Pass("eliminateKnownRegisterAssignments[late]", AsmPatterns::eliminateKnownRegisterAssignments, true),
             new Pass("strengthReduceContiguousFillLoops", AsmPatterns::strengthReduceContiguousFillLoops, true),
+            new Pass("eliminateUnsignedAddOverflowCompare", AsmPatterns::eliminateUnsignedAddOverflowCompare, true),
             new Pass("eliminateDeadRegisterCopies[final]", AsmPatterns::eliminateDeadRegisterCopies, true),
+            // Banked byte homes that no scratch register could take move to Q byte lanes of an already saved register.
+            new Pass("allocateFreeQLanes", AsmOptimizerQAllocation::runLanes, true),
+            new Pass("foldLoadIntoImmediateCompare[q-lanes]", AsmPatterns::foldLoadIntoImmediateCompare, true),
             new Pass("removeUnusedRegisterSaves[late]", AsmPatterns::removeUnusedRegisterSaves, true),
             new Pass("compactPrivateLeafFrames[final]", AsmPatterns::compactPrivateLeafFrames, true),
             new Pass("shrinkWrapEarlyExits", AsmOptimizer::shrinkWrapEarlyExits, true),
             new Pass("shrinkWrapDisjointPaths", AsmOptimizer::shrinkWrapDisjointPaths, true),
+            new Pass("foldMemoryAluRmw", AsmPatterns::foldMemoryAluRmw, true),
             new Pass("selectTier2Instructions", AsmPatterns::selectTier2Instructions, true),
             new Pass("branchOnMaterializedCondition[late]", AsmOptimizerBooleanBranches::branchOnSetCondition, true, true),
             new Pass("strengthReduceAffineLoopAddresses", AsmPatterns::strengthReduceAffineLoopAddresses, true),
             new Pass("rerollVramInitializationStores", AsmPatterns::rerollVramInitializationStores, true),
             new Pass("foldPushRegistersAndStack", AsmPatterns::foldPushRegistersAndStack, true, true),
             new Pass("rotateLoopBackedges", AsmOptimizer::rotateLoopBackedges, true, true),
+            new Pass("removeCallerDeadRegisterSaves", AsmPatterns::removeCallerDeadRegisterSaves, true),
+            // Forms the vendor compiler uses and this backend did not: memory push, single-bit memory
+            // update, DJNZ. See docs/CC900_OPTIMIZATION.md ("Instruction forms").
+            new Pass("foldPushMemory", AsmPatterns::foldPushMemory, true),
+            new Pass("foldSingleBitMemory", AsmPatterns::foldSingleBitMemory, true),
+            new Pass("foldCountedLoops", AsmPatterns::foldCountedLoops, true),
             new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls)
         );
+
+        if (onlyPasses != null) {
+            Set<String> known = new HashSet<>();
+            for (Pass p : passes) known.add(p.name());
+            for (String name : onlyPasses)
+                if (!known.contains(name)) throw new IllegalArgumentException("unknown optimizer pass: " + name);
+            passes = passes.stream().filter(p -> onlyPasses.contains(p.name())).toList();
+        }
 
         boolean timePasses = Boolean.getBoolean("ngpc.timePasses");
         boolean parallelOpt = Boolean.parseBoolean(System.getProperty("ngpc.parallelOpt", "true"));
@@ -3304,7 +3370,7 @@ public class AsmOptimizer {
 
     /** Strictly conservative upper bound on encoded bytes for a single assembly line,
      * or -1 for directives/includes/unknown forms whose size cannot be bounded. */
-    private static int conservativeInstructionBytes(String raw) {
+    static int conservativeInstructionBytes(String raw) {
         String core = raw.split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
         if (core.isEmpty() || core.endsWith(":")) return 0;
         if (core.matches("(?:cpu|maxmode|end)\\b.*")
