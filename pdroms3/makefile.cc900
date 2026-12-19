@@ -1,0 +1,94 @@
+# cc900 build with the generic AsmOptimizer between the compiler and the assembler,
+# run on Linux through wine (the Toshiba tools in ../../T900 are Windows executables):
+#
+#   cc900 -S  ->  AsmOptimizer --dialect cc900  ->  asm900  ->  tulink / tuconv / s242ngp
+#
+#   make -f makefile.cc900                      # builds $(NAME).ngp next to the plain cc900 ROM
+#   make -f makefile.cc900 CC900_PASSES=none    # only translate and re-emit: same code as plain cc900
+#   make -f makefile.cc900 CC900_PASSES=a,b     # explicit pass list (default: AsmOptimizerCc900.DEFAULT_PASSES)
+#   make -f makefile.cc900 VERBOSE=1            # per-pass optimizer statistics
+#   make -f makefile.cc900 clean
+#
+# Objects are named <name>.opt.rel and never collide with the .rel files of the plain makefile.
+# Intermediates are kept for inspection: <name>.cc900.asm (compiler output) and
+# <name>.cc900opt.asm (optimized). See ../transpiler/docs/CC900_OPTIMIZATION.md.
+.SUFFIXES:
+.SECONDARY:
+.DELETE_ON_ERROR:
+
+NAME = PDROMS3_CC900_OPT
+CFLAGS = -Nb2 -XF -O3 -DSET_SPRITE_INLINE
+AFLAGS = -Nb2 -I . -XE -zc -O1
+
+OBJS = \
+	main.opt.rel \
+	hicolor.opt.rel \
+	mplayer.opt.rel \
+	flash.opt.rel \
+	music.opt.rel \
+	img.opt.rel \
+	library.opt.rel \
+	earth0.opt.rel
+
+# Libraries given to the linker before / after the objects (the plain makefile's order).
+LIBS_BEFORE =
+LIBS_AFTER =
+
+# Windows toolchain under wine. THOME is read by the Windows tools, so it is a Windows path.
+T900 ?= ../../T900
+WINE ?= wine
+THOME = ..\..\T900
+export THOME
+export WINEDEBUG ?= -all
+CC900 = $(WINE) $(T900)/BIN/CC900.EXE
+ASM900 = $(WINE) $(T900)/BIN/ASM900.EXE
+TULINK = $(WINE) $(T900)/BIN/TULINK.EXE
+TUCONV = $(WINE) $(T900)/BIN/TUCONV.EXE
+S242NGP = $(WINE) $(T900)/BIN/s242ngp.exe
+
+# The optimizer is compiled outside the source tree, so the checked-in .class files stay untouched.
+JAVA ?= java
+JAVAC ?= javac
+TRANSPILER = ../transpiler
+CLASSES ?= $(or $(TMPDIR),/tmp)/ngpc-cc900-classes
+CC900_PASSES ?=
+PASSARG = $(if $(CC900_PASSES),--passes '$(CC900_PASSES)')
+VERBOSEARG = $(if $(VERBOSE),-v)
+
+HEADERS := $(shell find . -type f \( -name '*.h' -o -name '*.mh' -o -name '*.hh' \) -not -path './build/*')
+
+all: $(NAME).ngp
+
+$(NAME).ngp: $(OBJS) ngpc.lcf makefile.cc900
+	rm -f $(NAME).abs $(NAME).map $(NAME).s24 $(NAME).ngp
+	$(TULINK) -la -o $(NAME).abs ngpc.lcf $(LIBS_BEFORE) $(OBJS) $(LIBS_AFTER)
+	$(TUCONV) -Fs24 $(NAME).abs
+	$(S242NGP) $(NAME).s24
+	@test -f $(NAME).ngp || { echo "ERROR: s242ngp did not produce $(NAME).ngp"; exit 1; }
+
+%.cc900.asm: %.c $(HEADERS) makefile.cc900
+	$(CC900) -S $(CFLAGS) $< -o $@
+
+%.cc900opt.asm: %.cc900.asm $(CLASSES)/.built .cc900-passes
+	$(JAVA) -cp $(CLASSES) AsmOptimizer --dialect cc900 $(VERBOSEARG) $(PASSARG) $< $@
+
+# Changing CC900_PASSES re-runs the optimizer (the stamp only changes when the pass list does).
+.PHONY: cc900-force
+cc900-force:
+.cc900-passes: cc900-force
+	@printf '%s\n' '$(CC900_PASSES)' | cmp -s - $@ || printf '%s\n' '$(CC900_PASSES)' > $@
+
+# asm900 needs the flags the cc900 driver passes, including -GN <module> (the object differs without it).
+%.opt.rel: %.cc900opt.asm
+	$(ASM900) $(AFLAGS) -GN $(notdir $*) -o $@ '-$$' $<
+
+$(CLASSES)/.built: $(wildcard $(TRANSPILER)/AsmOptimizer*.java) $(TRANSPILER)/AsmPatterns.java
+	mkdir -p $(CLASSES)
+	$(JAVAC) -nowarn -Xprefer:source -cp $(CLASSES) -d $(CLASSES) -sourcepath $(TRANSPILER) \
+		$(TRANSPILER)/AsmOptimizer.java $(TRANSPILER)/AsmPatterns.java $(TRANSPILER)/AsmOptimizerCc900.java
+	touch $@
+
+.PHONY: all clean
+clean:
+	rm -f $(OBJS) $(patsubst %.opt.rel,%.cc900.asm,$(OBJS)) $(patsubst %.opt.rel,%.cc900opt.asm,$(OBJS)) \
+		$(NAME).abs $(NAME).map $(NAME).s24 $(NAME).ngp .cc900-passes
