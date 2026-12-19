@@ -69,7 +69,7 @@ public final class IsrRegisterPreservationTest {
         registers.setXSP(sp);
         memory.writeDword(sp, FAKE_RETURN);
         memory.trackStackAccess(sp);
-        registers.setPC(handler);
+        registers.setPC(handler); cpu.interruptEntry();
 
         long steps = 0;
         try {

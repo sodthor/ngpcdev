@@ -96,7 +96,7 @@ public final class XenonSync {
                     int h = mem.readDword(0x6FCC) & 0xFFFFFF;
                     if (h != 0 && !inIsr) {
                         int xsp = reg.getXSP() - 2; mem.writeWord(xsp, reg.getSR());
-                        xsp -= 4; mem.writeDword(xsp, reg.getPC()); reg.setXSP(xsp); reg.setPC(h);
+                        xsp -= 4; mem.writeDword(xsp, reg.getPC()); reg.setXSP(xsp); reg.setPC(h); cpu.interruptEntry();
                         inIsr = true; isrSp = xsp;
                     }
                 }

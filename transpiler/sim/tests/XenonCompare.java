@@ -110,7 +110,7 @@ public final class XenonCompare {
                 System.out.printf("VBL %d handler=%06X pc=%06X sp=%06X inIsr=%b%n", frame, h, reg.getPC(), reg.getXSP(), inIsr);
             if (h != 0 && !inIsr) {
                 int xsp = reg.getXSP() - 2; mem.writeWord(xsp, reg.getSR());
-                xsp -= 4; mem.writeDword(xsp, reg.getPC()); reg.setXSP(xsp); reg.setPC(h);
+                xsp -= 4; mem.writeDword(xsp, reg.getPC()); reg.setXSP(xsp); reg.setPC(h); cpu.interruptEntry();
                 inIsr = true; isrSp = xsp;
             }
         }

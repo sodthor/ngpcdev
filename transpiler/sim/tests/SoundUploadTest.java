@@ -275,7 +275,7 @@ public class SoundUploadTest {
                     stack -= 4;
                     memory.writeDword(stack, registers.getPC());
                     registers.setXSP(stack);
-                    registers.setPC(handler);
+                    registers.setPC(handler); cpu.interruptEntry();
                     interruptStack = stack;
                 }
             }

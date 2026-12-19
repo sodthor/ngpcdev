@@ -1,6 +1,6 @@
 package sim;
 
-/** Focused regression checks for the calibrated CPU/memory timing model. */
+/** Focused regression checks for the calibrated CPU/memory timing model (ngpcraft C++ bus_sim). */
 public final class TimingModelTest {
     private TimingModelTest() {}
 
@@ -16,33 +16,55 @@ public final class TimingModelTest {
         require(Memory.regionOf(0x200000) == Memory.Region.CART_ROM, "cart start");
         require(Memory.regionOf(0xFF0000) == Memory.Region.BIOS, "BIOS start");
 
-        // NOP in cartridge: 4 states * 2 clocks + one fetched byte * 3 clocks.
+        // NOP in cartridge, empty queue: the opcode byte is fetched at 4 clocks, then 2 states.
         byte[] nopRom = {0x00};
         Cpu nop = cpuAt(nopRom, 0x200000);
         nop.step();
-        require(nop.getCycles() == 11, "cart NOP timing: " + nop.getCycles());
+        require(nop.getCycles() == 8, "cart NOP timing: " + nop.getCycles());
 
-        // PUSH SR: 8 states * 2 + cart fetch 3 + one RAM word access 4.
-        Cpu push = cpuAt(new byte[] {0x02}, 0x200000);
-        push.step();
-        require(push.getCycles() == 23, "RAM data timing: " + push.getCycles());
+        // Data bus: one aligned word is one bus cycle; an odd word needs two.
+        Memory ram = new Memory(new byte[0]);
+        ram.beginInstruction(0, 0x200000);
+        ram.readWord(0x4000);
+        require(ram.endInstruction() == 4, "aligned word read");
+        ram.beginInstruction(0, 0x200000);
+        ram.readWord(0x4001);
+        require(ram.endInstruction() == 8, "odd word read");
+        ram.beginInstruction(0, 0x200000);
+        ram.readDword(0x4000);
+        require(ram.endInstruction() == 8, "aligned long read");
+        // A read and a write of the same word are two bus cycles (direction change).
+        ram.beginInstruction(0, 0x200000);
+        ram.readByte(0x4000);
+        ram.writeByte(0x4001, 1);
+        require(ram.endInstruction() == 8, "read then write in one word");
 
-        // Display-memory write wait is per access, not per byte.
-        Memory activeMemory = new Memory(new byte[0]);
-        activeMemory.beginInstruction(0);
-        activeMemory.writeWord(0x9000, 0x1234);
-        require(activeMemory.endInstruction() == 10, "active-display word write timing");
-
-        // The K2GE bus covers 0x8000-0xBFFF for write throttling, including
-        // registers/palettes as well as scroll-plane and character RAM.
-        activeMemory.beginInstruction(0);
-        activeMemory.writeDword(0x8000, 0x12345678);
-        require(activeMemory.endInstruction() == 10, "K2GE dword write timing");
-
+        // Display-memory write throttle is per access, and only during the active picture.
+        ram.beginInstruction(0, 0x200000);
+        ram.writeWord(0x9000, 0x1234);
+        require(ram.endInstruction() == 4 + NgpcTiming.VRAM_WRITE_WAIT, "active-display word write");
+        ram.beginInstruction(0, 0x200000);
+        ram.writeDword(0x8400, 0x12345678);
+        require(ram.endInstruction() == 8 + NgpcTiming.VRAM_WRITE_WAIT, "K2GE dword write");
+        // K2GE control registers (below 0x8200) are not throttled.
+        ram.beginInstruction(0, 0x200000);
+        ram.writeByte(0x8000, 1);
+        require(ram.endInstruction() == 4, "K2GE register write");
+        // VRAM reads are throttled too.
+        ram.beginInstruction(0, 0x200000);
+        ram.readWord(0x9000);
+        require(ram.endInstruction() == 4 + NgpcTiming.VRAM_READ_WAIT, "active-display VRAM read");
         // During VBlank the display bus is free.
-        activeMemory.beginInstruction(NgpcTiming.VISIBLE_CYCLES);
-        activeMemory.writeByte(0xBFFF, 0x55);
-        require(activeMemory.endInstruction() == 0, "VBlank write timing");
+        ram.beginInstruction(NgpcTiming.VISIBLE_CYCLES, 0x200000);
+        ram.writeByte(0xBFFF, 0x55);
+        require(ram.endInstruction() == 4, "VBlank write timing");
+
+        // Cartridge data is an 8-bit bus: every byte of a word is its own bus cycle.
+        byte[] cart = new byte[16];
+        Memory rom = new Memory(cart);
+        rom.beginInstruction(0, 0x4000);
+        rom.readWord(0x200000);
+        require(rom.endInstruction() == 8, "cartridge word read");
         System.out.println("TimingModelTest: PASS");
     }
 

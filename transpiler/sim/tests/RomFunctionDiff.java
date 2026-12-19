@@ -57,7 +57,13 @@ public final class RomFunctionDiff {
      *  without ABI information every register is compared in full. Set -Dabi=path/to/build.asm. */
     static int[] registerMasks(String asmPath, String fn) throws Exception {
         int[] mask = new int[4 * 4 + 4]; Arrays.fill(mask, -1);
-        if (asmPath == null) return mask;
+        applyAbiMasks(mask, asmPath, fn, false);
+        applyAbiMasks(mask, System.getProperty("abiNew"), fn, true);
+        return mask;
+    }
+
+    private static void applyAbiMasks(int[] mask, String asmPath, String fn, boolean maskClobbers) throws Exception {
+        if (asmPath == null) return;
         List<String> lines = Files.readAllLines(Path.of(asmPath), java.nio.charset.StandardCharsets.ISO_8859_1);
         for (int i = 0; i < lines.size(); i++) {
             if (!lines.get(i).trim().equalsIgnoreCase("_" + fn + ":")) continue;
@@ -66,12 +72,29 @@ public final class RomFunctionDiff {
                 if (!l.contains("function-abi:")) continue;
                 mask[0] = 0;                                   // XWA is caller-clobbered
                 if (l.contains("return=void")) mask[3] = 0;
-                else if (l.contains("return=i8")) mask[3] = 0xff;
-                else if (l.contains("return=i16")) mask[3] = 0xffff;
+                else if (l.contains("return=i8")) mask[3] &= 0xff;
+                else if (l.contains("return=i16")) mask[3] &= 0xffff;
+                if (maskClobbers && l.contains("clobbers=")) {
+                    String cl = l.substring(l.indexOf("clobbers=") + 9).trim();
+                    for (String r : cl.split(",")) applyClobberMask(mask, r.trim().toLowerCase(Locale.ROOT));
+                }
             }
             break;
         }
-        return mask;
+    }
+
+    private static void applyClobberMask(int[] mask, String r) {
+        if (r.equals("xbc")) mask[1] = 0; else if (r.equals("bc")) mask[1] &= 0xffff0000;
+        else if (r.equals("xde")) mask[2] = 0; else if (r.equals("de")) mask[2] &= 0xffff0000;
+        else if (r.equals("xix")) mask[16] = 0; else if (r.equals("ix")) mask[16] &= 0xffff0000;
+        else if (r.equals("xiy")) mask[17] = 0; else if (r.equals("iy")) mask[17] &= 0xffff0000;
+        else if (r.equals("xiz")) mask[18] = 0; else if (r.equals("iz")) mask[18] &= 0xffff0000;
+        else if (r.matches("[xr](wa|bc|de|hl)[1-3]")) {
+            int bank = r.charAt(r.length() - 1) - '0';
+            int pair = switch (r.substring(1, 3)) { case "wa" -> 0; case "bc" -> 1; case "de" -> 2; default -> 3; };
+            if (r.startsWith("x")) mask[bank * 4 + pair] = 0;
+            else mask[bank * 4 + pair] &= 0xffff0000;
+        }
     }
 
     /** First differing offset, or -1. An aligned dword that is a ROM address in both builds is a layout
@@ -93,9 +116,25 @@ public final class RomFunctionDiff {
         return (b[at] & 255) | (b[at + 1] & 255) << 8 | (b[at + 2] & 255) << 16 | (b[at + 3] & 255) << 24;
     }
 
+    static Map<String, Integer> symbols(Path map) throws Exception {
+        var s = new HashMap<String, Integer>(Pdroms3EnemiesMoveBench.symbols(map));
+        List<String> lines = Files.readAllLines(map, java.nio.charset.StandardCharsets.ISO_8859_1);
+        for (int i = 0; i < lines.size(); i++) {
+            String[] p = lines.get(i).strip().split("\\s+");
+            if (p.length >= 2 && p[0].startsWith("_") && p[1].matches("[0-9A-Fa-f]{4,6}"))
+                s.putIfAbsent(p[0].toUpperCase(Locale.ROOT), Integer.parseInt(p[1], 16));
+            else if (p.length == 1 && p[0].startsWith("_") && i + 1 < lines.size()) {
+                String[] n = lines.get(i + 1).strip().split("\\s+");
+                if (n.length >= 1 && n[0].matches("[0-9A-Fa-f]{4,6}"))
+                    s.putIfAbsent(p[0].toUpperCase(Locale.ROOT), Integer.parseInt(n[0], 16));
+            }
+        }
+        return s;
+    }
+
     public static void main(String[] a) throws Exception {
-        var s0 = Pdroms3EnemiesMoveBench.symbols(Path.of(a[1]));
-        var s1 = Pdroms3EnemiesMoveBench.symbols(Path.of(a[3]));
+        var s0 = symbols(Path.of(a[1]));
+        var s1 = symbols(Path.of(a[3]));
         int seeds = a.length > 5 ? Integer.parseInt(a[5]) : 300;
         List<String> clamp = List.of(System.getProperty("clamp", "nbe,nbb,nbs,nbx,boss,lastN").split(","));
         List<String> failures = new ArrayList<>();

@@ -196,7 +196,7 @@ public final class XenonBench {
                     if (h != 0 && !inIsr) {
                         int xsp = reg.getXSP() - 2; mem.writeWord(xsp, reg.getSR());
                         xsp -= 4; mem.writeDword(xsp, reg.getPC());
-                        reg.setXSP(xsp); reg.setPC(h);
+                        reg.setXSP(xsp); reg.setPC(h); cpu.interruptEntry();
                         inIsr = true;
                         isrSp = xsp;
                         isrStartCycles = cpu.getCycles();
@@ -376,7 +376,7 @@ public final class XenonBench {
             if (h != 0 && !inIsr) {
                 int xsp = reg.getXSP() - 2; mem.writeWord(xsp, reg.getSR());
                 xsp -= 4; mem.writeDword(xsp, reg.getPC());
-                reg.setXSP(xsp); reg.setPC(h);
+                reg.setXSP(xsp); reg.setPC(h); cpu.interruptEntry();
                 inIsr = true; isrSp = xsp;
             }
         }

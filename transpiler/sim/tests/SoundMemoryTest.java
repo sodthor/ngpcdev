@@ -76,8 +76,10 @@ public class SoundMemoryTest {
         }
         if (!registers.flagC() || registers.flagH() || registers.flagN()
                 || registers.flagV() != (count != 3)) throw new AssertionError("Block transfer flags");
-        if (cpu.getCycles() != ((operation & 1) != 0 ? 110 : 26)) {
-            throw new AssertionError("Block transfer cycles");
+        // Cartridge code, empty queue: two opcode bytes (8 clocks) plus the C++ core's block-copy
+        // cost: 8 states for one transfer; 14 clocks per iteration (+2 on the last) for a repeat.
+        if (cpu.getCycles() != ((operation & 1) != 0 ? 52 : 24)) {
+            throw new AssertionError("Block transfer cycles " + cpu.getCycles());
         }
     }
 }

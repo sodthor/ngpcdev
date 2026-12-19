@@ -27,7 +27,7 @@ public final class Pdroms3LoadDiagnostic {
                 if(handler==null)handler=Pdroms3ShootTest.symbols.get("_MYVBL");
                 if(handler==null)throw new AssertionError("missing VBL handler");
                 memory.writeWord(sp-2,registers.getSR());memory.writeDword(sp-6,pc);
-                registers.setXSP(sp-6);registers.setPC(handler);inInterrupt=true;
+                registers.setXSP(sp-6);registers.setPC(handler); Pdroms3ShootTest.cpu.interruptEntry();inInterrupt=true;
                 int budget=0;while(registers.getPC()!=pc && budget++<100000)step();
                 if(registers.getPC()!=pc||registers.getXSP()!=sp)throw new AssertionError("VBL return");
                 inInterrupt=false;interruptCycles+=getCycles()-start;interruptCount++;
