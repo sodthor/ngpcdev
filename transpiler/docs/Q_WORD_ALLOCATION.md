@@ -92,38 +92,41 @@ PDROMS3 renderer is unchanged at 93,434.1 modeled cycles. ROM savings against
 saved inputs: PDROMS3 6 bytes, PDROMS4 24 bytes, MIX 6 bytes; MODE7 ROM is
 byte-identical. SAMPLE_2/bomberman build dependencies were updated, but those
 projects were not included in this increment's runtime validation.
-## Byte lanes (`allocateFreeQLanes`)
+## Byte lanes and stack-slot promotion (`allocateFreeQLanes`)
 
-A banked word home whose uses include byte aliases (`RA1`/`RW1`, ...) maps onto the byte lanes of the same
-Q word: the high alias to `q<first letter of the host pair>`, the low alias to `q<second letter>`
-(host BC: `RC1` -> `QC`, `RB1` -> `QB`). Only the general registers WA/BC/DE/HL have byte lanes (`QA QW QC QB
-QE QD QL QH`); index registers keep word homes only. `AsmPatterns.registerBytes` now knows the eight names
-(physical bytes 2 and 3 of the long register), so every lane-tracking pass sees a write to `QA` as a write to
-that byte, not as nothing.
+`AsmPatterns.registerBytes` models all 7 Q-words (`qwa qbc qde qhl qix qiy qiz`) and all 14 Q-byte lanes:
+the 8 GP byte lanes (`qw qa qb qc qd qe qh ql`) and the 6 index byte lanes (`qixh qixl qiyh qiyl qizh qizl`,
+TLCS-900 register-file addresses `0xF2..0xFB`). Every lane-tracking pass, `dataflowInstruction`,
+`foldLoadIntoImmediateCompare`, `foldPushRegistersAndStack` (`push q<pair>`), and `AsmOptimizerCalleeSummaries`
+sees all of them consistently.
 
-Legal byte uses are the R-direct forms with one home operand and one ordinary byte register or an immediate:
-`LD`, `ADD/SUB/ADC/SBC/AND/OR/XOR/CP r,home`, `INC/DEC n,home`. Each name (word, high byte, low byte) must be
-written before it is read on every path. Memory, address, two-R, ALU-destination and long-alias uses keep the
-home banked.
+`allocateFreeQLanes` runs late (after `promoteShortByteTempToW` and the other scratch-register promotions,
+followed by `foldLoadIntoImmediateCompare[q-lanes]`, `removeUnusedRegisterSaves[late]`, and
+`compactPrivateLeafFrames[final]`). It handles both leaf and non-leaf functions (using callee-preservation
+summaries for callee-saved hosts `qbc..qiz`, and leaf-only zero-cost caller-saved hosts `qwa`/`qhl` when
+`; function-abi: ... clobbers=xwa,xhl` permits) in two phases:
 
-Measured cost (simulator, 3 clocks per ROM byte): `LD A,QA` = `LD A,RA1` = 3 bytes / 17 cycles; the stack
-slot they replace is 29 cycles. A Q home saves nothing per access over a banked home. The gain is the save:
-`PUSH BC ; PUSH RHL2` (+ pops) -> `PUSH XBC`, 6 -> 2 bytes and 58 -> 46 cycles per call.
+1. **Private stack spill slot promotion (`(xsp+N)` → Q):** moves hot, unescaped, write-before-read private
+   stack slots into free Q hosts — packing pairs of 1-byte slots into high/low Q bytes and mapping 2-byte /
+   mixed 16+8-bit slots onto Q-word + low/high Q-byte. Measured simulator cost: `(xsp+N)` is 29–39 cycles vs
+   17–27 cycles for a Q register (−12 to −16 cycles on every access), against +8 cycles once for growing
+   `push pair` → `push xpair` (or 0 cycles for `CALLER_FREE` / `ALREADY_X`). `incw/decw (xsp+N)` is kept on
+   the stack because 16-bit memory inc/dec sets flags whereas 16-bit register inc/dec does not.
+2. **Banked home reassignment (`rwa1..rhl2` + byte aliases → Q):** absorbs remaining banked word/byte homes
+   (including `cp home, imm`, `alu home, imm`, index Q-byte hosts, and word-defined/byte-read homes via
+   per-lane CFG definition proof) to eliminate `push/pop rwa1` (−6 bytes, −50 to −58 cycles per call).
 
-### Pipeline position matters
+### Results (all 5 LLVM projects rebuilt from `.ll`)
 
-`allocateFreeQWords` (word homes only) keeps its original position. The byte variant runs late, after
-`promoteShortByteTempToW` and the other scratch-register promotions. Run early it claimed homes that those
-passes would have moved into the free scratch bytes `W`/`H`, which is better than any Q lane (Xenon
-`boss_eye_hit` became 27 % slower and needed two extra saves). A second
-`foldLoadIntoImmediateCompare[q-lanes]` follows it, because `LD A,QC ; CP A,imm` -> `CP QC,imm` has to hold
-for Q lanes exactly as for banked bytes (without it `bonusMove` lost one instruction per loop iteration and
-ran 0.76 % slower).
-
-### Results
-
-Static, all five LLVM projects rebuilt from their `.ll`: byte lanes fire in Xenon only (4 homes, 30 Q-byte
-instructions); PDROMS3, Bomberman, MIX and MODE7 have no remaining candidates after scratch promotion.
-Every changed function was compared old against new in the simulator with `sim.tests.RomFunctionDiff`
-(random RAM, registers, arguments; RAM, video, I/O and registers compared): no behavioural difference, no
-function slower.
+- **PDROMS3:** ROM −88 B (`1,423,725 → 1,423,637`), Q-insns `5 → 272` (`171` Q-byte); `showSprites` −3.60%
+  (`Pdroms3SpriteBench`, 36 states; −6.98% over 40 random seeds), `enemiesMove` −1.88% (`3000` random cases) /
+  −1.49% (`18` scenarios), `playerMove` −2.87%, `bonusMove` −2.42%, `shootsMove` −1.73%; `PdromsBuildTest` PASS.
+- **Xenon:** ROM −911 B (`388,391 → 387,480`), Q-insns `47 → 1,950` (`1,153` Q-byte, `53` `push q*`);
+  `XenonBench` (600 matched gameplay frames, 0 VRAM/pixel/DMA diffs): −1.80% total active cycles (−1.85M cy),
+  −2.00% p95, `ship_probe_cells` −8.06%, `enemies_update` −6.56%, `SetSpriteEx` −4.91%, `mapobj_rates_update`
+  −1.59%; 60 Hz real-time (30 s): +0.90% achieved FPS (`25.90 → 26.13 fps`).
+- **Bomberman:** ROM −112 B, Q-insns `28 → 342` (`240` Q-byte); `loadGfx` −5.13%, `setMainSprite` −4.87%,
+  `setSprite` −4.21%, `isFree` −3.38%, `moveChar` −2.56%.
+- **MIX:** ROM −158 B, Q-insns `9 → 200` (`136` Q-byte); `dm_step` −10.95%, `gems_showBoard` −6.02%, `tele`
+  −3.50%, `dynamate_update` −2.42%.
+- **MODE7:** 0 remaining candidates (unchanged).

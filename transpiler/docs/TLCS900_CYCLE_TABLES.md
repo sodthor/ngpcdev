@@ -1,5 +1,10 @@
 # TLCS-900/H instruction and addressing cycle tables
 
+> **Superseded (2026-12-17).** The additive model described below (3 clocks per fetched
+> cartridge byte, 4 per data access, 10 per display write, flat states) was replaced by
+> the ngpcraft C++ core's event-driven bus model. See `SIMULATOR_TIMING.md`. This file is
+> kept for its Toshiba/inventory background only; its charge-site appendix is obsolete.
+
 ## Scope and reliability
 
 Target: TLCS-900/H, NGPC TMP93C141, maximum mode. These values do **not** apply

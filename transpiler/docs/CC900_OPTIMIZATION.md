@@ -17,15 +17,44 @@ translates back. Anything it cannot model is passed through untouched.
 java -cp <classes> AsmOptimizer --dialect cc900 [--passes a,b|none] [-v] in.asm [out.asm] [--pre-opt-output pre.asm]
 ```
 
-- No `--passes`: `AsmOptimizerCc900.DEFAULT_PASSES` (currently `foldByteLoadsToHighLanes`).
+- No `--passes`: `AsmOptimizerCc900.DEFAULT_PASSES` — twenty-one passes reviewed across all eight cc900 projects in
+  this repo: the original 7 (`eliminateRedundantRegReload`, `foldPushImmediate`, `foldDirectLoadCopies`,
+  `foldComputedRegisterCopies`, `foldByteLoadsToHighLanes`, `mergeConsecutiveImmediateOps`,
+  `foldAddSubToIncDec[cfg]`), 13 bank-0 dataflow/peephole passes (`narrowDeadUpperImmediateLoads`,
+  `forwardAvailableStackStores[late]`, `foldDeadLoadRegisterCopy[pre-q]`, `eliminateDeadPrivateStackStores[late]`,
+  `forwardOrdinaryBankCopySources[late]`, `eliminateAvailableRegisterCopies[late]`, `foldDeadRegisterCopyIntoUses`,
+  `foldJumpToBareRet`, `foldMemoryAluRmw`, `selectTier2Instructions`, `eliminateKnownZeroExtensions`,
+  `foldPushRegistersAndStack`, `foldPushMemory`), plus `promoteCc900StackSlots` (`AsmOptimizerCc900StackAlloc`),
+  which promotes hot non-escaped local frame slots and read-only incoming stack arguments into callee-saved
+  bank-1/bank-2 registers (`XWA1..XHL2` / `RWA1..RHL2` / `QWA1..QHL2` / `RA1..QH2`, pushed at entry and popped
+  before every `ret`) or already-saved bank-0 `QIZ`.
 - `--passes none`: translate and re-emit only. The result assembles to the same code as the input.
 - Unknown passes, and passes in `REJECTED_PASSES`, are refused. The tool exits with code 2 and writes nothing
   when any internal check fails (lost or reordered verbatim block, undefined jump target, unknown symbol).
 - Line endings are preserved. `asm900` rejects LF-only files ("Illegal source file format").
 
-PDROMS3: `makecc900opt.bat` runs the whole flow into `cc900opt\` (the plain `makecc900.bat` build is
-untouched). `CC900_PASSES=none makecc900opt.bat` reproduces the vendor ROM byte for byte
-(SHA-256 `3FFCB7E0…6ED57`).
+All eight cc900 projects (`pdroms3`, `xenon`, `bomberman`, `mix`, `mode7`, `monex`, `pdroms4`, `SAMPLE_2`)
+provide a `makefile.cc900` that runs the whole flow on Linux, calling the Windows tools in `T900/BIN`
+through wine:
+
+```
+cd src/pdroms3
+make -f makefile.cc900                     # builds PDROMS3_CC900_OPT.ngp
+make -f makefile.cc900 CC900_PASSES=none   # translate and re-emit only
+make -f makefile.cc900 -j4 VERBOSE=1       # parallel build, per-pass optimizer statistics
+make -f makefile.cc900 clean
+```
+
+- The ROM is `<NAME>_OPT.ngp` in the project directory next to the plain `<NAME>.ngp`; no subfolder is
+  created. Objects are `<name>.opt.rel`, so they never collide with the `.rel` files of the plain makefile.
+  Intermediates are kept for inspection: `<name>.cc900.asm` (compiler output) and `<name>.cc900opt.asm`.
+- `CC900_PASSES=none` reproduces the vendor ROM byte for byte (e.g. PDROMS3 SHA-256 `3FFCB7E0…6ED57`);
+  all eight projects were checked this way. Changing `CC900_PASSES` re-runs only the optimizer, the
+  assembler and the link; changing a `.c` file recompiles only that file.
+- The optimizer classes are compiled into `$(CLASSES)` (default `/tmp/ngpc-cc900-classes`), so the
+  checked-in `.class` files in `transpiler/` stay untouched. Other overrides: `T900`, `WINE`, `JAVA`, `JAVAC`.
+- Generated `.mh`/`.h` data files must already exist (the plain makefile's `Bin2C`/`CodeSprites` rules are
+  not repeated here).
 
 `asm900` must be given the flags the cc900 driver uses, including `-GN <module>`, which changes the object
 (2,223 bytes differ without it): `asm900 -Nb2 -I . -XE -GN name -zc -O1 -o name.rel -$ name.asm`.
@@ -37,10 +66,38 @@ Only compiler-generated functions (tab-indented, lower-case mnemonics) made of t
 sla sll sra srl bit mul muls div scc cal j ret`, with the modelled registers (`xwa`…`xsp`, their 16/8-bit
 parts, `ixh/ixl`…), and local labels `Ln`.
 
-A second step additionally accepts q-lane registers (`qa`, `qizh`, …) and `ldirw ldiw set res neg`, but
-runs only `FOREIGN_SAFE_PASSES`: passes whose rewrite is an exact adjacent-instruction window that tracks no
-other register state. The optimizer's alias model has no q byte lanes, so any pass that tracks register
-contents across instructions must not see them.
+A second step additionally accepts q-lane registers (`qa`, `qizh`, …) and extra non-branch compiler forms
+(`ldirw ldiw ldib set res neg cpl divs addb subb andb andw orb orw xorb xorw sraw`), and runs
+`FOREIGN_SAFE_PASSES` (all twenty-one default passes). Because `checkSupported()` guarantees every translated
+function is free of banked registers and bank switches, `AsmOptimizerCc900` injects `BANK_ZERO_ABI` together
+with `PARTIAL_MODULE_MARKER` (`; cc900-partial-module`, which disables closed-world caller proofs across
+separate `.c` translation units). Every pass treats unmodelled ops, Q-lane registers (including `qixh..qizl`),
+conditional calls (`callc`), register-argument runtime helpers (`callh`, e.g. `C9H_mulls`/`C9H_divls`),
+conditional returns (`retc`), and sized auto-increment modes (`(XHL+:2)`) conservatively as barriers.
+
+`promoteCc900StackSlots` (`AsmOptimizerCc900StackAlloc.java`) promotes hot 8/16/32-bit private frame locals
+(below any `lda reg, XSP+N` escaped local address, with per-byte CFG defined-before-read proof) and read-only
+incoming stack arguments (with entry scratch-register deadness proof) into callee-saved bank-1/bank-2 registers
+(`XWA1..XHL2`, packing up to 4 byte lanes / 2 words / 1 reused 32-bit slot per `push XxxN`/`pop XxxN`) or
+zero-cost already-saved `QIZ`. Because Toshiba cc900, `C900ML.LIB`, `system.lib`, NGPC BIOS (bank 3), and
+cc900 ISRs never touch banks 1 or 2, entry `push` / exit `pop` preserves bank-1/2 registers across all calls,
+recursion, and interrupts without touching any bank-0 register. Entry pushes are placed before `lda XSP, XSP-N`
+so local frame displacements (including `lda`) never change, while non-promoted incoming arguments shift by the
+pushed byte count.
+
+Verified across all eight cc900 projects (`pdroms3`, `xenon`, `mix`, `pdroms4`, `bomberman`, `mode7`, `monex`,
+`SAMPLE_2`): `--passes none` reproduces the vendor `cc900 -c` ROM bit-for-bit on all eight; the twenty-one
+default passes shrink all eight (`xenon` −1,324 B, `mix` −674 B, `pdroms3` −228 B, `bomberman` −200 B,
+`mode7` −66 B, `pdroms4` −66 B, `SAMPLE_2` −29 B, `monex` −27 B — −2,614 B total) with zero VRAM/pixel/DMA
+diffs in `XenonBench` (600 matched frames, **−2.44% active cycles / −3.43% p95 / 30fps budget 88.3% → 90.3%**)
+and passing `RomFunctionDiff` checks (`mix/InitNGPC` −32.29%, `bomberman/SetSprite` −8.94%,
+`bomberman/setMainSprite` −8.71%, `pdroms4/SetSprite` −6.94%, `pdroms3/showSprites` −6.41%,
+`mix/PutTile` −6.25%, `bomberman/SetSpritePosition` −5.94%, `pdroms3/enemiesMove` −4.66%, `mix/GetTile` −4.08%,
+`SAMPLE_2/setTile` −3.96%, `mix/vexed_push` −3.72%, `mix/vexed_gravity` −2.91%, `pdroms3/playerMove` −2.86%,
+`pdroms3/showScore` −2.30%, `SAMPLE_2/fillColumn` −1.50%, `pdroms3/shootsMove` −1.41%, `mode7/update` −0.97%,
+`pdroms4/updateGfxLayer` −0.32%, `bomberman/showBoard` −0.27%). Cycle figures come from the simulator's bus model
+(`docs/SIMULATOR_TIMING.md`), which replaced the earlier flat additive model on 2026-12-17, so they are not comparable
+with figures quoted before that date.
 
 Kept verbatim, byte for byte and in order: data and other sections, directives, inline-assembly functions
 (space-indented or upper-case instructions), interrupt handlers (`reti`), `jp`/`jr`/`djnz`/`nop`/`swi`/`ldf`,
@@ -88,8 +145,8 @@ homes, pointer regions, frame promotion, …) targets LLVM-backend patterns and 
 ## Instruction forms
 
 Surveying 30 cc900 files against 8 LLVM-built files shows nearly the same mnemonics; the differences are in
-operand forms. Each was measured in the simulator against what the backend emits (bytes / cycles, 3 clocks
-per ROM byte):
+operand forms. Each was measured in the simulator against what the backend emits (bytes / cycles; figures in this
+table come from the earlier flat model, 3 clocks per ROM byte, and are indicative only):
 
 | cc900 form | LLVM sequence | Saves | Status |
 |---|---|---|---|
