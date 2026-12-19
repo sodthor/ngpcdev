@@ -37,7 +37,7 @@ public final class Sample2MovementTest {
             if(cyc>=nextVbl){ nextVbl+=cyclesPerVbl;
                 int h=mem.readDword(0x6FCC)&0xFFFFFF;
                 if(h!=0 && !inIsr){ int xsp=reg.getXSP(); xsp-=2; mem.writeWord(xsp,reg.getSR());
-                    xsp-=4; mem.writeDword(xsp,reg.getPC()); reg.setXSP(xsp); reg.setPC(h); inIsr=true; isrSp=xsp; }
+                    xsp-=4; mem.writeDword(xsp,reg.getPC()); reg.setXSP(xsp); reg.setPC(h); cpu.interruptEntry(); inIsr=true; isrSp=xsp; }
                 vbl++;
                 // let the game boot a few frames before holding the direction
                 jp[0] = (vbl>8)? dir : 0;
