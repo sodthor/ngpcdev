@@ -67,7 +67,7 @@ public final class BombermanDrive {
                     xsp -= 2; mem.writeWord(xsp, reg.getSR());
                     xsp -= 4; mem.writeDword(xsp, reg.getPC());
                     mem.trackStackAccess(xsp);
-                    reg.setXSP(xsp); reg.setPC(h);
+                    reg.setXSP(xsp); reg.setPC(h); cpu.interruptEntry();
                     inIsr = true; isrSp = xsp;   // block re-entry until RETI
                 }
                 vbl++;

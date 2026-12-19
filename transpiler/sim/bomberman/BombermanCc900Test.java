@@ -305,7 +305,7 @@ public final class BombermanCc900Test {
                     m.mem.writeWord(savedSp - 2, savedSr);
                     m.mem.writeDword(savedSp - 6, savedPc);
                     m.mem.trackStackAccess(savedSp - 6);
-                    m.reg.setXSP(savedSp - 6); m.reg.setPC(handler);
+                    m.reg.setXSP(savedSp - 6); m.reg.setPC(handler); m.cpu.interruptEntry();
                     inIsr = true;
                 }
             }
