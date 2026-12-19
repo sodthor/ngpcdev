@@ -134,7 +134,7 @@ public final class Mode7UpdateBench {
             if (cpu.getCycles() >= nextVbl) {
                 nextVbl += CYCLES_PER_VBL;
                 vblCount++;
-                fireVbl(reg, mem, romEnd);
+                fireVbl(cpu, reg, mem, romEnd);
             }
 
             int pc = reg.getPC();
@@ -197,7 +197,7 @@ public final class Mode7UpdateBench {
                 if (cpu.getCycles() >= nextVbl) {
                     nextVbl += CYCLES_PER_VBL;
                     vblCount++;
-                    fireVbl(reg, mem, romEnd);
+                    fireVbl(cpu, reg, mem, romEnd);
                 }
                 recordFunctionCalls(reg.getPC(), callStats, divluAddr, divlsAddr, divuAddr, divAddr);
                 cpu.step(); instrCount++; instrRef[0] = instrCount;
@@ -230,7 +230,7 @@ public final class Mode7UpdateBench {
                 if (cpu.getCycles() >= nextVbl) {
                     nextVbl += CYCLES_PER_VBL;
                     vblCount++;
-                    fireVbl(reg, mem, romEnd);
+                    fireVbl(cpu, reg, mem, romEnd);
                 }
                 int pc = reg.getPC();
                 if (pc == updateAddr) { nextFound = true; break; }
@@ -309,7 +309,7 @@ public final class Mode7UpdateBench {
         return found;
     }
 
-    private static void fireVbl(Registers reg, Memory mem, int romEnd) {
+    private static void fireVbl(Cpu cpu, Registers reg, Memory mem, int romEnd) {
         int handler = mem.readDword(VBL_VECTOR_ADDR) & 0xFFFFFF;
         if (handler == 0 || handler < ROM_BASE || handler >= romEnd) return;
         int xsp = reg.getXSP();
@@ -317,7 +317,7 @@ public final class Mode7UpdateBench {
         xsp -= 4; mem.writeDword(xsp, reg.getPC());
         mem.trackStackAccess(xsp);
         reg.setXSP(xsp);
-        reg.setPC(handler);
+        reg.setPC(handler); cpu.interruptEntry();
     }
 
     private static String baseName(String p) {

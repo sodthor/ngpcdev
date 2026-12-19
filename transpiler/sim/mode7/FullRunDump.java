@@ -36,7 +36,7 @@ public final class FullRunDump {
                     int xsp = reg.getXSP();
                     xsp -= 2; mem.writeWord(xsp, reg.getSR());
                     xsp -= 4; mem.writeDword(xsp, reg.getPC());
-                    reg.setXSP(xsp); reg.setPC(h);
+                    reg.setXSP(xsp); reg.setPC(h); cpu.interruptEntry();
                 }
                 vbl++;
             }

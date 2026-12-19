@@ -140,7 +140,7 @@ public final class Mode7MotionBench {
             if (cpu.getCycles() >= nextVbl) {
                 nextVbl += cyclesPerVbl;
                 vblCount++;
-                fireVbl(registers, memory);
+                fireVbl(cpu, registers, memory);
                 if (instr[0] >= warmupF && frame[0] < totalFrames) frame[0]++;
                 if (frame[0] >= totalFrames) break; // script exhausted → done
             }
@@ -161,7 +161,7 @@ public final class Mode7MotionBench {
                     if (cpu.getCycles() >= nextVbl) {
                         nextVbl += cyclesPerVbl;
                         vblCount++;
-                        fireVbl(registers, memory);
+                        fireVbl(cpu, registers, memory);
                         if (instr[0] >= warmupF && frame[0] < totalFrames) frame[0]++;
                     }
                 }
@@ -237,7 +237,7 @@ public final class Mode7MotionBench {
     }
 
     // --- VBL: push SR then PC, jump to handler at vector 0x6FCC (RETI restores) ---
-    private static void fireVbl(Registers reg, Memory mem) {
+    private static void fireVbl(Cpu cpu, Registers reg, Memory mem) {
         int handler = mem.readDword(VBL_VECTOR_ADDR) & 0xFFFFFF;
         if (handler == 0) return;
         int xsp = reg.getXSP();
@@ -245,7 +245,7 @@ public final class Mode7MotionBench {
         xsp -= 4; mem.writeDword(xsp, reg.getPC());
         mem.trackStackAccess(xsp);
         reg.setXSP(xsp);
-        reg.setPC(handler);
+        reg.setPC(handler); cpu.interruptEntry();
     }
 
     // --- reference model: recompute expected tile RAM from live camera state ---
