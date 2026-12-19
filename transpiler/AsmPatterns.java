@@ -12,13 +12,13 @@ final class AsmPatterns {
     record Instruction(String op, String left, String right) {}
 
     private static final Pattern PATTERN_DEAD_AFTER_SPECIAL = Pattern.compile(
-        "\\b(?:sr|rfp|f|[rq](?:wa|bc|de|hl|ix|iy|iz|sp|[wabcdehl])[0-9]*|x(?:wa|bc|de|hl)[0-3])\\b");
+        "\\b(?:sr|rfp|f|[rq](?:wa|bc|de|hl|ix|iy|iz|sp|i[xyz][hl]|[wabcdehl])[0-9]*|x(?:wa|bc|de|hl)[0-3])\\b");
     private static final Pattern PATTERN_SR_RFP_F = Pattern.compile("\\b(?:sr|rfp|f)\\b");
     private static final Pattern PATTERN_SR_RFP_F_SP = Pattern.compile("\\b(?:sr|f|rfp|sp|qsp)\\b");
     private static final Pattern PATTERN_BANK_SWITCH_OP = Pattern.compile("(?:incf|decf|ldf|ex|exx)\\b");
     private static final Pattern PATTERN_SPECIAL_RQ = Pattern.compile(
-        "\\b[rq](?:wa|bc|de|hl|ix|iy|iz|sp|[wabcdehl])[0-9]*\\b");
-    private static final Pattern PATTERN_AUTO_POST = Pattern.compile("\\([^)]*(?:[+-]{2}|[+-]\\s*\\))");
+        "\\b[rq](?:wa|bc|de|hl|ix|iy|iz|sp|i[xyz][hl]|[wabcdehl])[0-9]*\\b");
+    private static final Pattern PATTERN_AUTO_POST = Pattern.compile("\\([^)]*(?:[+-]{2}|[+-]\\s*\\)|[+-]:|:[+-])");
     private static final Pattern PATTERN_AUTO_PRE = Pattern.compile("\\(\\s*[+-]");
     private static final Pattern PATTERN_MUL_DIV_PREFIX = Pattern.compile("(?:mul|muls|div|divs)\\s+.*");
     private static final Pattern PATTERN_LDIR_LDDR = Pattern.compile("(?:ldirw?|lddrw?) \\(xde[+-]\\),\\s*\\(xhl[+-]\\)");
@@ -68,17 +68,22 @@ final class AsmPatterns {
             for (int b = 0; b <= 3; b++) {
                 allRegs.add("x" + p + b);
                 allRegs.add("r" + p + b);
+                allRegs.add("q" + p + b);
             }
         }
         for (String p : idxPairs) {
             allRegs.add("x" + p); allRegs.add(p); allRegs.add("q" + p);
             allRegs.add(p + "h"); allRegs.add(p + "l");
+            allRegs.add("q" + p + "h"); allRegs.add("q" + p + "l");
         }
         for (String s : singleBytes) {
             allRegs.add(s);
             // Upper-half byte lanes of the GP registers (QA, QW, QC, ...): physical bytes 2 and 3.
             allRegs.add("q" + s);
-            for (int b = 0; b <= 3; b++) allRegs.add("r" + s + b);
+            for (int b = 0; b <= 3; b++) {
+                allRegs.add("r" + s + b);
+                allRegs.add("q" + s + b);
+            }
         }
         for (String r : allRegs) {
             regBytes.put(r, Set.copyOf(computeRegisterBytes(r)));
@@ -121,13 +126,26 @@ final class AsmPatterns {
     private static Set<String> computeRegisterBytes(String name) {
         String group;
         int bank = 0, first = 0, count;
-        Matcher explicit = Pattern.compile("(x|r)(wa|bc|de|hl|[wabcdehl])([0-3])").matcher(name);
+        Matcher explicit = Pattern.compile("(x|r|q)(wa|bc|de|hl|[wabcdehl])([0-3])").matcher(name);
         String base = name;
         if (explicit.matches()) {
+            String kind = explicit.group(1);
             base = explicit.group(2);
             bank = Integer.parseInt(explicit.group(3));
-            count = explicit.group(1).equals("x") ? 4 : base.length();
-            if (explicit.group(1).equals("x") && base.length() != 2) return Set.of();
+            if (kind.equals("x")) {
+                if (base.length() != 2) return Set.of();
+                count = 4;
+            } else if (kind.equals("q")) {
+                if (base.length() == 2) {
+                    first = 2;
+                    count = 2;
+                } else {
+                    first = (base.equals("a") || base.equals("c") || base.equals("e") || base.equals("l")) ? 2 : 3;
+                    count = 1;
+                }
+            } else {
+                count = base.length();
+            }
         } else if (name.matches("q(?:wa|bc|de|hl|ix|iy|iz)")) {
             base = name.substring(1);
             first = 2;
@@ -136,6 +154,11 @@ final class AsmPatterns {
             // QW/QA, QB/QC, QD/QE, QH/QL: the two bytes of the upper word, high byte first by name.
             base = name.substring(1);
             first = (base.equals("a") || base.equals("c") || base.equals("e") || base.equals("l")) ? 2 : 3;
+            count = 1;
+        } else if (name.matches("qi[xyz][hl]")) {
+            // QIXH/QIXL, QIYH/QIYL, QIZH/QIZL: upper-half byte lanes of the index registers.
+            base = name.substring(1, 3);
+            first = name.endsWith("h") ? 3 : 2;
             count = 1;
         } else {
             count = width(name) / 8;
@@ -153,7 +176,7 @@ final class AsmPatterns {
             case "h", "l", "hl" -> "hl";
             default -> base;
         };
-        if (!name.matches("q[wabcdehl]") && (base.equals("w") || base.equals("b") || base.equals("d") || base.equals("h"))) first = 1;
+        if (!name.matches("q[wabcdehl][0-3]?") && (base.equals("w") || base.equals("b") || base.equals("d") || base.equals("h"))) first = 1;
         Set<String> bytes = new HashSet<>();
         for (int i = first; i < first + count; i++) bytes.add(group + bank + ":" + i);
         return bytes;
@@ -177,7 +200,7 @@ final class AsmPatterns {
     private static final Set<String> REPEATED_ZERO_ALLOWED_OPS = Set.of(
         "ld", "lda", "add", "sub", "adc", "sbc", "and", "or", "xor", "cp", "inc", "dec",
         "sla", "sra", "srl", "extz", "exts", "scc", "bit", "push", "pushw", "pop", "nop");
-    private static final Pattern PATTERN_PAREN_SIGN = Pattern.compile("\\([^)]*[+-]\\)");
+    private static final Pattern PATTERN_PAREN_SIGN = Pattern.compile("\\([^)]*(?:[+-]\\)|[+-]:|:[+-])");
 
     static boolean isIdentChar(char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
@@ -275,6 +298,7 @@ final class AsmPatterns {
             for (int k = i + 1; k < len; k++) {
                 char c = s.charAt(k);
                 if (c == ')') break;
+                if (c == ':') return true;
                 if (c == '+' || c == '-') {
                     if (k + 1 < len && (s.charAt(k + 1) == '+' || s.charAt(k + 1) == '-')) return true;
                     int m = k + 1;
@@ -1299,12 +1323,47 @@ final class AsmPatterns {
             }
             if (use.op().equals("add") && use.left().equals(pointer)) {
                 var immediate = AsmOptimizer.parseAsmImmediate(use.right());
-                if (immediate.isEmpty() || immediate.getAsLong() < 0 || immediate.getAsLong() > 65535
-                        || base + immediate.getAsLong() > 0xffffff
-                        || !AsmOptimizer.flagsAreDeadAfterLine(out, at, label)) continue;
-                out.set(i, emit(out.get(i), "lda " + pointer + ", " + symbol.group(1) + "+" + (base + immediate.getAsLong())));
-                out.set(at, emit(out.get(at), "; folded symbolic base offset"));
-                i--;
+                if (immediate.isPresent()) {
+                    if (immediate.getAsLong() < 0 || immediate.getAsLong() > 65535
+                            || base + immediate.getAsLong() > 0xffffff
+                            || !flagsDeadAlongSuccessors(out, at)) continue;
+                    out.set(i, emit(out.get(i), "lda " + pointer + ", " + symbol.group(1) + "+" + (base + immediate.getAsLong())));
+                    out.set(at, emit(out.get(at), "; folded symbolic base offset"));
+                    i--;
+                    continue;
+                }
+                // Associative constant offset across register add:
+                // `lda xhl, _sym[+base] ; add xhl, xwa ; inc/dec k, xhl` (or `add xhl, imm`)
+                // -> `lda xhl, _sym+(base+delta) ; add xhl, xwa` when flags are dead.
+                if (width(use.right()) == 32 && !use.right().equals(pointer)) {
+                    int at2 = at + 1;
+                    while (at2 < out.size() && parsedAt(out, at2).op().isEmpty()) at2++;
+                    if (at2 < out.size()) {
+                        Instruction use2 = parsedAt(out, at2);
+                        long delta = 0;
+                        boolean matched = false;
+                        if ((use2.op().equals("inc") || use2.op().equals("dec"))
+                                && use2.right().equals(pointer) && use2.left().matches("[1-8]")
+                                && flagsDeadAlongSuccessors(out, at)) {
+                            delta = Long.parseLong(use2.left()) * (use2.op().equals("inc") ? 1 : -1);
+                            matched = true;
+                        } else if (use2.op().equals("add") && use2.left().equals(pointer)) {
+                            var imm2 = AsmOptimizer.parseAsmImmediate(use2.right());
+                            if (imm2.isPresent() && imm2.getAsLong() >= 0 && imm2.getAsLong() <= 65535
+                                    && flagsDeadAlongSuccessors(out, at2)) {
+                                delta = imm2.getAsLong();
+                                matched = true;
+                            }
+                        }
+                        if (matched && base + delta >= 0 && base + delta <= 0xffffff) {
+                            long nb = base + delta;
+                            out.set(i, emit(out.get(i), "lda " + pointer + ", " + symbol.group(1) + (nb == 0 ? "" : "+" + nb)));
+                            out.set(at2, emit(out.get(at2), "; folded symbolic base offset across add"));
+                            i--;
+                            continue;
+                        }
+                    }
+                }
                 continue;
             }
             if (!use.op().equals("ld")) continue;
@@ -1425,11 +1484,16 @@ final class AsmPatterns {
     static List<String> selectTier2Instructions(List<String> lines) {
         var out = workingCopy(lines);
         if (!lines.contains(BANK_ZERO_ABI)) return out;
+        boolean protectedFn = false;
         for (int i = out.size() - 1; i >= 0; i--) {
+            String raw = out.get(i);
+            if (raw.startsWith(AsmOptimizer.PROTECTED_END)) protectedFn = true;
+            if (raw.startsWith(AsmOptimizer.PROTECTED_BEGIN)) { protectedFn = false; continue; }
             Instruction n = parsedAt(out, i);
             String reg = n.left();
             var imm = AsmOptimizer.parseAsmImmediate(n.right());
-            if (n.op().equals("and") && imm.isPresent() && flagsDeadAlongSuccessors(out, i)) {
+            if (n.op().equals("and") && imm.isPresent()
+                    && (flagsDeadAlongSuccessors(out, i) || (!protectedFn && saveFlagsKilledBeforeReadFull(out, i + 1)))) {
                 long mask = imm.getAsLong();
                 if (mask == 255 && reg.matches("wa|bc|de|hl|ix|iy|iz")) {
                     out.set(i, emit(out.get(i), "extz " + reg));
@@ -1626,7 +1690,7 @@ final class AsmPatterns {
             String dst = load.left(), src = load.right();
             String replacement = null;
             int srcBytes = registerBytes(src).size();
-            if (dst.equals("wa") && srcBytes == 2 && !src.equals("wa") && !src.startsWith("q")) {
+            if (dst.equals("wa") && srcBytes == 2 && !src.equals("wa")) {
                 replacement = "push " + src;
             } else if (dst.equals("xwa") && srcBytes == 4 && !src.equals("xwa") && !src.equals("xsp")) {
                 replacement = "push " + src;
@@ -2249,6 +2313,12 @@ final class AsmPatterns {
             if (unsafe.contains(i)) continue;
             Instruction save = parsedAt(out, i);
             Set<String> source = registerBytes(save.right()), temporary = registerBytes(save.left());
+            if (save.op().equals("ld") && !source.isEmpty() && source.equals(temporary) && save.left().equals(save.right())) {
+                int comment = out.get(i).indexOf(';');
+                out.set(i, comment < 0 ? "" : "\t" + out.get(i).substring(comment));
+                if (comment < 0) redundant.add(i);
+                continue;
+            }
             if (!save.op().equals("ld") || source.isEmpty() || source.size() != temporary.size()
                     || !Collections.disjoint(source, temporary)) continue;
             for (int j = i + 1; j < out.size(); j++) {
@@ -2320,9 +2390,10 @@ final class AsmPatterns {
         return out;
     }
 
-    /** Prefer an available ordinary source over an explicit bank source in LD.
-     * Keep the bank save; it may remain live across later ordinary-register writes.
-     * Run after allocation so new copies cannot reintroduce extended bank reads.
+    /** Prefer an available ordinary register over an explicit bank or Q-lane source in
+     * LD, ALU, CP, and PUSH (8/16/32-bit). Keep the bank/Q save; it may remain live across
+     * later ordinary-register writes. Run after allocation so new copies cannot reintroduce
+     * extended bank/Q reads.
      */
     static List<String> forwardOrdinaryBankCopySources(List<String> lines) {
         List<String> out = workingCopy(lines);
@@ -2333,33 +2404,60 @@ final class AsmPatterns {
         int begin = 0;
         boolean stable = true;
         for (int k = 0; k <= out.size(); k++) {
-            String core = k == out.size() ? "" : out.get(k).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
-            if (k == out.size() || core.matches("_[\\w.$]+:")) {
+            String core = k == out.size() ? "" : coreLower(out.get(k));
+            if (k == out.size() || isGlobalLabel(core)) {
                 if (!stable) for (int j = begin; j < k; j++) unsafe.add(j);
                 begin = k;
                 stable = true;
             }
-            if (core.matches(".*\\b(?:sr|rfp|f)\\b.*") || core.matches("(?:incf|decf|ldf|ex|exx)\\b.*")) stable = false;
+            if (hasUnstableBankOp(core)) stable = false;
         }
         for (int i = 0; i < out.size(); i++) {
             if (unsafe.contains(i)) continue;
             Instruction save = parsedAt(out, i);
-            String ordinary = save.right(), banked = save.left();
-            if (!save.op().equals("ld") || !banked.matches("x(?:wa|bc|de|hl)[1-3]")
-                    || !ordinary.matches("x(?:wa|bc|de|hl|ix|iy|iz)")) continue;
+            if (!save.op().equals("ld")) continue;
+            String lhs = save.left(), rhs = save.right();
+            boolean lhsOrd = ordinaryMemoryRegister(lhs) && !lhs.equals("xsp") && !lhs.equals("sp");
+            boolean rhsOrd = ordinaryMemoryRegister(rhs) && !rhs.equals("xsp") && !rhs.equals("sp");
+            boolean lhsExt = !lhsOrd && !isIndexByteReg(lhs) && !lhs.equals("xsp") && !lhs.equals("sp") && !registerBytes(lhs).isEmpty();
+            boolean rhsExt = !rhsOrd && !isIndexByteReg(rhs) && !rhs.equals("xsp") && !rhs.equals("sp") && !registerBytes(rhs).isEmpty();
+            String ordinary, banked;
+            if (lhsExt && rhsOrd) { banked = lhs; ordinary = rhs; }
+            else if (lhsOrd && rhsExt) { ordinary = lhs; banked = rhs; }
+            else continue;
             Set<String> sourceBytes = registerBytes(ordinary), bankBytes = registerBytes(banked);
+            if (sourceBytes.size() != bankBytes.size() || !Collections.disjoint(sourceBytes, bankBytes)) continue;
+            int bytes = sourceBytes.size();
             for (int j = i + 1; j < out.size(); j++) {
-                String core = out.get(j).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
+                String core = coreLower(out.get(j));
                 if (core.isEmpty()) continue;
-                Instruction n = parsedAt(out, j);
-                if (!dataflowInstruction(n, core)) break; // labels/calls/unknowns/auto-update
-                if (n.op().equals("ld") && n.right().equals(banked)
-                        && n.left().matches("x(?:wa|bc|de|hl|ix|iy|iz)")) {
-                    out.set(j, emit(out.get(j), "ld " + n.left() + ", " + ordinary));
+                Instruction n = parseCore(core);
+                String op = n.op();
+                if ((op.equals("jr") || op.equals("jrl")) && PATTERN_COND_JR.matcher(core).matches()) continue;
+                if (!dataflowInstruction(memoryImmediateEffect(n), core)) break; // labels/calls/unknowns/auto-update
+                if ((op.equals("ld") || op.equals("cp") || op.equals("add") || op.equals("sub")
+                        || op.equals("adc") || op.equals("sbc") || op.equals("and") || op.equals("or") || op.equals("xor"))
+                        && n.right().equals(banked)
+                        && ordinaryMemoryRegister(n.left()) && !n.left().equals("xsp") && !n.left().equals("sp")
+                        && registerBytes(n.left()).size() == bytes) {
+                    out.set(j, emit(out.get(j), op + " " + n.left() + ", " + ordinary));
+                } else if (op.equals("cp") && n.left().equals(banked)
+                        && AsmOptimizer.parseAsmImmediate(n.right()).isPresent()) {
+                    out.set(j, emit(out.get(j), "cp " + ordinary + ", " + rawOperand(out.get(j), 1)));
+                } else if (op.equals("push") && n.left().equals(banked) && bytes >= 2) {
+                    out.set(j, emit(out.get(j), "push " + ordinary));
                 }
-                Set<String> written = operandBytes(core);
-                if (n.op().matches("ld|lda|pop")) written = operandBytes(n.left());
-                else if (n.op().matches("cp|bit|pushw?|nop")) continue;
+                if (op.equals("cp") || op.equals("bit") || op.equals("push") || op.equals("pushw") || op.equals("nop")) continue;
+                Set<String> written;
+                if (op.equals("ld") || op.equals("lda") || op.equals("pop")
+                        || op.equals("add") || op.equals("sub") || op.equals("adc") || op.equals("sbc")
+                        || op.equals("and") || op.equals("or") || op.equals("xor")) {
+                    written = n.left().startsWith("(") ? Set.of() : registerBytes(n.left());
+                } else if (op.equals("inc") || op.equals("dec") || op.equals("sla") || op.equals("srl") || op.equals("sra") || op.equals("scc")) {
+                    written = n.right().startsWith("(") ? Set.of() : registerBytes(n.right());
+                } else {
+                    written = operandBytes(core);
+                }
                 if (!Collections.disjoint(written, sourceBytes) || !Collections.disjoint(written, bankBytes)) break;
             }
         }
@@ -2553,7 +2651,8 @@ final class AsmPatterns {
                             if (!n.op().isEmpty()) code.add(n);
                             if (core.contains("xsp") && !(saveStackAdjustment(n) != 0
                                     || PATTERN_CALLEE_XSP_READ.matcher(core).matches()
-                                    || PATTERN_CALLEE_XSP_WRITE.matcher(core).matches())) { ok = false; break; }
+                                    || PATTERN_CALLEE_XSP_WRITE.matcher(core).matches()
+                                    || (n.op().equals("lda") && !n.left().equals("xsp") && n.right().matches("xsp\\+\\d+")))) { ok = false; break; }
                         }
                         if (ok && (code.isEmpty() || !code.get(code.size() - 1).op().equals("ret")
                                 || code.subList(0, code.size() - 1).stream().anyMatch(n -> n.op().equals("ret"))
@@ -2583,7 +2682,8 @@ final class AsmPatterns {
                 if (core.endsWith(":")) if (labels.put(core.substring(0, core.length() - 1), i) != null) return false;
                 if (core.contains("xsp") && !(saveStackAdjustment(n) != 0
                         || PATTERN_CALLEE_XSP_READ.matcher(core).matches()
-                        || PATTERN_CALLEE_XSP_WRITE.matcher(core).matches())) return false;
+                        || PATTERN_CALLEE_XSP_WRITE.matcher(core).matches()
+                        || (n.op().equals("lda") && !n.left().equals("xsp") && n.right().matches("xsp\\+\\d+")))) return false;
             }
             if (code.isEmpty() || !code.get(code.size() - 1).op().equals("ret")
                     || code.subList(0, code.size() - 1).stream().anyMatch(n -> n.op().equals("ret"))
@@ -4010,10 +4110,16 @@ final class AsmPatterns {
         return registerCopyDead(lines, last + 1, end, bytes, labels, returnProof);
     }
 
+    static final String PARTIAL_MODULE_MARKER = "; cc900-partial-module";
+    private static boolean isPartialModule(List<String> lines) {
+        return lines.contains(PARTIAL_MODULE_MARKER);
+    }
+
     /** No assumed void/word-return ABI: prove the affected return lanes dead
      * at every direct caller. Address-taking, missing callers and recursive
      * return proofs are conservative barriers. */
     private static boolean returnedBytesDeadAtCallers(List<String> lines, int ret, Set<String> bytes, Set<String> proving) {
+        if (isPartialModule(lines)) return false;
         if (lines instanceof TrackedLines tl) {
             ModuleCache cache = tl.cache();
             int fi = cache.funcIndexOf(ret);
@@ -4711,7 +4817,8 @@ final class AsmPatterns {
             Instruction n = memoryImmediateEffect(code.get(k));
             if (n.op().equals("add") && n.left().equals("xsp") && isSignedIntLiteral(n.right())) continue;
             if ((n.op().equals("inc") || n.op().equals("dec")) && n.right().equals("xsp") && isOneToEight(n.left())) continue;
-            if (dataflowInstruction(n, core) && !n.op().equals("lda")
+            if ((dataflowInstruction(n, core) || AsmOptimizerQAllocation.isExtraSafeDataflow(code.get(k), core))
+                    && !n.op().equals("lda")
                     && ((stackMemory(n.left()) && !n.right().contains("xsp"))
                         || (stackMemory(n.right()) && !n.left().contains("xsp")))) continue;
             if (n.op().equals("lda") && !n.left().contains("xsp")) {
@@ -4742,7 +4849,8 @@ final class AsmPatterns {
                 Instruction n = memoryImmediateEffect(meta.parsed(tl, i));
                 if (n.op().equals("add") && n.left().equals("xsp") && isSignedIntLiteral(n.right())) continue;
                 if ((n.op().equals("inc") || n.op().equals("dec")) && n.right().equals("xsp") && isOneToEight(n.left())) continue;
-                if (dataflowInstruction(n, core) && !n.op().equals("lda") && ((stackMemory(n.left()) && !n.right().contains("xsp"))
+                if ((dataflowInstruction(n, core) || AsmOptimizerQAllocation.isExtraSafeDataflow(meta.parsed(tl, i), core))
+                        && !n.op().equals("lda") && ((stackMemory(n.left()) && !n.right().contains("xsp"))
                         || (stackMemory(n.right()) && !n.left().contains("xsp")))) continue;
                 ok = false;
                 break;
@@ -4757,10 +4865,12 @@ final class AsmPatterns {
             String core = coreLower(lines.get(i));
             if (isGlobalLabel(core)) break;
             if (!core.contains("xsp")) continue;
-            Instruction n = memoryImmediateEffect(parseCore(core));
+            Instruction raw = parseCore(core);
+            Instruction n = memoryImmediateEffect(raw);
             if (n.op().equals("add") && n.left().equals("xsp") && isSignedIntLiteral(n.right())) continue;
             if ((n.op().equals("inc") || n.op().equals("dec")) && n.right().equals("xsp") && isOneToEight(n.left())) continue;
-            if (dataflowInstruction(n, core) && !n.op().equals("lda") && ((stackMemory(n.left()) && !n.right().contains("xsp"))
+            if ((dataflowInstruction(n, core) || AsmOptimizerQAllocation.isExtraSafeDataflow(raw, core))
+                    && !n.op().equals("lda") && ((stackMemory(n.left()) && !n.right().contains("xsp"))
                     || (stackMemory(n.right()) && !n.left().contains("xsp")))) continue;
             return false;
         }
@@ -4777,6 +4887,722 @@ final class AsmPatterns {
             Set<String> cleared = zeroExtensionBytes(n.left());
             if ((n.op().equals("extz") || n.op().equals("exts")) && n.right().isEmpty() && !cleared.isEmpty()
                     && lanesDeadAfterInFunction(out, i, cleared, new HashSet<>())) removeInstruction(out, i);
+        }
+        return out;
+    }
+
+    /** Forward a dead ordinary register copy `ld tmp, src` into following uses
+     * (indexed memory `(base+tmp)` -> `(base+src)`, ALU/CP/LD/PUSH operands),
+     * deleting `ld tmp, src` once all remaining lanes of `tmp` are dead. */
+    static List<String> foldDeadRegisterCopyIntoUses(List<String> lines) {
+        List<String> out = workingCopy(lines);
+        if (!lines.contains(BANK_ZERO_ABI)) return out;
+        for (int end = out.size(), start = end - 1; start >= 0; start--) {
+            if (!isGlobalLabelRaw(out.get(start))) continue;
+            boolean protectedFn = false;
+            for (int k = Math.max(0, start - 2); k < end; k++)
+                if (out.get(k).startsWith(AsmOptimizer.PROTECTED_BEGIN)) { protectedFn = true; break; }
+            if (protectedFn) { end = start; continue; }
+            Map<String, Integer> labels = new HashMap<>();
+            boolean safe = true;
+            for (int k = start + 1; k < end; k++) {
+                String c = coreLower(out.get(k));
+                if (hasUnstableBankOp(c)) { safe = false; break; }
+                if (c.endsWith(":")) if (labels.put(c.substring(0, c.length() - 1), k) != null) { safe = false; break; }
+            }
+            if (safe) {
+                for (int i = start + 1; i < end; i++) {
+                    Instruction seed = parsedAt(out, i);
+                    if (!seed.op().equals("ld")) continue;
+                    String tmp = seed.left(), src = seed.right();
+                    if (!ordinaryMemoryRegister(tmp) || !ordinaryMemoryRegister(src)
+                            || tmp.equals("xsp") || tmp.equals("sp") || src.equals("xsp") || src.equals("sp")
+                            || width(tmp) != width(src) || !disjoint(tmp, src)) continue;
+                    Set<String> tmpLanes = registerBytes(tmp), srcLanes = registerBytes(src);
+                    Set<String> pending = new HashSet<>(tmpLanes);
+                    Map<Integer, String> rewrites = new LinkedHashMap<>();
+                    boolean committed = false;
+                    int steps = 0;
+                    for (int j = i + 1; j < end && steps < 20; j++) {
+                        String core = coreLower(out.get(j));
+                        if (core.isEmpty()) continue;
+                        if (core.endsWith(":")) break;
+                        steps++;
+                        Instruction n = parseCore(core);
+                        String op = n.op();
+                        if ((op.equals("jr") || op.equals("jrl")) && PATTERN_COND_JR.matcher(core).matches()) {
+                            Integer targetLine = labels.get(n.right());
+                            if (targetLine == null || !lanesDeadAfterInFunction(out, targetLine, pending)) break;
+                            continue;
+                        }
+                        if (!dataflowInstruction(memoryImmediateEffect(n), core) || op.equals("mul") || op.equals("muls")
+                                || op.equals("div") || op.equals("divs")) break;
+                        Set<String> written = simpleWrittenBytes(memoryImmediateEffect(n), core);
+                        boolean touchesTmp = !Collections.disjoint(operandBytes(core), tmpLanes);
+                        if (!touchesTmp) {
+                            if (!Collections.disjoint(written, srcLanes)) break;
+                            continue;
+                        }
+                        // Pure overwrite of tmp (does not read tmp): e.g. `ld wa, iy` or `lda xwa, ...`.
+                        boolean pureOverwrite = (op.equals("ld") || op.equals("lda") || op.equals("pop"))
+                            && !n.left().startsWith("(")
+                            && Collections.disjoint(operandBytes(n.right()), tmpLanes);
+                        if (pureOverwrite) {
+                            pending.removeAll(written);
+                            if (!rewrites.isEmpty() && (pending.isEmpty() || lanesDeadAfterInFunction(out, j, pending))) {
+                                for (var e : rewrites.entrySet()) out.set(e.getKey(), emit(out.get(e.getKey()), e.getValue()));
+                                int szBefore = out.size();
+                                removeInstruction(out, i);
+                                if (out.size() < szBefore) {
+                                    for (var le : labels.entrySet()) if (le.getValue() > i) le.setValue(le.getValue() - 1);
+                                    end--; i--;
+                                }
+                                committed = true;
+                                break;
+                            }
+                            if (!Collections.disjoint(written, srcLanes)) break;
+                            continue;
+                        }
+                        // Otherwise n reads tmp: require full tmp still valid and a sound substitution.
+                        if (!pending.equals(tmpLanes)) break;
+                        String rewritten = substituteCopyUse(out.get(j), n, tmp, src, tmpLanes);
+                        if (rewritten == null) break;
+                        rewrites.put(j, rewritten);
+                        pending.removeAll(written);
+                        if (pending.isEmpty() || lanesDeadAfterInFunction(out, j, pending)) {
+                            for (var e : rewrites.entrySet()) out.set(e.getKey(), emit(out.get(e.getKey()), e.getValue()));
+                            int szBefore = out.size();
+                            removeInstruction(out, i);
+                            if (out.size() < szBefore) {
+                                for (var le : labels.entrySet()) if (le.getValue() > i) le.setValue(le.getValue() - 1);
+                                end--; i--;
+                            }
+                            committed = true;
+                            break;
+                        }
+                        if (!Collections.disjoint(written, srcLanes)) break;
+                    }
+                    if (committed) continue;
+                }
+            }
+            end = start;
+        }
+        return out;
+    }
+
+    private static Set<String> simpleWrittenBytes(Instruction n, String core) {
+        String op = n.op();
+        if (op.equals("cp") || op.equals("bit") || op.equals("push") || op.equals("pushw") || op.equals("nop")) return Set.of();
+        if (op.equals("ld") || op.equals("lda") || op.equals("pop")
+                || op.equals("add") || op.equals("sub") || op.equals("adc") || op.equals("sbc")
+                || op.equals("and") || op.equals("or") || op.equals("xor")) {
+            return n.left().startsWith("(") ? Set.of() : registerBytes(n.left());
+        }
+        if (op.equals("inc") || op.equals("dec") || op.equals("sla") || op.equals("srl") || op.equals("sra")
+                || op.equals("sll") || op.equals("rl") || op.equals("rr") || op.equals("rlc") || op.equals("rrc")
+                || op.equals("scc") || op.equals("set") || op.equals("res") || op.equals("chg")) {
+            return n.right().startsWith("(") ? Set.of() : registerBytes(n.right());
+        }
+        if (op.equals("extz") || op.equals("exts") || op.equals("neg") || op.equals("cpl")) {
+            return registerBytes(n.left());
+        }
+        return operandBytes(core);
+    }
+
+    private static String substituteCopyUse(String rawLine, Instruction n, String tmp, String src, Set<String> tmpLanes) {
+        String op = n.op();
+        // Form 1: 16-bit indexed memory operand `(xbase+tmp)` -> `(xbase+src)`.
+        if (width(tmp) == 16) {
+            Set<String> srcLanes = registerBytes(src);
+            String baseR = indexedMemBase(n.right(), tmp);
+            if (baseR != null && Collections.disjoint(registerBytes(baseR), srcLanes)) {
+                if (op.equals("ld") && !n.left().startsWith("(") && !registerBytes(n.left()).isEmpty()) {
+                    return op + " " + rawOperand(rawLine, 0) + ", (" + baseR + "+" + src + ")";
+                }
+                if ((op.equals("cp") || op.equals("add") || op.equals("sub") || op.equals("adc") || op.equals("sbc")
+                        || op.equals("and") || op.equals("or") || op.equals("xor")
+                        || op.equals("bit") || op.equals("set") || op.equals("res") || op.equals("chg")
+                        || op.equals("incb") || op.equals("decb") || op.equals("incw") || op.equals("decw"))
+                        && Collections.disjoint(operandBytes(n.left()), tmpLanes)) {
+                    return op + " " + rawOperand(rawLine, 0) + ", (" + baseR + "+" + src + ")";
+                }
+                return null;
+            }
+            String baseL = indexedMemBase(n.left(), tmp);
+            if (baseL != null && Collections.disjoint(registerBytes(baseL), srcLanes)
+                    && (op.equals("ld") || op.equals("ldb") || op.equals("ldw")
+                        || op.equals("cp") || op.equals("cpb") || op.equals("cpw")
+                        || op.equals("add") || op.equals("sub") || op.equals("and") || op.equals("or") || op.equals("xor")
+                        || op.equals("addb") || op.equals("subb") || op.equals("andb") || op.equals("orb") || op.equals("xorb")
+                        || op.equals("addw") || op.equals("subw") || op.equals("andw") || op.equals("orw") || op.equals("xorw"))
+                    && Collections.disjoint(operandBytes(n.right()), tmpLanes)) {
+                return op + " (" + baseL + "+" + src + "), " + rawOperand(rawLine, 1);
+            }
+        }
+        // Form 2: Direct register operand.
+        if ((op.equals("add") || op.equals("sub") || op.equals("adc") || op.equals("sbc")
+                || op.equals("and") || op.equals("or") || op.equals("xor") || op.equals("cp") || op.equals("ld"))
+                && n.right().equals(tmp)) {
+            if (op.equals("ld")) {
+                if (n.left().equals(src)) return null; // avoid `ld src, src`
+                if (n.left().startsWith("(") && !Collections.disjoint(operandBytes(n.left()), tmpLanes)) return null;
+                if (!n.left().startsWith("(") && registerBytes(n.left()).isEmpty()) return null;
+            } else if (!Collections.disjoint(operandBytes(n.left()), tmpLanes)) {
+                return null;
+            }
+            return op + " " + rawOperand(rawLine, 0) + ", " + src;
+        }
+        if (op.equals("cp") && n.left().equals(tmp) && Collections.disjoint(operandBytes(n.right()), tmpLanes)) {
+            return "cp " + src + ", " + rawOperand(rawLine, 1);
+        }
+        if (op.equals("push") && width(tmp) >= 16 && n.left().equals(tmp)) {
+            return "push " + src;
+        }
+        return null;
+    }
+
+    private static String indexedMemBase(String mem, String idx) {
+        String suffix = "+" + idx + ")";
+        if (!mem.startsWith("(") || !mem.endsWith(suffix)) return null;
+        String base = mem.substring(1, mem.length() - suffix.length());
+        return base.matches("x(?:wa|bc|de|hl|ix|iy|iz)") ? base : null;
+    }
+
+    // Tracked 16-bit (bits 0..25: high byte == 0) and 32-bit (bits 26..44: upper 16 bits == 0) registers
+    // for CFG known-zero-extension elimination.
+    private static final String[] ZEXT_REGS = {
+        "wa", "bc", "de", "hl", "ix", "iy", "iz",
+        "qwa", "qbc", "qde", "qhl", "qix", "qiy", "qiz",
+        "rwa1", "rbc1", "rde1", "rhl1", "rwa2", "rbc2", "rde2", "rhl2", "rwa3", "rbc3", "rde3", "rhl3",
+        "xwa", "xbc", "xde", "xhl", "xix", "xiy", "xiz",
+        "xwa1", "xbc1", "xde1", "xhl1", "xwa2", "xbc2", "xde2", "xhl2", "xwa3", "xbc3", "xde3", "xhl3"
+    };
+    private static final int ZEXT_32_START = 26;
+    private static final Map<String, Integer> ZEXT_BIT = new HashMap<>();
+    private static final List<Set<String>> ZEXT_UPPER_BYTES = new ArrayList<>();
+    private static final Map<String, Long> ZEXT_BYTE_KILL = new HashMap<>();
+    private static final Map<String, Integer> ZEXT_HIGH_BYTE_TO_16 = new HashMap<>();
+    static {
+        for (int b = 0; b < ZEXT_REGS.length; b++) {
+            String r = ZEXT_REGS[b];
+            ZEXT_BIT.put(r, b);
+            List<String> sorted = new ArrayList<>(registerBytes(r));
+            sorted.sort(Comparator.comparingInt(s -> Integer.parseInt(s.substring(s.indexOf(':') + 1))));
+            Set<String> upper = b < ZEXT_32_START
+                ? Set.of(sorted.get(1))
+                : Set.of(sorted.get(2), sorted.get(3));
+            ZEXT_UPPER_BYTES.add(upper);
+            long mask = 1L << b;
+            for (String ub : upper) ZEXT_BYTE_KILL.merge(ub, mask, (x, y) -> x | y);
+        }
+        String[][] hiPairs = {
+            {"w","wa"}, {"b","bc"}, {"d","de"}, {"h","hl"},
+            {"qw","qwa"}, {"qb","qbc"}, {"qd","qde"}, {"qh","qhl"},
+            {"qixh","qix"}, {"qiyh","qiy"}, {"qizh","qiz"},
+            {"rw1","rwa1"}, {"rb1","rbc1"}, {"rd1","rde1"}, {"rh1","rhl1"},
+            {"rw2","rwa2"}, {"rb2","rbc2"}, {"rd2","rde2"}, {"rh2","rhl2"},
+            {"rw3","rwa3"}, {"rb3","rbc3"}, {"rd3","rde3"}, {"rh3","rhl3"}
+        };
+        for (String[] p : hiPairs) ZEXT_HIGH_BYTE_TO_16.put(p[0], ZEXT_BIT.get(p[1]));
+    }
+
+    private static long zextKillMask(Set<String> writtenBytes) {
+        long m = 0L;
+        for (String b : writtenBytes) m |= ZEXT_BYTE_KILL.getOrDefault(b, 0L);
+        return m;
+    }
+
+    private static String zextLow16Of32(String r32) {
+        if (r32.length() == 3) return r32.substring(1); // xwa -> wa
+        return "r" + r32.substring(1);                   // xwa1 -> rwa1
+    }
+
+    /** CFG forward dataflow proving high byte (16-bit) or upper word (32-bit) is
+     * already zero on all paths, removing redundant `extz` instructions (which are
+     * flag-neutral). Run whole-module before `foldPushRegistersAndStack` so
+     * `ld wa, ix ; extz wa ; push wa` collapses to `push ix`. */
+    static List<String> eliminateKnownZeroExtensions(List<String> lines) {
+        List<String> out = workingCopy(lines);
+        if (!lines.contains(BANK_ZERO_ABI)) return out;
+        var summaries = AsmOptimizerCalleeSummaries.of(out);
+        for (int end = out.size(), start = end - 1; start >= 0; start--) {
+            if (!isGlobalLabelRaw(out.get(start))) continue;
+            boolean protectedFn = false;
+            for (int k = Math.max(0, start - 2); k < end; k++)
+                if (out.get(k).startsWith(AsmOptimizer.PROTECTED_BEGIN)) { protectedFn = true; break; }
+            if (protectedFn) { end = start; continue; }
+            int len = end - start - 1;
+            if (len <= 0) { end = start; continue; }
+            String[] cores = new String[len];
+            Instruction[] insns = new Instruction[len];
+            Map<String, Integer> labels = new HashMap<>();
+            boolean safe = true;
+            for (int k = 0; k < len; k++) {
+                String c = coreLower(out.get(start + 1 + k));
+                cores[k] = c;
+                insns[k] = parseCore(c);
+                if (hasUnstableBankOp(c)) { safe = false; break; }
+                if (c.endsWith(":")) if (labels.put(c.substring(0, c.length() - 1), k) != null) { safe = false; break; }
+            }
+            if (!safe) { end = start; continue; }
+            long[] in = new long[len];
+            Arrays.fill(in, -1L);
+            boolean[] queued = new boolean[len];
+            ArrayDeque<Integer> work = new ArrayDeque<>();
+            in[0] = 0L;
+            queued[0] = true;
+            work.add(0);
+            int iters = 0;
+            while (!work.isEmpty() && iters < len * 32 + 256) {
+                iters++;
+                int k = work.removeFirst();
+                queued[k] = false;
+                long s = in[k];
+                String c = cores[k];
+                Instruction n = insns[k];
+                String op = n.op();
+                if (c.isEmpty() || c.endsWith(":")) {
+                    zextPropagate(k + 1, s, len, in, queued, work);
+                    continue;
+                }
+                if (op.equals("ret") || op.equals("reti") || op.equals("retd")) continue;
+                if (op.equals("jr") || op.equals("jrl") || op.equals("jp")) {
+                    String target = n.right().isEmpty() ? n.left() : n.right();
+                    Integer dst = labels.get(target);
+                    if (dst != null) zextPropagate(dst, s, len, in, queued, work);
+                    if (!n.right().isEmpty()) zextPropagate(k + 1, s, len, in, queued, work);
+                    continue;
+                }
+                if (op.equals("djnz")) {
+                    String reg = n.right().isEmpty() ? "b" : n.left();
+                    String target = n.right().isEmpty() ? n.left() : n.right();
+                    long ns = s & ~zextKillMask(registerBytes(reg));
+                    Integer dst = labels.get(target);
+                    if (dst != null) zextPropagate(dst, ns, len, in, queued, work);
+                    zextPropagate(k + 1, ns, len, in, queued, work);
+                    continue;
+                }
+                long ns;
+                if (op.equals("call") || op.equals("calr")) {
+                    ns = 0L;
+                    long rem = s;
+                    while (rem != 0L) {
+                        int b = Long.numberOfTrailingZeros(rem);
+                        rem &= rem - 1L;
+                        if (summaries.preservesPatterns(n.left(), ZEXT_UPPER_BYTES.get(b))) ns |= (1L << b);
+                    }
+                } else {
+                    ns = zextTransfer(s, n, c);
+                }
+                zextPropagate(k + 1, ns, len, in, queued, work);
+            }
+            if (!work.isEmpty()) { end = start; continue; }
+            for (int k = len - 1; k >= 0; k--) {
+                Instruction n = insns[k];
+                if (!n.op().equals("extz") || !n.right().isEmpty() || in[k] == -1L) continue;
+                Integer bit = ZEXT_BIT.get(n.left());
+                if (bit != null && (in[k] & (1L << bit)) != 0L) {
+                    removeInstruction(out, start + 1 + k);
+                    end--;
+                }
+            }
+            end = start;
+        }
+        return out;
+    }
+
+    private static void zextPropagate(int target, long val, int len, long[] in, boolean[] queued, ArrayDeque<Integer> work) {
+        if (target < 0 || target >= len) return;
+        long next = in[target] == -1L ? val : (in[target] & val);
+        if (next != in[target]) {
+            in[target] = next;
+            if (!queued[target]) { queued[target] = true; work.add(target); }
+        }
+    }
+
+    private static long zextTransfer(long s, Instruction raw, String core) {
+        Instruction n = memoryImmediateEffect(raw);
+        String op = n.op();
+        if (op.equals("cp") || op.equals("bit") || op.equals("push") || op.equals("pushw") || op.equals("nop")) return s;
+        if (!dataflowInstruction(n, core) && !AsmOptimizerQAllocation.isExtraSafeDataflow(raw, core)) return 0L;
+        if (op.equals("mul") || op.equals("muls") || op.equals("div") || op.equals("divs")) return 0L;
+        if (op.equals("extz") && n.right().isEmpty()) {
+            Integer bit = ZEXT_BIT.get(n.left());
+            if (bit == null) return 0L;
+            return s | (1L << bit);
+        }
+        if (op.equals("ld")) {
+            String dst = n.left(), src = n.right();
+            if (dst.startsWith("(")) return s; // memory store: registers unchanged
+            long gained = 0L;
+            Integer dBit = ZEXT_BIT.get(dst);
+            Integer dHi16 = ZEXT_HIGH_BYTE_TO_16.get(dst);
+            var imm = AsmOptimizer.parseAsmImmediate(src);
+            if (imm.isPresent()) {
+                long v = imm.getAsLong();
+                if (dBit != null) {
+                    if (dBit < ZEXT_32_START) {
+                        if (v >= 0 && v <= 255) gained |= (1L << dBit);
+                    } else {
+                        if (v >= 0 && v <= 65535) gained |= (1L << dBit);
+                        if (v >= 0 && v <= 255) {
+                            Integer lo = ZEXT_BIT.get(zextLow16Of32(dst));
+                            if (lo != null) gained |= (1L << lo);
+                        }
+                    }
+                } else if (dHi16 != null && v == 0) {
+                    gained |= (1L << dHi16);
+                }
+            } else {
+                Integer sBit = ZEXT_BIT.get(src);
+                Integer sHi16 = ZEXT_HIGH_BYTE_TO_16.get(src);
+                if (dBit != null && sBit != null) {
+                    if (dBit < ZEXT_32_START && sBit < ZEXT_32_START) {
+                        if ((s & (1L << sBit)) != 0L) gained |= (1L << dBit);
+                    } else if (dBit >= ZEXT_32_START && sBit >= ZEXT_32_START) {
+                        if ((s & (1L << sBit)) != 0L) gained |= (1L << dBit);
+                        Integer sLo = ZEXT_BIT.get(zextLow16Of32(src));
+                        Integer dLo = ZEXT_BIT.get(zextLow16Of32(dst));
+                        if (sLo != null && dLo != null && (s & (1L << sLo)) != 0L) gained |= (1L << dLo);
+                    }
+                } else if (dHi16 != null && sHi16 != null && (s & (1L << sHi16)) != 0L) {
+                    gained |= (1L << dHi16);
+                }
+            }
+            return (s & ~zextKillMask(registerBytes(dst))) | gained;
+        }
+        if (op.equals("xor") && n.left().equals(n.right()) && !n.left().startsWith("(")) {
+            String dst = n.left();
+            long gained = 0L;
+            Integer dBit = ZEXT_BIT.get(dst);
+            Integer dHi16 = ZEXT_HIGH_BYTE_TO_16.get(dst);
+            if (dBit != null) {
+                gained |= (1L << dBit);
+                if (dBit >= ZEXT_32_START) {
+                    Integer lo = ZEXT_BIT.get(zextLow16Of32(dst));
+                    if (lo != null) gained |= (1L << lo);
+                }
+            } else if (dHi16 != null) {
+                gained |= (1L << dHi16);
+            }
+            return (s & ~zextKillMask(registerBytes(dst))) | gained;
+        }
+        if (op.equals("and") && !n.left().startsWith("(")) {
+            String dst = n.left();
+            long ns = s & ~zextKillMask(registerBytes(dst));
+            var imm = AsmOptimizer.parseAsmImmediate(n.right());
+            Integer dBit = ZEXT_BIT.get(dst);
+            if (imm.isPresent() && dBit != null) {
+                long m = imm.getAsLong();
+                if (dBit < ZEXT_32_START) {
+                    if ((m & 0xff00L) == 0L) ns |= (1L << dBit);
+                } else {
+                    if ((m & 0xffff0000L) == 0L) ns |= (1L << dBit);
+                    if ((m & 0xffffff00L) == 0L) {
+                        Integer lo = ZEXT_BIT.get(zextLow16Of32(dst));
+                        if (lo != null) ns |= (1L << lo);
+                    }
+                }
+            }
+            return ns;
+        }
+        if (op.equals("srl") && !n.right().startsWith("(")) {
+            String dst = n.right();
+            long ns = s & ~zextKillMask(registerBytes(dst));
+            var imm = AsmOptimizer.parseAsmImmediate(n.left());
+            Integer dBit = ZEXT_BIT.get(dst);
+            if (imm.isPresent() && dBit != null) {
+                long k = imm.getAsLong();
+                if (dBit < ZEXT_32_START && k >= 8) ns |= (1L << dBit);
+                else if (dBit >= ZEXT_32_START) {
+                    if (k >= 16) ns |= (1L << dBit);
+                    if (k >= 24) {
+                        Integer lo = ZEXT_BIT.get(zextLow16Of32(dst));
+                        if (lo != null) ns |= (1L << lo);
+                    }
+                }
+            }
+            return ns;
+        }
+        Set<String> written = simpleWrittenBytes(n, core);
+        return s & ~zextKillMask(written);
+    }
+
+    /** Narrow `ld xr32, imm` (0..65535) to `ld r16, imm` when the upper 16 bits
+     * (`q<pair>`) are dead after the load. Saves 2 B / 6 cy and frees `q<pair>`
+     * for Q-lane allocation. `ld` is flag-neutral. */
+    static List<String> narrowDeadUpperImmediateLoads(List<String> lines) {
+        List<String> out = workingCopy(lines);
+        if (!lines.contains(BANK_ZERO_ABI)) return out;
+        boolean protectedFn = false;
+        for (int i = out.size() - 1; i >= 0; i--) {
+            String raw = out.get(i);
+            if (raw.startsWith(AsmOptimizer.PROTECTED_END)) protectedFn = true;
+            if (raw.startsWith(AsmOptimizer.PROTECTED_BEGIN)) { protectedFn = false; continue; }
+            if (protectedFn) continue;
+            Instruction n = parsedAt(out, i);
+            if (!n.op().equals("ld") || !n.left().matches("x(?:wa|bc|de|hl|ix|iy|iz)")) continue;
+            var imm = AsmOptimizer.parseAsmImmediate(n.right());
+            if (imm.isEmpty() || imm.getAsLong() < 0 || imm.getAsLong() > 65535) continue;
+            String r16 = n.left().substring(1);
+            Set<String> upper = new HashSet<>(registerBytes(n.left()));
+            upper.removeAll(registerBytes(r16));
+            if (!lanesDeadAfterInFunction(out, i, upper, new HashSet<>())) continue;
+            out.set(i, emit(raw, "ld " + r16 + ", " + rawOperand(raw, 1)));
+        }
+        return out;
+    }
+
+    /** Eliminate a private return-value spill slot `(xsp+N)` that is only stored
+     * immediately before jumping/falling into `.Lret: ld l|hl|xhl, (xsp+N) ; [epilogue] ; ret`.
+     * Supports both leaf and non-leaf functions with zero or more saved registers, and
+     * drops the entire frame (rebasing incoming stack args) when no other frame slot remains. */
+    static List<String> eliminateReturnSlotSpill(List<String> lines) {
+        List<String> out = workingCopy(lines);
+        if (!lines.contains(BANK_ZERO_ABI)) return out;
+        Pattern xspRef = Pattern.compile("\\(xsp\\+(\\d+)\\)");
+        for (int end = out.size(), start = end - 1; start >= 0; start--) {
+            if (!isGlobalLabelRaw(out.get(start))) continue;
+            boolean protectedFn = false;
+            for (int k = Math.max(0, start - 2); k < end; k++)
+                if (out.get(k).startsWith(AsmOptimizer.PROTECTED_BEGIN)) { protectedFn = true; break; }
+            if (protectedFn) { end = start; continue; }
+            List<Integer> positions = new ArrayList<>();
+            List<Instruction> code = new ArrayList<>();
+            boolean bankOk = true;
+            for (int k = start + 1; k < end; k++) {
+                String c = coreLower(out.get(k));
+                if (hasUnstableBankOp(c)) { bankOk = false; break; }
+                if (!c.isEmpty()) { positions.add(k); code.add(parseCore(c)); }
+            }
+            if (!bankOk || code.size() < 5) { end = start; continue; }
+            int last = code.size() - 1;
+            if (!code.get(last).equals(new Instruction("ret", "", ""))) { end = start; continue; }
+            int saves = 0, savedBytes = 0;
+            while (2 * (saves + 1) < last && code.get(saves).op().equals("push")
+                    && !registerBytes(code.get(saves).left()).isEmpty()
+                    && code.get(last - 1 - saves).equals(new Instruction("pop", code.get(saves).left(), ""))) {
+                savedBytes += registerBytes(code.get(saves).left()).size();
+                saves++;
+            }
+            int release = last - saves - 1;
+            if (release - saves < 4) { end = start; continue; }
+            int allocDelta = saveStackAdjustment(code.get(saves));
+            int relDelta = saveStackAdjustment(code.get(release));
+            if (allocDelta >= 0 || relDelta != -allocDelta) { end = start; continue; }
+            int frame = -allocDelta;
+            int body = saves + 1;
+            var depths = saveRemovalStackDepths(code, body, release);
+            if (depths == null || depths.size() != release - body) { end = start; continue; }
+            int privateStart = escapedFrameBytes(out, start, code, positions, saves, release, frame, depths);
+            if (privateStart < 0) { end = start; continue; }
+            // Verify no access touches saved-register/return-address region [frame .. frame+savedBytes+4).
+            boolean regionOk = true;
+            for (int k = body; k < release && regionOk; k++) {
+                String c = coreLower(out.get(positions.get(k)));
+                if (!c.contains("xsp") || code.get(k).op().equals("lda")) continue;
+                Matcher refs = xspRef.matcher(c);
+                while (refs.find()) {
+                    int off = Integer.parseInt(refs.group(1)) - depths.get(k);
+                    int w = stackAccessWidth(code.get(k));
+                    if (w == 0 || (off < frame + savedBytes + 4 && off + w > frame)) { regionOk = false; break; }
+                }
+            }
+            if (!regionOk) { end = start; continue; }
+            int loadIdx = release - 1;
+            int lblIdx = loadIdx - 1;
+            Instruction retLoad = code.get(loadIdx);
+            Instruction lblInsn = code.get(lblIdx);
+            String retReg = retLoad.left();
+            int retBytes = retReg.equals("l") ? 1 : retReg.equals("hl") ? 2 : retReg.equals("xhl") ? 4 : 0;
+            if (retBytes > 0 && retLoad.op().equals("ld") && stackMemory(retLoad.right())
+                    && depths.get(loadIdx) == 0
+                    && lblInsn.op().startsWith(".") && lblInsn.op().endsWith(":") && lblInsn.left().isEmpty()) {
+                int slotOff = Integer.parseInt(retLoad.right().substring(5, retLoad.right().length() - 1));
+                Set<String> retLanes = registerBytes(retReg);
+                boolean epilogueSafe = slotOff >= privateStart && slotOff + retBytes <= frame;
+                for (int k = release + 1; epilogueSafe && k < last; k++) {
+                    Instruction ek = code.get(k);
+                    if (ek.op().equals("pop") && !Collections.disjoint(registerBytes(ek.left()), retLanes)) epilogueSafe = false;
+                }
+                if (epilogueSafe) {
+                    String retLabel = lblInsn.op().substring(0, lblInsn.op().length() - 1);
+                    Set<Integer> slotByteSet = new HashSet<>();
+                    for (int b = 0; b < retBytes; b++) slotByteSet.add(slotOff + b);
+                    Map<Integer, String> storeVals = new LinkedHashMap<>();
+                    boolean ok = true;
+                    boolean otherFrameUse = privateStart > 0;
+                    for (int j = body; j < lblIdx && ok; j++) {
+                        Instruction n = code.get(j);
+                        if (n.op().endsWith(":") || n.op().equals("call") || n.op().equals("calr")
+                                || n.op().equals("jr") || n.op().equals("jrl") || n.op().equals("jp")
+                                || n.op().equals("djnz") || n.op().equals("nop")) continue;
+                        int d = depths.get(j);
+                        String jCore = coreLower(out.get(positions.get(j)));
+                        boolean hitsSlot = false;
+                        if (jCore.contains("(xsp+")) {
+                            int w = stackAccessWidth(n);
+                            if (w == 0) { ok = false; break; }
+                            Matcher mr = xspRef.matcher(jCore);
+                            while (mr.find()) {
+                                int baseOff = Integer.parseInt(mr.group(1)) - d;
+                                for (int b = baseOff; b < baseOff + w; b++) {
+                                    if (slotByteSet.contains(b)) hitsSlot = true;
+                                    else if (b >= 0 && b < frame) otherFrameUse = true;
+                                }
+                            }
+                        } else if (jCore.contains("xsp")) {
+                            if (saveStackAdjustment(n) == 0) { ok = false; break; }
+                        }
+                        if (!hitsSlot) continue;
+                        boolean exactStore = d == 0 && stackMemory(n.left())
+                            && Integer.parseInt(n.left().substring(5, n.left().length() - 1)) == slotOff
+                            && ((retBytes == 1 && n.op().equals("ldb") && AsmOptimizer.parseAsmImmediate(n.right()).isPresent())
+                                || (retBytes == 2 && n.op().equals("ldw") && AsmOptimizer.parseAsmImmediate(n.right()).isPresent())
+                                || (n.op().equals("ld") && registerBytes(n.right()).size() == retBytes));
+                        if (!exactStore) { ok = false; break; }
+                        boolean leadsToRet = (j + 1 == lblIdx);
+                        if (!leadsToRet && j + 1 < lblIdx) {
+                            Instruction next = code.get(j + 1);
+                            leadsToRet = next.op().matches("jr|jrl|jp") && next.right().isEmpty() && next.left().equals(retLabel);
+                        }
+                        if (!leadsToRet) { ok = false; break; }
+                        storeVals.put(j, rawOperand(out.get(positions.get(j)), 1));
+                    }
+                    if (ok && !storeVals.isEmpty()) {
+                        for (int j = body; j < lblIdx && ok; j++) {
+                            Instruction n = code.get(j);
+                            if (n.op().matches("jr|jrl|jp|djnz")) {
+                                String tgt = n.right().isEmpty() ? n.left() : n.right();
+                                if (tgt.equals(retLabel)) {
+                                    if (n.op().equals("djnz") || !n.right().isEmpty() || !storeVals.containsKey(j - 1)) ok = false;
+                                }
+                            }
+                        }
+                        if (ok && lblIdx > body) {
+                            Instruction prev = code.get(lblIdx - 1);
+                            boolean fallsThrough = !(prev.op().matches("jr|jrl|jp") && prev.right().isEmpty()) && !prev.op().equals("ret");
+                            if (fallsThrough && !storeVals.containsKey(lblIdx - 1)) ok = false;
+                        }
+                    } else {
+                        ok = false;
+                    }
+                    if (ok) {
+                        boolean dropEmptyFrame = !otherFrameUse
+                            && (code.get(saves).op().equals("dec")
+                                || flagsDeadAlongSuccessors(out, positions.get(saves))
+                                || saveFlagsKilledBeforeReadFull(out, positions.get(saves) + 1))
+                            && (code.get(release).op().equals("inc")
+                                || flagsDeadAlongSuccessors(out, positions.get(release))
+                                || saveFlagsKilledBeforeReadFull(out, positions.get(release) + 1));
+                        List<Integer> removals = new ArrayList<>();
+                        removals.add(positions.get(loadIdx));
+                        if (dropEmptyFrame) {
+                            removals.add(positions.get(saves));
+                            removals.add(positions.get(release));
+                            // Shift incoming stack argument references down by `frame`.
+                            for (int j = body; j < lblIdx; j++) {
+                                if (storeVals.containsKey(j)) continue;
+                                int pos = positions.get(j);
+                                String rawLine = out.get(pos);
+                                String rawCode = stripComment(rawLine);
+                                Matcher m = xspRef.matcher(rawCode.toLowerCase(Locale.ROOT));
+                                if (!m.find()) continue;
+                                int d = depths.get(j);
+                                StringBuilder sb = new StringBuilder();
+                                int prevEnd = 0;
+                                boolean changed = false;
+                                m.reset();
+                                while (m.find()) {
+                                    int off = Integer.parseInt(m.group(1));
+                                    if (off - d >= frame + savedBytes + 4) {
+                                        sb.append(rawCode, prevEnd, m.start());
+                                        sb.append("(xsp+").append(off - frame).append(")");
+                                        prevEnd = m.end();
+                                        changed = true;
+                                    }
+                                }
+                                if (changed) {
+                                    sb.append(rawCode, prevEnd, rawCode.length());
+                                    out.set(pos, emit(rawLine, sb.toString()));
+                                }
+                            }
+                        }
+                        for (var e : storeVals.entrySet()) {
+                            int pos = positions.get(e.getKey());
+                            String rawVal = e.getValue();
+                            if (rawVal.equalsIgnoreCase(retReg)) {
+                                removals.add(pos);
+                            } else {
+                                out.set(pos, emit(out.get(pos), "ld " + retReg + ", " + rawVal));
+                            }
+                        }
+                        removals.sort(Comparator.reverseOrder());
+                        for (int pos : removals) {
+                            int sz = out.size();
+                            removeInstruction(out, pos);
+                            if (out.size() < sz) end--;
+                        }
+                    }
+                }
+            }
+            end = start;
+        }
+        return out;
+    }
+
+    /** Replace unconditional `jr|jrl|jp .Lret` with `ret` when `.Lret:` is immediately
+     * followed by a bare `ret`, and drop `.Lret:` if no other reference remains. */
+    static List<String> foldJumpToBareRet(List<String> lines) {
+        List<String> out = workingCopy(lines);
+        if (!lines.contains(BANK_ZERO_ABI)) return out;
+        for (int end = out.size(), start = end - 1; start >= 0; start--) {
+            if (!isGlobalLabelRaw(out.get(start))) continue;
+            boolean protectedFn = false;
+            for (int k = Math.max(0, start - 2); k < end; k++)
+                if (out.get(k).startsWith(AsmOptimizer.PROTECTED_BEGIN)) { protectedFn = true; break; }
+            if (protectedFn) { end = start; continue; }
+            Set<String> bareRetLabels = new HashSet<>();
+            for (int k = start + 1; k < end; k++) {
+                String c = coreLower(out.get(k));
+                if (!c.startsWith(".") || !c.endsWith(":")) continue;
+                int next = k + 1;
+                while (next < end && coreLower(out.get(next)).isEmpty()) next++;
+                if (next < end && coreLower(out.get(next)).equals("ret")) {
+                    bareRetLabels.add(c.substring(0, c.length() - 1));
+                }
+            }
+            if (!bareRetLabels.isEmpty()) {
+                boolean changed = false;
+                for (int k = start + 1; k < end; k++) {
+                    Instruction n = parsedAt(out, k);
+                    if ((n.op().equals("jr") || n.op().equals("jrl") || n.op().equals("jp"))
+                            && n.right().isEmpty() && bareRetLabels.contains(n.left())) {
+                        out.set(k, emit(out.get(k), "ret"));
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    Set<String> stillReferenced = new HashSet<>();
+                    for (int k = start + 1; k < end; k++) {
+                        String c = coreLower(out.get(k));
+                        if (c.isEmpty() || c.endsWith(":")) continue;
+                        for (String lbl : bareRetLabels) if (mentions(c, lbl)) stillReferenced.add(lbl);
+                    }
+                    for (int k = end - 1; k > start; k--) {
+                        String c = coreLower(out.get(k));
+                        if (c.startsWith(".") && c.endsWith(":")) {
+                            String lbl = c.substring(0, c.length() - 1);
+                            if (bareRetLabels.contains(lbl) && !stillReferenced.contains(lbl)) {
+                                int sz = out.size();
+                                removeInstruction(out, k);
+                                if (out.size() < sz) end--;
+                            }
+                        }
+                    }
+                }
+            }
+            end = start;
         }
         return out;
     }
@@ -4902,19 +5728,19 @@ final class AsmPatterns {
             && !operand.matches(".*\\b(?:sr|f|rfp|sp|qsp)\\b.*");
     }
 
-    /** Upper-half lanes of the general registers: QA/QW/QC/... (8 bits) and QWA/QBC/QDE/QHL (16 bits). */
+    /** Upper-half lanes of GP and index registers: QA/QW/../QIZL (8 bits) and QWA..QIZ (16 bits). */
     private static boolean upperLaneRegisterOfWidth(String reg, int bits) {
         return switch (bits) {
-            case 8 -> reg.matches("q[wabcdehl]");
-            case 16 -> reg.matches("q(?:wa|bc|de|hl)");
+            case 8 -> reg.matches("q(?:[wabcdehl]|i[xyz][hl])");
+            case 16 -> reg.matches("q(?:wa|bc|de|hl|ix|iy|iz)");
             default -> false;
         };
     }
 
     private static boolean bankRegisterOfWidth(String reg, int bits) {
         return switch (bits) {
-            case 8 -> reg.matches("r[wabcdehl][1-3]");
-            case 16 -> reg.matches("r(?:wa|bc|de|hl)[1-3]");
+            case 8 -> reg.matches("[rq][wabcdehl][1-3]");
+            case 16 -> reg.matches("[rq](?:wa|bc|de|hl)[1-3]");
             case 32 -> reg.matches("x(?:wa|bc|de|hl)[1-3]");
             default -> false;
         };
@@ -5014,13 +5840,13 @@ final class AsmPatterns {
             out.set(p6, emit(out.get(p6), "; folded post-compare counter reload"));
         }
 
-        // Pass B: Direct in-place increment (Shape 1).
+        // Pass B: Direct in-place increment (Shape 1, 8/16/32-bit).
         for (int i = 0; i < out.size(); i++) {
             Instruction n0 = parsedAt(out, i);
-            if (!n0.op().equals("ld") || !n0.left().matches("x?wa")) continue;
+            if (!n0.op().equals("ld") || !n0.left().matches("x?wa|a")) continue;
             int bits = width(n0.left());
             String acc = n0.left(), r = n0.right();
-            if (!(ordinaryMemoryRegister(r) && width(r) == bits || bankRegisterOfWidth(r, bits))
+            if (!(ordinaryMemoryRegister(r) && width(r) == bits || bankRegisterOfWidth(r, bits) || upperLaneRegisterOfWidth(r, bits))
                     || !Collections.disjoint(registerBytes(r), registerBytes(acc))) continue;
             int p1 = nextNonBlankInBlock(out, i);
             int p2 = p1 < 0 ? -1 : nextNonBlankInBlock(out, p1);
@@ -5045,6 +5871,30 @@ final class AsmPatterns {
                 out.set(p1, emit(out.get(p1), "; folded in-place increment"));
                 out.set(p2, emit(out.get(p2), "; folded in-place increment"));
                 out.set(p3, emit(out.get(p3), "cp " + r + ", " + rawOperand(out.get(p3), 1)));
+                continue;
+            }
+            // Forward trailing store `ld (mem), acc` -> `ld (mem), r` when r is ordinary,
+            // allowing `ld acc, r ; inc/dec k, acc ; ld r, acc` to fold in place.
+            if (ordinaryMemoryRegister(r)) {
+                Set<String> accLanes = registerBytes(acc), rLanes = registerBytes(r);
+                int q = p3;
+                for (int step = 0; q >= 0 && step < 4; step++, q = nextNonBlankInBlock(out, q)) {
+                    String qCore = coreLower(out.get(q));
+                    Instruction nq = parseCore(qCore);
+                    if (!dataflowInstruction(nq, qCore)) break;
+                    if (nq.op().equals("ld") && nq.left().startsWith("(") && nq.right().equals(acc)
+                            && Collections.disjoint(operandBytes(nq.left()), accLanes)
+                            && Collections.disjoint(operandBytes(nq.left()), rLanes)
+                            && lanesDeadAfterInFunction(out, q, accLanes)) {
+                        out.set(i, emit(out.get(i), n1.op() + " " + n1.left() + ", " + r));
+                        out.set(p1, emit(out.get(p1), "; folded in-place increment"));
+                        out.set(p2, emit(out.get(p2), "; folded in-place increment"));
+                        out.set(q, emit(out.get(q), "ld " + rawOperand(out.get(q), 0) + ", " + r));
+                        break;
+                    }
+                    if (!Collections.disjoint(operandBytes(qCore), accLanes)
+                            || !Collections.disjoint(operandBytes(qCore), rLanes)) break;
+                }
             }
         }
 
@@ -5785,30 +6635,37 @@ final class AsmPatterns {
             int bits = width(left);
             boolean validDirectSource = (ordinaryMemoryRegister(source) && width(source) == bits)
                 || bankRegisterOfWidth(source, bits)
+                || upperLaneRegisterOfWidth(source, bits)
                 || directMemoryOperand(source);
             if (!load.op().equals("ld") || !load.left().equals(left) || !validDirectSource
                     || !Collections.disjoint(operandBytes(source), registerBytes(temporary))
                     || !compare.equals(new Instruction("cp", left, temporary))) continue;
-            String swapped = swapCompareCondition(consumer.left());
-            if (swapped == null) continue;
-            boolean isBranch = consumer.op().matches("jr|jrl|jp") && !consumer.right().isEmpty();
-            boolean isScc = consumer.op().equals("scc") && !consumer.right().isEmpty();
-            if (!isBranch && !isScc) continue;
             Set<String> changed = new HashSet<>(registerBytes(left));
             changed.addAll(registerBytes(temporary));
             if (!lanesDeadAfterInFunction(out, p2, changed)) continue;
+            String swapped = swapCompareCondition(consumer.left());
+            boolean isBranch = swapped != null && consumer.op().matches("jr|jrl|jp") && !consumer.right().isEmpty();
+            boolean isScc = swapped != null && consumer.op().equals("scc") && !consumer.right().isEmpty();
             int first = functionStart(out, i), end = functionEnd(out, p3);
-            if (first < 0) continue;
-            boolean flagsDead = isBranch
-                ? AsmOptimizer.flagsDeadOnBranchSuccessors(out.subList(first, end), p3 - first, consumer.right())
-                : AsmOptimizer.flagsDeadAfterInstruction(out.subList(first, end), p3 - first);
-            if (!flagsDead) continue;
+            boolean flagsDead = false;
+            if ((isBranch || isScc) && first >= 0) {
+                flagsDead = isBranch
+                    ? AsmOptimizer.flagsDeadOnBranchSuccessors(out.subList(first, end), p3 - first, consumer.right())
+                    : AsmOptimizer.flagsDeadAfterInstruction(out.subList(first, end), p3 - first);
+            }
             String rawSrc = rawOperand(out.get(p1), 1);
-            String rawDst = rawOperand(out.get(p3), 1);
-            out.set(p2, emit(out.get(p2), "cp " + left + ", " + rawSrc));
-            out.set(p3, emit(out.get(p3), consumer.op() + " " + swapped + ", " + rawDst));
-            out.set(p1, emit(out.get(p1), "; removed comparison shuffle load"));
-            out.set(i, emit(out.get(i), "; removed comparison shuffle save"));
+            if ((isBranch || isScc) && flagsDead) {
+                String rawDst = rawOperand(out.get(p3), 1);
+                out.set(p2, emit(out.get(p2), "cp " + left + ", " + rawSrc));
+                out.set(p3, emit(out.get(p3), consumer.op() + " " + swapped + ", " + rawDst));
+                out.set(p1, emit(out.get(p1), "; removed comparison shuffle load"));
+                out.set(i, emit(out.get(i), "; removed comparison shuffle save"));
+            } else if (ordinaryMemoryRegister(temporary)) {
+                // Flag-exact fallback: `ld tmp, left ; ld left, src ; cp left, tmp` -> `ld tmp, src ; cp tmp, left`.
+                out.set(p1, emit(out.get(p1), "ld " + temporary + ", " + rawSrc));
+                out.set(p2, emit(out.get(p2), "cp " + temporary + ", " + left));
+                out.set(i, emit(out.get(i), "; removed comparison shuffle save"));
+            }
         }
         // 2) Dead right-operand copy into CP: LD T,S ; CP D,T -> CP D,S (exact flags).
         for (int i = out.size() - 1; i >= 0; i--) {
@@ -5820,6 +6677,7 @@ final class AsmPatterns {
             int bits = width(compare.left());
             boolean validSource = (ordinaryMemoryRegister(load.right()) && width(load.right()) == bits)
                 || bankRegisterOfWidth(load.right(), bits)
+                || upperLaneRegisterOfWidth(load.right(), bits)
                 || directMemoryOperand(load.right());
             if (!load.op().equals("ld") || lanes.isEmpty() || !ordinaryMemoryRegister(compare.left())
                     || width(load.left()) != bits || !validSource
@@ -5913,8 +6771,28 @@ final class AsmPatterns {
                     .anyMatch(s -> s.startsWith(AsmOptimizer.PROTECTED_BEGIN) || s.startsWith(AsmOptimizer.PROTECTED_END)))
                 continue;
             boolean stable = true;
-            for (int k = start + 1; k < end; k++)
-                if (hasUnstableBankOp(coreLower(out.get(k)))) { stable = false; break; }
+            Map<String, Integer> labelLine = new HashMap<>();
+            Set<String> dupLabels = new HashSet<>();
+            Map<String, Integer> jumpCount = new HashMap<>();
+            Map<String, Boolean> hasFallthrough = new HashMap<>();
+            Instruction prevNonEmpty = EMPTY_INST;
+            for (int k = start + 1; k < end; k++) {
+                String c = coreLower(out.get(k));
+                if (hasUnstableBankOp(c)) { stable = false; break; }
+                if (c.isEmpty()) continue;
+                Instruction nk = parseCore(c);
+                if (c.endsWith(":")) {
+                    String lbl = c.substring(0, c.length() - 1);
+                    if (labelLine.put(lbl, k) != null) dupLabels.add(lbl);
+                    boolean ft = !(prevNonEmpty.op().matches("jr|jrl|jp") && prevNonEmpty.right().isEmpty())
+                        && !prevNonEmpty.op().matches("ret|reti|retd");
+                    hasFallthrough.put(lbl, ft);
+                } else if (nk.op().matches("jr|jrl|jp|djnz")) {
+                    String tgt = nk.right().isEmpty() ? nk.left() : nk.right();
+                    jumpCount.merge(tgt, 1, Integer::sum);
+                }
+                prevNonEmpty = nk;
+            }
             if (!stable) continue;
 
             for (int i = start + 1; i < end; i++) {
@@ -5933,13 +6811,35 @@ final class AsmPatterns {
                 int off = Integer.parseInt(mem.substring(5, mem.length() - 1));
                 Set<String> regLanes = registerBytes(reg);
 
-                for (int j = i + 1; j < end; j++) {
+                ArrayDeque<Integer> work = new ArrayDeque<>();
+                Set<Integer> visited = new HashSet<>();
+                work.add(i + 1);
+                while (!work.isEmpty()) {
+                  for (int j = work.removeFirst(); j < end; j++) {
+                    if (!visited.add(j)) break;
                     if (drop.contains(j)) continue;
                     String core = coreLower(out.get(j));
                     if (core.isEmpty()) continue;
                     Instruction n = parseCore(core);
                     String op = n.op();
-                    if ((op.equals("jr") || op.equals("jrl")) && PATTERN_COND_JR.matcher(core).matches()) continue;
+                    if ((op.equals("jr") || op.equals("jrl")) && PATTERN_COND_JR.matcher(core).matches()) {
+                        String tgt = n.right();
+                        Integer tLine = labelLine.get(tgt);
+                        if (tLine != null && !dupLabels.contains(tgt)
+                                && jumpCount.getOrDefault(tgt, 0) == 1 && !hasFallthrough.getOrDefault(tgt, true)) {
+                            work.add(tLine + 1);
+                        }
+                        continue;
+                    }
+                    if ((op.equals("jr") || op.equals("jrl")) && n.right().isEmpty()) {
+                        String tgt = n.left();
+                        Integer tLine = labelLine.get(tgt);
+                        if (tLine != null && !dupLabels.contains(tgt)
+                                && jumpCount.getOrDefault(tgt, 0) == 1 && !hasFallthrough.getOrDefault(tgt, true)) {
+                            work.add(tLine + 1);
+                        }
+                        break;
+                    }
                     // 1) cpb/cpw (xsp+N), imm -> cp reg, imm
                     if (((regBits == 8 && op.equals("cpb")) || (regBits == 16 && op.equals("cpw")))
                             && n.left().equals(mem) && AsmOptimizer.parseAsmImmediate(n.right()).isPresent()) {
@@ -5988,6 +6888,7 @@ final class AsmPatterns {
                         continue;
                     }
                     if (!Collections.disjoint(operandBytes(n.left()), regLanes)) break;
+                  }
                 }
             }
             // Second pass: hoist `cpb/cpw (xsp+N), imm` across 1..4 strictly flag-neutral
@@ -6176,6 +7077,7 @@ final class AsmPatterns {
 
     private static boolean returnFlagsDeadAtCallers(List<String> lines, String function,
             boolean followCalls, boolean allowImmShifts, Set<String> visitingCallers) {
+        if (isPartialModule(lines)) return false;
         String funcLower = function.toLowerCase(Locale.ROOT);
         if (visitingCallers.size() >= 8 || !visitingCallers.add(funcLower)) return false;
         try {
@@ -6217,6 +7119,11 @@ final class AsmPatterns {
      * alternate entries and unresolved branches are not summaries. */
     static boolean saveFlagsKilledBeforeRead(List<String> lines, int first, Set<String> visiting) {
         return saveFlagsKilledBeforeRead(lines, first, visiting, null, false);
+    }
+
+    /** Whole-module flag-kill proof following both direct callees and direct callers on RET. */
+    static boolean saveFlagsKilledBeforeReadFull(List<String> lines, int first) {
+        return saveFlagsKilledBeforeRead(lines, first, new HashSet<>(), new HashSet<>(), true);
     }
 
     private static boolean saveFlagsKilledBeforeRead(List<String> lines, int first,
@@ -6521,7 +7428,9 @@ final class AsmPatterns {
             Set<String> r1Lanes = registerBytes(r1);
             Set<String> r2Lanes = registerBytes(r2);
             if (!Collections.disjoint(r1Lanes, r2Lanes)) continue;
-            if (!Collections.disjoint(operandBytes(src), r2Lanes)) continue;
+            // Non-auto-update memory loads (e.g. `ld l, (xhl+wa)`) compute their effective
+            // address and read memory before writing `r2`, so `r2` overlapping base/index is safe.
+            if (!src.startsWith("(") && !Collections.disjoint(operandBytes(src), r2Lanes)) continue;
             if (!lanesDeadAfterInFunction(out, j, r1Lanes, new HashSet<>())) continue;
             out.set(i, emit(out.get(i), "ld " + r2 + ", " + rawOperand(out.get(i), 1)));
             removeInstruction(out, j);
@@ -6915,9 +7824,8 @@ final class AsmPatterns {
                 && isGlobalName(code.get(0).left())) {
             return callsUseOnlyStackArguments(lines, code.get(0).left(), arguments, new HashSet<>(visiting));
         }
-        if (!code.get(code.size() - 1).equals(new Instruction("ret", "", ""))) return false;
-        var depths = saveRemovalStackDepths(code, 0, code.size() - 1);
-        if (depths == null || depths.size() != code.size() - 1) return false;
+        var depths = calleeStackDepths(code);
+        if (depths == null) return false;
         if (!frameAddressUnescaped(lines, start)) {
             // Allow callees whose ONLY xsp address escapes are `lda r, xsp+K` pointing
             // strictly inside their own local escaped-alloca prefix `[0..E)` — such
@@ -6932,27 +7840,70 @@ final class AsmPatterns {
             if (bodyDepths == null || bodyDepths.size() != release - saves - 1) return false;
             if (escapedFrameBytes(lines, start, code, positions, saves, release, frame, bodyDepths) < 0) return false;
         }
-        for (int i = 0; i < code.size() - 1; i++) {
+        for (int i = 0; i < code.size(); i++) {
+            Integer depthAt = depths.get(i);
+            if (depthAt == null) continue;
             var n = code.get(i);
-            if (n.op().endsWith(":")) continue;
+            if (n.op().endsWith(":") || (n.op().equals("ret") && n.left().isEmpty())) continue;
             if (CALL_OPS.matcher(n.op()).matches()) {
-                if (!callsUseOnlyStackArguments(lines, n.left(), depths.get(i), new HashSet<>(visiting))) return false;
+                if (!callsUseOnlyStackArguments(lines, n.left(), depthAt, new HashSet<>(visiting))) return false;
                 continue;
             }
-            if (JUMP_OPS.matcher(n.op()).matches()) continue; // depth analysis resolves every edge
+            if (JUMP_OPS.matcher(n.op()).matches() || n.op().equals("djnz")) continue; // depth analysis resolves every edge
             String core = n.op() + " " + n.left() + (n.right().isEmpty() ? "" : ", " + n.right());
             if (LDIR_OPS.matcher(n.op()).matches() && LDIR_FORM.matcher(core).matches()) continue;
             if (ROT_OPS.matcher(n.op()).matches() && !n.right().startsWith("(") && !n.left().contains("xsp") && !n.right().contains("xsp")) continue;
             Instruction eff = memoryImmediateEffect(n);
-            if (!dataflowInstruction(eff, core)) return false;
+            if (!dataflowInstruction(eff, core) && !AsmOptimizerQAllocation.isExtraSafeDataflow(n, core)) return false;
             for (String operand : List.of(n.left(), n.right())) if (stackMemory(operand)) {
-                int offset = Integer.parseInt(operand.substring(5, operand.length() - 1)) - depths.get(i);
+                int offset = Integer.parseInt(operand.substring(5, operand.length() - 1)) - depthAt;
                 int bytes = stackAccessWidth(n);
-                if (bytes == 0 || offset < 0 && (offset < -depths.get(i) || offset + bytes > 0)
+                if (bytes == 0 || offset < 0 && (offset < -depthAt || offset + bytes > 0)
                         || offset >= 0 && offset < 4 || offset + bytes > 4 + arguments) return false;
             }
         }
         return true;
+    }
+
+    /** Stack-depth map for a callee that may have multiple balanced `ret` exits. */
+    private static Map<Integer, Integer> calleeStackDepths(List<Instruction> code) {
+        Map<String, Integer> labels = new HashMap<>();
+        for (int i = 0; i < code.size(); i++) if (code.get(i).op().endsWith(":"))
+            if (labels.put(code.get(i).op().replaceFirst(":$", ""), i) != null) return null;
+        ArrayDeque<int[]> work = new ArrayDeque<>();
+        Map<Integer, Integer> depths = new HashMap<>();
+        work.add(new int[]{0, 0});
+        while (!work.isEmpty()) {
+            int[] state = work.removeFirst();
+            int i = state[0], depth = state[1];
+            if (i < 0 || i >= code.size() || depth < 0) return null;
+            Integer prev = depths.putIfAbsent(i, depth);
+            if (prev != null) { if (prev != depth) return null; continue; }
+            Instruction n = code.get(i);
+            if (n.op().equals("ret") && n.left().isEmpty()) {
+                if (depth != 0) return null;
+                continue;
+            }
+            if (n.op().equals("reti") || n.op().equals("retd")) return null;
+            if (n.op().equals("push") || n.op().equals("pop")) {
+                int w = registerBytes(n.left()).size();
+                if (w == 0) return null;
+                depth += n.op().equals("push") ? w : -w;
+            } else if (n.op().equals("pushw")) depth += 2;
+            else if (n.left().equals("xsp") || n.right().equals("xsp")) {
+                int adj = saveStackAdjustment(n);
+                if (adj == 0) return null;
+                depth -= adj;
+            }
+            if (n.op().matches("jr|jrl|jp|djnz")) {
+                Integer target = labels.get(n.right().isEmpty() ? n.left() : n.right());
+                if (target == null) return null;
+                work.add(new int[]{target, depth});
+                if (n.right().isEmpty() && !n.op().equals("djnz")) continue;
+            }
+            work.add(new int[]{i + 1, depth});
+        }
+        return depths.isEmpty() ? null : depths;
     }
 
     /** CFG byte-level dead private stack-store elimination. Unlike whole-function
@@ -7406,7 +8357,7 @@ final class AsmPatterns {
                 if (LDIR_OPS.matcher(op).matches() && LDIR_FORM.matcher(raw).matches()) continue;
                 if (ROT_OPS.matcher(op).matches() && !n.right().startsWith("(") && !n.left().contains("xsp") && !n.right().contains("xsp")) continue;
                 Instruction eff = memoryImmediateEffect(n);
-                if (!dataflowInstruction(eff, raw)) {
+                if (!dataflowInstruction(eff, raw) && !AsmOptimizerQAllocation.isExtraSafeDataflow(n, raw)) {
                     BitSet all = new BitSet(nPriv); all.set(0, nPriv); gen[u] = all;
                     continue;
                 }

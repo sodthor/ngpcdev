@@ -47,6 +47,122 @@ public final class AsmOptimizerBankCopySourceTest {
         var changed = fixture("xwa", "xde2", "xde"); changed.add(4, "\tld xwa, 1");
         changed.add(5, "\tld xbc, xde2 ; later");
         require(AsmPatterns.forwardOrdinaryBankCopySources(changed).contains("\tld xbc, xde2 ; later"), "bank value survives source write");
+
+        // Q-word / Q-byte / banked-byte forwarding in CP, ALU, PUSH (Ideas 1 & 4).
+        var qCmp = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_qcmp:",
+            "\tld qiz, wa", "\tcp iz, qiz", "\tpush qiz", "\tret"));
+        var qCmpOut = AsmPatterns.forwardOrdinaryBankCopySources(qCmp);
+        require(qCmpOut.contains("\tcp iz, wa") && qCmpOut.contains("\tpush wa"), "Q-word forwarded in cp/push: " + qCmpOut);
+        var qByte = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_qb:",
+            "\tld qixl, a", "\tldb (_flag), 0", "\tcp qixl, 8", "\tor l, qixl", "\tret"));
+        var qByteOut = AsmPatterns.forwardOrdinaryBankCopySources(qByte);
+        require(qByteOut.contains("\tcp a, 8") && qByteOut.contains("\tor l, a"), "Q-byte forwarded across ldb: " + qByteOut);
+        var copyBack = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_cb:",
+            "\tld ix, wa", "\tld l, (_g)", "\tld wa, ix", "\tcp a, l", "\tret"));
+        require(!AsmPatterns.eliminateAvailableRegisterCopies(copyBack).contains("\tld wa, ix"), "redundant copy-back removed");
+
+        // Idea 2: foldDeadRegisterCopyIntoUses ((xhl+wa)->(xhl+bc), add xhl,xwa->xbc, live-w guard).
+        var idxFold = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_idx:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld wa, bc", "\tlda xhl, _tbl", "\tld l, (xhl+wa)", "\tld wa, iy",
+            "\tld wa, bc", "\tlda xhl, _tbl", "\tldb (xhl+wa), 0",
+            "\tld xwa, xbc", "\tcp xwa, 01ah", "\tjrl C, .Lout", "\tlda xhl, _tbl", "\tadd xhl, xwa",
+            ".Lout:", "\tret"));
+        var idxOut = AsmPatterns.foldDeadRegisterCopyIntoUses(idxFold);
+        require(idxOut.contains("\tld l, (xhl+bc)") && idxOut.contains("\tldb (xhl+bc), 0")
+                && idxOut.contains("\tcp xbc, 01ah") && idxOut.contains("\tadd xhl, xbc")
+                && !idxOut.contains("\tld wa, bc") && !idxOut.contains("\tld xwa, xbc"),
+            "dead copy forwarded into indexed/add/cp uses: " + idxOut);
+        // Live high byte w after `ld a, (xhl+wa)` must NOT drop `ld wa, bc`.
+        var liveW = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_livew:", AsmPatterns.WORD_RETURN_ABI,
+            "\tld wa, bc", "\tlda xhl, _tbl", "\tld a, (xhl+wa)", "\tld hl, wa", "\tret"));
+        require(AsmPatterns.foldDeadRegisterCopyIntoUses(liveW).equals(liveW), "live high byte w blocks ld wa, bc removal");
+
+        // Idea 3: CFG eliminateKnownZeroExtensions -> unlocks push ix / push iy across preserving callees.
+        var zextMod = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI,
+            "_helper:", "\tpush xix", "\tld l, 1", "\tpop xix", "\tret",
+            "_caller:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld a, c", "\textz wa", "\tld ix, wa", "\tldb (_flag), 0",
+            "\tcall _helper", "\tld wa, ix", "\textz wa", "\tpush wa", "\tcall _helper", "\tinc 2, xsp", "\tret"));
+        var zextOut = AsmPatterns.foldPushRegistersAndStack(AsmPatterns.eliminateKnownZeroExtensions(zextMod));
+        require(zextOut.contains("\tpush ix") && !zextOut.contains("\tld wa, ix"), "known zero-ext unlocks push ix: " + zextOut);
+        // Safety: if one CFG path defines ix without zero-extension, extz wa MUST be kept.
+        var zextUnsafe = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI,
+            "_u:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tjr Z, .L2", "\textz wa", "\tld ix, wa", "\tjr .Lj",
+            ".L2:", "\tld ix, hl",
+            ".Lj:", "\tld wa, ix", "\textz wa", "\tpush wa", "\tinc 2, xsp", "\tret"));
+        require(AsmPatterns.eliminateKnownZeroExtensions(zextUnsafe).contains("\textz wa"), "non-zero-ext join keeps extz wa");
+
+        // Idea 5a & 5b: byte foldInPlaceCounterIncrements + foldSingleUseSymbolOffsets CFG flags.
+        var incStore = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_incst:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tjr NZ, .Ldone", "\tld a, b", "\tinc 1, a", "\tld b, a",
+            "\tlda xhl, _g_player", "\tadd xhl, 1", "\tld (xhl+0), a",
+            ".Ldone:", "\tcp b, 0", "\tret"));
+        var incOut = AsmPatterns.foldSingleUseSymbolOffsets(AsmPatterns.foldInPlaceCounterIncrements(incStore));
+        require(incOut.contains("\tinc 1, b") && incOut.contains("\tld (_g_player+1), b")
+                && !incOut.contains("\tadd xhl, 1"),
+            "byte in-place inc + CFG symbol offset store: " + incOut);
+
+        // Next 4 ideas:
+        // 1) foldAddSubToIncDec[final] folds `add xsp, 6` before a flag-killing callee and `add xsp, 4 ; ret` when callers kill flags.
+        var incXspMod = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI,
+            "_callee:", "\tcp a, 0", "\tret",
+            "_sub:", "\tadd xsp, -4", "\tld a, 1", "\tcall _callee", "\tadd xsp, 4", "\tret",
+            "_top:", "\tcall _sub", "\tadd xsp, 6", "\tcall _callee", "\tret"));
+        var incXspOut = AsmOptimizer.foldAddSubToIncDec(incXspMod, true, true);
+        require(incXspOut.contains("\tdec 4, xsp") && incXspOut.contains("\tinc 4, xsp") && incXspOut.contains("\tinc 6, xsp"),
+            "whole-module add xsp -> inc/dec xsp: " + incXspOut);
+        // 2) foldDirectAndSwappedCompares flag-exact fallback: `ld l, a ; ld a, (xsp+56) ; cp a, l` -> `ld l, (xsp+56) ; cp l, a`.
+        var cmpSwap = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_cs:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld l, a", "\tld a, (xsp+56)", "\tcp a, l", "\tjr UGT, .L1", "\tjr Z, .L2",
+            ".L1:", ".L2:", "\tret"));
+        var cmpOut = AsmPatterns.foldDirectAndSwappedCompares(cmpSwap);
+        require(cmpOut.contains("\tld l, (xsp+56)") && cmpOut.contains("\tcp l, a") && !cmpOut.contains("\tld l, a"),
+            "flag-exact compare shuffle removal: " + cmpOut);
+        // 3) foldSingleUseSymbolOffsets across `add xhl, xwa`: `lda xhl, _g ; add xhl, xwa ; inc 8, xhl` -> `lda xhl, _g+8 ; add xhl, xwa`.
+        var symAdd = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_sa:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tlda xhl, _g_wpx_oam", "\tadd xhl, xwa", "\tinc 8, xhl", "\tld a, (xhl+0)", "\tcp a, 0", "\tret"));
+        var symAddOut = AsmPatterns.foldSingleUseSymbolOffsets(symAdd);
+        require(symAddOut.contains("\tlda xhl, _g_wpx_oam+8") && !symAddOut.contains("\tinc 8, xhl"),
+            "symbolic offset folded across register add: " + symAddOut);
+        // 4) narrowDeadUpperImmediateLoads + eliminateReturnSlotSpill + foldJumpToBareRet + foldDeadLoadRegisterCopy `(xhl+wa)`.
+        var retSpill = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI,
+            "_alloc:", AsmPatterns.BYTE_RETURN_ABI, "\tld l, 1", "\tret",
+            "_alloc_p:", AsmPatterns.BYTE_RETURN_ABI,
+            "\tdec 2, xsp", "\tld xwa, 0", "\tld a, (xsp+6)", "\tlda xhl, _prio", "\tld a, (xhl+wa)", "\tld l, a",
+            "\tcp l, 0", "\tjr UGT, .Lcall",
+            "\tldb (xsp+0), 0ffh", "\tjr .Lret",
+            ".Lcall:", "\tcall _alloc", "\tld (xsp+0), l",
+            ".Lret:", "\tld l, (xsp+0)", "\tinc 2, xsp", "\tret"));
+        var r1 = AsmPatterns.narrowDeadUpperImmediateLoads(retSpill);
+        var r2 = AsmPatterns.eliminateReturnSlotSpill(r1);
+        var r3 = AsmPatterns.foldJumpToBareRet(r2);
+        var r4 = AsmPatterns.foldDeadLoadRegisterCopy(r3);
+        require(r4.contains("\tld wa, 0") && r4.contains("\tld a, (xsp+4)") && r4.contains("\tld l, (xhl+wa)")
+                && r4.contains("\tld l, 0ffh") && !r4.contains("\tdec 2, xsp") && !r4.contains(".Lret:"),
+            "return slot spill + narrow xwa + bare ret: " + r4);
+
+        // Single-predecessor branch forwarding in forwardAvailableStackStores + multi-ret callee dead private stack store removal.
+        var branchFwd = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI,
+            "_alloc_multi:", AsmPatterns.BYTE_RETURN_ABI, "\tcp a, 0", "\tjr Z, .Lm1", "\tld l, 1", "\tret", ".Lm1:", "\tld l, 0ffh", "\tret",
+            "_beam_probe:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tadd xsp, -4 ; frame: 4 bytes",
+            "\tcall _alloc_multi", "\tld (xsp+2), l", "\tcp l, 0ffh", "\tjr NZ, .Luse",
+            "\tldb (xsp+0), 2", "\tjr .Ldone",
+            ".Luse:", "\tld a, (xsp+2)", "\tld (_g_beam+3), a",
+            ".Ldone:", "\tadd xsp, 4", "\tret"));
+        var bf1 = AsmPatterns.forwardAvailableStackStores(branchFwd);
+        var bf2 = AsmPatterns.foldDeadRegisterCopyIntoUses(bf1);
+        var bf3 = AsmPatterns.eliminateDeadPrivateStackStores(bf2);
+        require(bf3.contains("\tld (_g_beam+3), l") && !bf3.contains("\tld (xsp+2), l") && !bf3.contains("\tld a, (xsp+2)"),
+            "single-pred branch stack forwarding + dead store removal: " + bf3);
+        // Safety: if .Luse has a second predecessor (fallthrough or second jump), must NOT forward `l`.
+        var multiPred = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_mp:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld (xsp+2), l", "\tcp l, 0ffh", "\tjr NZ, .Luse", "\tld l, 0",
+            ".Luse:", "\tld a, (xsp+2)", "\tret"));
+        require(AsmPatterns.forwardAvailableStackStores(multiPred).contains("\tld a, (xsp+2)"),
+            "fallthrough join blocks single-pred branch forwarding");
+
         if (Arrays.asList(args).contains("--assemble")) assembled();
         System.out.println("AsmOptimizerBankCopySourceTest: PASS (" + checks + " checks)");
     }

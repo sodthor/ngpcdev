@@ -330,8 +330,15 @@ final class AsmOptimizerCalleeSummaries {
                 continue;
             }
             String core = f.cores.get(i);
+            if (core.matches("(?:ldirw?|lddrw?) \\(xde[+-]\\),\\s*\\(xhl[+-]\\)")) {
+                touchedAll.addAll(AsmPatterns.registerBytes("bc"));
+                touchedAll.addAll(AsmPatterns.registerBytes("xde"));
+                touchedAll.addAll(AsmPatterns.registerBytes("xhl"));
+                continue;
+            }
             var eff = AsmPatterns.memoryImmediateEffect(n);
-            if (!AsmPatterns.dataflowInstruction(eff, core)) return finish(acc, ALL, savedLanes);
+            if (!AsmPatterns.dataflowInstruction(eff, core)
+                    && !AsmOptimizerQAllocation.isExtraSafeDataflow(n, core)) return finish(acc, ALL, savedLanes);
             touchedAll.addAll(AsmPatterns.operandBytes(core));
         }
         return finish(acc, new Summary(touchedAll, false), savedLanes);

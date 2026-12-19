@@ -66,11 +66,14 @@ public final class AsmOptimizerQAllocationTest {
             }
         for (String pair : List.of("ix", "iy", "iz")) {
             var input = byteFixture(pair, "rbc1");
-            require(AsmOptimizerQAllocation.runLanes(input).equals(input), "no Q byte lanes in index registers");
+            var output = AsmOptimizerQAllocation.runLanes(input);
+            require(output.contains("\tpush x" + pair) && output.contains("\tpop x" + pair), "index byte Q save " + pair);
+            require(output.contains("\tld q" + pair + "l, a") && output.contains("\tld q" + pair + "h, 77"), "index Q byte lanes " + pair);
+            require(output.contains("\tinc 1, q" + pair + "l") && output.contains("\tdec 3, q" + pair + "h"), "index Q byte inc/dec " + pair);
         }
         // A loop-body compare against a home that moved to a Q lane must stay one instruction:
         // `ld a, qc ; cp a, imm` -> `cp qc, imm` exactly as for a banked byte (regression: +17 cycles per iteration).
-        for (String source : List.of("rde1", "qc", "qe", "qb", "qw", "ql")) {
+        for (String source : List.of("rde1", "qc", "qe", "qb", "qw", "ql", "qixl", "qixh", "qizl", "qizh")) {
             var compare = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_cmp:", "\tld a, " + source, "\tcp a, 097h",
                 "\tjrl UGT, .Lbb_out", ".Lbb_out:", "\tld a, 0", "\tret"));
             if (source.equals("rde1")) compare.set(2, "\tld a, re1");
@@ -78,14 +81,61 @@ public final class AsmOptimizerQAllocationTest {
             String operand = source.equals("rde1") ? "re1" : source;
             require(folded.contains("\tcp " + operand + ", 097h") && folded.size() == compare.size() - 1, "compare folds into " + operand);
         }
-        var wordCompare = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_cmp:", "\tld wa, qbc", "\tcp wa, 1234",
-            "\tjrl UGT, .Lbb_out", ".Lbb_out:", "\tld wa, 0", "\tret"));
-        require(AsmPatterns.foldLoadIntoImmediateCompare(wordCompare).contains("\tcp qbc, 1234"), "word compare folds into a Q word");
+        for (String wq : List.of("qbc", "qix", "qiz")) {
+            var wordCompare = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_cmp:", "\tld wa, " + wq, "\tcp wa, 1234",
+                "\tjrl UGT, .Lbb_out", ".Lbb_out:", "\tld wa, 0", "\tret"));
+            require(AsmPatterns.foldLoadIntoImmediateCompare(wordCompare).contains("\tcp " + wq + ", 1234"), "word compare folds into " + wq);
+        }
+        // Banked home with cp home, imm is still eligible for runLanes.
+        var cmpBank = byteFixture("bc", "rde2"); cmpBank.add(cmpBank.size() - 3, "\tcp re2, 098h");
+        require(AsmOptimizerQAllocation.runLanes(cmpBank).contains("\tcp qc, 098h"), "cp home, imm moves to Q byte");
+        // Both byte lanes written before word read: sound, moves to Q.
         var wordAfterBytes = byteFixture("bc", "rde2"); wordAfterBytes.add(wordAfterBytes.size() - 3, "\tld wa, rde2");
-        require(AsmOptimizerQAllocation.runLanes(wordAfterBytes).equals(wordAfterBytes), "word read of a byte-defined home");
+        require(AsmOptimizerQAllocation.runLanes(wordAfterBytes).contains("\tld wa, qbc"), "word read after both bytes defined");
+        // Only low byte written before word read: high byte is incoming caller value, must stay banked.
+        var partialWord = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_part:", "\tpush bc", "\tpush rde2",
+            "\tld re2, a", "\tld wa, rde2", "\tpop rde2", "\tpop bc", "\tret"));
+        require(AsmOptimizerQAllocation.runLanes(partialWord).equals(partialWord), "partial byte write before word read stays banked");
+        // Word written before byte read: both lanes are defined, moves to Q.
         var mixedWord = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_mix:", "\tpush bc", "\tpush rde2",
             "\tld rde2, wa", "\tld a, re2", "\tadd wa, rde2", "\tpop rde2", "\tpop bc", "\tret"));
-        require(AsmOptimizerQAllocation.runLanes(mixedWord).equals(mixedWord), "word defined, byte read: stays banked");
+        var mixedOut = AsmOptimizerQAllocation.runLanes(mixedWord);
+        require(mixedOut.contains("\tld qbc, wa") && mixedOut.contains("\tld a, qc"), "word defined, byte read moves to Q");
+
+        // Private stack spill slot promotion: pair of 8-bit slots packed into one Q word, plus incoming arg shift.
+        var stackPair = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_spair:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush bc", "\tadd xsp, -4",
+            "\tld a, (xsp+10)", "\tld (xsp+0), a", "\tldb (xsp+2), 5",
+            "\tld a, (xsp+0)", "\tadd a, (xsp+2)", "\tcpb (xsp+0), 0", "\tincb 1, (xsp+2)",
+            "\tadd xsp, 4", "\tpop bc", "\tret"));
+        var stackOut = AsmOptimizerQAllocation.runLanes(stackPair);
+        require(stackOut.contains("\tld qa, a") && stackOut.contains("\tld qw, 5"), "caller-saved QWA packs two byte stack slots");
+        require(stackOut.contains("\tadd a, qw") && stackOut.contains("\tcp qa, 0") && stackOut.contains("\tinc 1, qw"), "stack ops rewritten to QWA lanes");
+        require(stackOut.contains("\tld a, (xsp+10)"), "CALLER_FREE does not shift incoming arg offset");
+        // When QWA/QHL are busy (32-bit xwa/xhl), GROW_PUSH grows push bc -> push xbc and shifts incoming args by +2.
+        var stackGrow = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_sgrow:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush bc", "\tadd xsp, -4",
+            "\tld xwa, 0", "\tld xhl, 0",
+            "\tld wa, (xsp+10)", "\tld (xsp+0), wa", "\tld a, (xsp+0)", "\tor wa, (xsp+0)",
+            "\tadd xsp, 4", "\tpop bc", "\tret"));
+        var growOut = AsmOptimizerQAllocation.runLanes(stackGrow);
+        require(growOut.contains("\tpush xbc") && growOut.contains("\tpop xbc"), "GROW_PUSH upgrades push bc -> push xbc");
+        require(growOut.contains("\tld wa, (xsp+12)"), "incoming stack arg shifted by +2");
+        require(growOut.contains("\tld qbc, wa") && growOut.contains("\tld a, qc") && growOut.contains("\tor wa, qbc"), "mixed 16+8 slot maps to qbc/qc");
+        // 16-bit incw (mem) sets flags whereas 16-bit inc qbc does not: must not promote.
+        var incwSlot = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_incw:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush bc", "\tadd xsp, -4", "\tld (xsp+0), wa", "\tincw 1, (xsp+0)", "\tld wa, (xsp+0)",
+            "\tadd xsp, 4", "\tpop bc", "\tret"));
+        require(AsmOptimizerQAllocation.runLanes(incwSlot).equals(incwSlot), "incw (xsp+N) kept on stack for flag safety");
+        // Shared dot-local labels across two functions must not block allocation.
+        var dotLocal = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI,
+            "_f1:", "\tjr .Lsel_f_1", ".Lsel_f_1:", "\tret",
+            "_f2:", "\tpush bc", "\tpush rde2", "\tjr Z, .Lsel_f_1", ".Lsel_f_1:",
+            "\tld rde2, wa", "\tadd wa, rde2", "\tpop rde2", "\tpop bc", "\tret"));
+        require(AsmOptimizerQAllocation.runLanes(dotLocal).contains("\tld qbc, wa"), "dot-local label in another function does not block");
+        // foldPushRegistersAndStack folds `ld wa, qbc ; push wa` -> `push qbc`.
+        var pushQ = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_pq:", "\tld wa, qbc", "\tpush wa", "\tcall _callee", "\tinc 2, xsp", "\tret"));
+        require(AsmPatterns.foldPushRegistersAndStack(pushQ).contains("\tpush qbc"), "push qbc folded");
 
         for (String pair : List.of("wa", "bc", "de", "hl", "ix", "iy", "iz"))
             for (String bank : List.of("rwa1", "rbc1", "rde1", "rhl1", "rwa2", "rbc2", "rde2", "rhl2")) {
@@ -169,7 +219,7 @@ public final class AsmOptimizerQAllocationTest {
                     require(before.cycles() - after.cycles() == 50, "50 modeled cycles saved"); executions += 2;
                 }
             }
-        for (String pair : List.of("wa", "bc", "de", "hl"))
+        for (String pair : List.of("wa", "bc", "de", "hl", "ix", "iy", "iz"))
             for (String bank : List.of("rwa1", "rbc1", "rde1", "rhl1", "rwa2", "rbc2", "rde2", "rhl2")) {
                 var input = byteFixture(pair, bank); var rewritten = AsmOptimizerQAllocation.runLanes(input);
                 byte[][] binary = new byte[2][];
@@ -187,6 +237,29 @@ public final class AsmOptimizerQAllocationTest {
                     require(before.cycles() - after.cycles() == 50, "50 modeled cycles saved (byte home)"); executions += 2;
                 }
             }
+        // Assembled execution check for private stack slot promotion (both mixed 16+8 and byte-pair packing with incoming args).
+        var slotProg = new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_slotexec:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush bc", "\tpush ix", "\tadd xsp, -6",
+            "\tld xwa, 012345678h", "\tld xhl, 0",
+            "\tld wa, (xsp+14)", "\tld (xsp+0), wa", "\tldb (xsp+2), 7", "\tld (xsp+4), a",
+            "\tld a, (xsp+0)", "\tadd a, (xsp+2)", "\tincb 1, (xsp+4)", "\tadd a, (xsp+4)",
+            "\tor wa, (xsp+0)", "\tcpb (xsp+2), 7",
+            "\tadd xsp, 6", "\tpop ix", "\tpop bc", "\tret"));
+        var slotOpt = AsmOptimizerQAllocation.runLanes(slotProg);
+        require(slotOpt.contains("\tpush xbc") && slotOpt.contains("\tpush xix"), "both stack-slot Q hosts used");
+        byte[][] slotBin = new byte[2][];
+        for (int v = 0; v < 2; v++) {
+            var code = new ArrayList<>(List.of("\tcpu 93C141", "\tmaxmode on", "\torg 0200000h"));
+            code.addAll(v == 0 ? slotProg : slotOpt); code.add("\tend");
+            String name = "slotexec" + v; Files.write(dir.resolve(name + ".asm"), code);
+            Tlcs900Assembler.assembleBin(dir, name);
+            slotBin[v] = Files.readAllBytes(dir.resolve(name + ".bin"));
+        }
+        for (int seed = 0; seed < 64; seed++) {
+            var before = execute(slotBin[0], seed); var after = execute(slotBin[1], seed);
+            require(before.state().equals(after.state()), "stack slot promotion full state seed " + seed);
+            require(after.cycles() < before.cycles(), "stack slot promotion saves cycles"); executions += 2;
+        }
         System.out.println("Q allocation assembled: PASS (" + executions + " executions; " + dir + ")");
     }
 }

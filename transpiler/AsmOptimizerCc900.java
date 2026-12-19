@@ -29,14 +29,34 @@ import java.util.regex.*;
 final class AsmOptimizerCc900 {
     private AsmOptimizerCc900() {}
 
-    /** Passes applied when --passes is not given. A pass is added only after it was reviewed
-     *  against cc900 output (docs/CC900_OPTIMIZATION.md); all other passes are no-ops there. */
-    static final Set<String> DEFAULT_PASSES = new LinkedHashSet<>(List.of("foldByteLoadsToHighLanes"));
+    /** Passes applied when --passes is not given. Every pass here was reviewed against cc900 output
+     *  across all cc900 projects in the repository (docs/CC900_OPTIMIZATION.md). */
+    static final Set<String> DEFAULT_PASSES = new LinkedHashSet<>(List.of(
+        "eliminateRedundantRegReload",
+        "foldPushImmediate",
+        "foldDirectLoadCopies",
+        "foldComputedRegisterCopies",
+        "foldByteLoadsToHighLanes",
+        "mergeConsecutiveImmediateOps",
+        "foldAddSubToIncDec[cfg]",
+        "narrowDeadUpperImmediateLoads",
+        "forwardAvailableStackStores[late]",
+        "foldDeadLoadRegisterCopy[pre-q]",
+        "eliminateDeadPrivateStackStores[late]",
+        "promoteCc900StackSlots",
+        "forwardOrdinaryBankCopySources[late]",
+        "eliminateAvailableRegisterCopies[late]",
+        "foldDeadRegisterCopyIntoUses",
+        "foldJumpToBareRet",
+        "foldMemoryAluRmw",
+        "selectTier2Instructions",
+        "eliminateKnownZeroExtensions",
+        "foldPushRegistersAndStack",
+        "foldPushMemory"));
 
-    /** Passes whose rewrites are exact, adjacent-instruction windows that track no other register
-     *  state. They may also run on functions using q-lane registers or block moves, whose effects
-     *  the optimizer does not model. Every other pass only sees functions made of modelled forms. */
-    static final Set<String> FOREIGN_SAFE_PASSES = Set.of("foldByteLoadsToHighLanes");
+    /** Passes whose analyses are conservative over unmodelled ops (ldirw/set/res/neg/...) and Q-lane
+     *  registers (including QIXH..QIZL). They may run on every translatable cc900 function. */
+    static final Set<String> FOREIGN_SAFE_PASSES = Set.copyOf(DEFAULT_PASSES);
 
     /** Passes that cannot be proven sound here. shortenLocalCalls bounds the call distance from the
      *  lines it can see, but kept-verbatim functions are invisible to it. */
@@ -53,7 +73,8 @@ final class AsmOptimizerCc900 {
 
     /** Extra forms accepted for FOREIGN_SAFE_PASSES only. */
     private static final Set<String> FOREIGN_OPS = Set.of(
-        "ldirw", "ldiw", "set", "res", "neg");
+        "ldirw", "ldiw", "ldib", "set", "res", "neg", "cpl", "divs",
+        "addb", "subb", "andb", "andw", "orb", "orw", "xorb", "xorw", "sraw");
 
     private static final Set<String> CONDITIONS = Set.of(
         "lt", "le", "ult", "ule", "ov", "pe", "m", "mi", "z", "eq", "c", "t", "ge", "gt",
@@ -63,9 +84,9 @@ final class AsmOptimizerCc900 {
         "(?:x?(?:wa|bc|de|hl|ix|iy|iz|sp)|[wabcdehl]|i[xyz][hl])");
     private static final Pattern ANY_REG = Pattern.compile(
         "(?:[xq]?(?:wa|bc|de|hl|ix|iy|iz|sp)|[wabcdehl]|q[wabcdehl]|q?i[xyz][hl]"
-        + "|[xr](?:wa|bc|de|hl)[0-3]|r[wabcdehl][0-3]|sr|f|rfp)");
+        + "|[xrq](?:wa|bc|de|hl)[0-3]|[rq][wabcdehl][0-3]|sr|f|rfp)");
     /** Registers that never become acceptable: banked copies and status registers. */
-    private static final Pattern BANKED_REG = Pattern.compile("(?:[xr](?:wa|bc|de|hl)[0-3]|r[wabcdehl][0-3]|sr|f|rfp)");
+    private static final Pattern BANKED_REG = Pattern.compile("(?:[xrq](?:wa|bc|de|hl)[0-3]|[rq][wabcdehl][0-3]|sr|f|rfp)");
     private static final Pattern TOKEN = Pattern.compile(
         "\\s+|0[xX][0-9a-fA-F]+|[0-9][0-9a-fA-F]*[hH](?![\\w?.$])|[0-9]+|[A-Za-z_?.$][\\w?.$]*|\"[^\"]*\"|'[^']*'|>>|<<|.");
     private static final Pattern LABEL_LINE = Pattern.compile("^([A-Za-z_?.$][\\w?.$]*):\\s*(?:;.*)?$");
@@ -123,12 +144,17 @@ final class AsmOptimizerCc900 {
     }
 
     /** Two steps: all selected passes over the modelled functions, then the foreign-safe subset
-     *  of them over every function the translator can express (including q-lane / block-move ones). */
+     *  of them over every function the translator can express (including q-lane / block-move ones).
+     *  When every selected pass is already foreign-safe, a single pass suffices. */
     static Result transform(List<String> asm, Set<String> passes, boolean verbose) {
         for (String p : passes)
             if (REJECTED_PASSES.contains(p))
                 throw new IllegalArgumentException("pass not supported for cc900 input: " + p);
-        Result first = transformOnce(asm, passes, false, verbose);
+        if (passes.isEmpty()) return transformOnce(asm, passes, false, verbose);
+        if (FOREIGN_SAFE_PASSES.containsAll(passes)) return transformOnce(asm, passes, true, verbose);
+        Set<String> firstPasses = new LinkedHashSet<>(passes);
+        firstPasses.remove("promoteCc900StackSlots");
+        Result first = transformOnce(asm, firstPasses, false, verbose);
         Set<String> foreign = new LinkedHashSet<>(passes);
         foreign.retainAll(FOREIGN_SAFE_PASSES);
         if (foreign.isEmpty()) return first;
@@ -165,8 +191,17 @@ final class AsmOptimizerCc900 {
 
         List<String> optimized = optimizerInput;
         if (!passes.isEmpty()) {
+            // Every translated cc900 function was checked by checkSupported() to be free of
+            // banked registers and bank-switch ops, so current-bank-0 dataflow applies; the
+            // partial-module marker disables closed-world caller proofs across translation units.
+            List<String> marked = new ArrayList<>(optimizerInput.size() + 2);
+            marked.add(AsmPatterns.BANK_ZERO_ABI);
+            marked.add(AsmPatterns.PARTIAL_MODULE_MARKER);
+            marked.addAll(optimizerInput);
             AsmPatterns.EXTERNAL_SYMBOLS.set(null);
-            optimized = AsmOptimizer.runPasses(new ArrayList<>(optimizerInput), verbose, passes);
+            optimized = AsmOptimizer.runPasses(marked, verbose, passes);
+            optimized.remove(AsmPatterns.BANK_ZERO_ABI);
+            optimized.remove(AsmPatterns.PARTIAL_MODULE_MARKER);
         }
         verifyBlocks(optimized, blocks.size());
 
@@ -263,6 +298,8 @@ final class AsmOptimizerCc900 {
                 if (!LOCAL_LABEL.matcher(target).matches()) return "jump to non-local-label '" + target + "'";
                 referenced.add(target);
             }
+            if (op.equals("cal") && ops.size() == 2 && !CONDITIONS.contains(ops.get(0).toLowerCase(Locale.ROOT)))
+                return "unknown call condition";
             if (op.equals("ret") && ops.size() == 1 && !CONDITIONS.contains(ops.get(0).toLowerCase(Locale.ROOT)))
                 return "unknown return condition";
         }
@@ -273,7 +310,7 @@ final class AsmOptimizerCc900 {
     /** Index of the condition-code operand for the ops that have one, else -1. */
     private static int conditionIndex(String op, List<String> ops) {
         return switch (op) {
-            case "j" -> ops.size() == 2 ? 0 : -1;
+            case "j", "cal" -> ops.size() == 2 ? 0 : -1;
             case "ret" -> ops.size() == 1 ? 0 : -1;
             case "scc" -> 0;
             default -> -1;
@@ -311,7 +348,11 @@ final class AsmOptimizerCc900 {
             out.add(i == ccIndex ? normalizeCondition(ops.get(i)) : normalizeExpression(ops.get(i), names));
         }
         switch (op) {
-            case "cal" -> op = "call";
+            case "cal" -> {
+                if (ops.size() == 2) op = "callc";
+                else if (!ops.isEmpty() && !ops.get(0).startsWith("_")) op = "callh";
+                else op = "call";
+            }
             case "sll" -> { op = "sla"; marker = SLL_MARK; }
             case "j" -> op = "jr";
             case "ret" -> { if (!ops.isEmpty()) op = "retc"; }
@@ -362,7 +403,8 @@ final class AsmOptimizerCc900 {
         List<String> ops = splitOperands(space < 0 ? "" : core.substring(space + 1));
         int ccIndex;
         switch (op) {
-            case "call" -> { op = "cal"; ccIndex = -1; }
+            case "call", "callh" -> { op = "cal"; ccIndex = -1; }
+            case "callc" -> { op = "cal"; ccIndex = 0; }
             case "jr", "jrl", "jp" -> { ccIndex = ops.size() == 2 ? 0 : -1; op = "j"; }
             case "retc" -> { op = "ret"; ccIndex = 0; }
             case "scc" -> ccIndex = 0;

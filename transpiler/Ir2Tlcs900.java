@@ -1359,6 +1359,56 @@ public class Ir2Tlcs900 {
             return name == null ? null : phiRegAlias.getOrDefault(name, name);
         }
 
+        private Map<String, String> irDefRhs;
+        /** Returns (knownZero << 8) | knownOne for an i8 LLVM SSA value or constant. */
+        int knownBitsI8(String val, int depth) {
+            if (val == null || depth > 8) return 0;
+            String v = val.trim();
+            OptionalLong imm = parseImmediate(v);
+            if (imm.isPresent()) {
+                int c = (int) (imm.getAsLong() & 0xffL);
+                return (((~c) & 0xff) << 8) | c;
+            }
+            if (!v.startsWith("%")) return 0;
+            if (irDefRhs == null) {
+                irDefRhs = new HashMap<>();
+                for (String raw : func.body) {
+                    String s = raw.trim();
+                    if (!s.startsWith("%")) continue;
+                    int eq = s.indexOf(" = ");
+                    if (eq > 1) irDefRhs.put(s.substring(0, eq).trim(), s.substring(eq + 3).trim());
+                }
+            }
+            String rhs = irDefRhs.get(v);
+            if (rhs == null) return 0;
+            // Strip trailing metadata (", !dbg ...")
+            int meta = rhs.indexOf(", !");
+            if (meta >= 0) rhs = rhs.substring(0, meta).trim();
+            if (rhs.startsWith("zext i1 ") && rhs.endsWith(" to i8")) return 0xfe << 8;
+            Matcher mBin = Pattern.compile("^(and|or|lshr|shl)(?:\\s+(?:disjoint|exact|nuw|nsw))*\\s+i8\\s+([^,]+),\\s*(.+)$").matcher(rhs);
+            if (!mBin.matches()) return 0;
+            String op = mBin.group(1), a = mBin.group(2).trim(), b = mBin.group(3).trim();
+            int ka = knownBitsI8(a, depth + 1);
+            int kzA = (ka >>> 8) & 0xff, koA = ka & 0xff;
+            if (op.equals("and") || op.equals("or")) {
+                int kb = knownBitsI8(b, depth + 1);
+                int kzB = (kb >>> 8) & 0xff, koB = kb & 0xff;
+                if (op.equals("and")) return ((kzA | kzB) << 8) | (koA & koB);
+                return ((kzA & kzB) << 8) | (koA | koB);
+            }
+            OptionalLong shift = parseImmediate(b);
+            if (shift.isEmpty() || shift.getAsLong() < 0 || shift.getAsLong() >= 8) return 0;
+            int k = (int) shift.getAsLong();
+            if (op.equals("lshr")) {
+                int kz = ((kzA >>> k) | (0xff << (8 - k))) & 0xff;
+                int ko = (koA >>> k) & 0xff;
+                return (kz << 8) | ko;
+            }
+            int kz = ((kzA << k) | ((1 << k) - 1)) & 0xff;
+            int ko = (koA << k) & 0xff;
+            return (kz << 8) | ko;
+        }
+
         // SSA names promoted to XBC / XDE / XIX / XIY / XIZ instead of a stack slot.
         // Chosen in prePass: the up-to-five most-accessed alloca slots.
         // All five are callee-saved: push/pop emitted in prologue/epilogue.
@@ -4561,6 +4611,40 @@ public class Ir2Tlcs900 {
                         if (safeSrc) {
                             deferredCallLoads.put(v, new DeferredCallLoad(ty, src));
                         }
+                    }
+                }
+                // Also defer a single-use, same-block, non-volatile direct `@global` load
+                // used as the LHS of an `icmp` when no store/call/asm/volatile barrier sits
+                // between the load and the compare (e.g. `g_oam_pool_n > oam_prio_rest[p]`).
+                Pattern pIcmpLhs = Pattern.compile("^%[^\\s,=]+\\s*=\\s*icmp\\s+(?:samesign\\s+)?\\w+\\s+(i8|i16|i32)\\s+%([^\\s,]+),\\s*(.+)$");
+                for (int ii = 0; ii < instrs.size(); ii++) {
+                    String cmpInstr = instrs.get(ii).strip();
+                    Matcher mc = pIcmpLhs.matcher(cmpInstr);
+                    if (!mc.matches()) continue;
+                    String cmpTy = mc.group(1), lhsName = mc.group(2), rhsRaw = mc.group(3).trim();
+                    if (rhsRaw.equals("%" + lhsName)) continue;
+                    if (useCount.getOrDefault(lhsName, 0) != 1 || phiUsed.contains(lhsName)) continue;
+                    if (regOnly.contains(lhsName) || xhlOnly.contains(lhsName)
+                            || deferredExt.containsKey(lhsName) || deferredCallLoads.containsKey(lhsName)) continue;
+                    if (lhsName.equals(bcSlotName) || lhsName.equals(deSlotName) || lhsName.equals(ixSlotName)
+                            || lhsName.equals(iySlotName) || lhsName.equals(izSlotName) || isBankPromoted(lhsName)) continue;
+                    for (int k = ii - 1; k >= 0; k--) {
+                        String prev = instrs.get(k).strip();
+                        if (prev.isEmpty() || prev.startsWith(";")) continue;
+                        if (prev.startsWith("store ") || prev.contains("call ") || prev.contains(" asm ")
+                                || prev.contains("volatile") || prev.contains("atomic")
+                                || prev.contains("cmpxchg") || prev.startsWith("fence")
+                                || prev.startsWith("invoke ") || prev.startsWith("br ")
+                                || prev.startsWith("switch ") || prev.startsWith("ret ")
+                                || prev.contains("= phi")) break;
+                        Matcher ml = pLoad.matcher(prev);
+                        if (!ml.matches() || !ml.group(1).equals(lhsName)) continue;
+                        String ty = ml.group(2);
+                        String src = stripAlign(ml.group(3).trim());
+                        if (ty.equals(cmpTy) && src.matches("^@[\\w.$]+$")) {
+                            deferredCallLoads.put(lhsName, new DeferredCallLoad(ty, src));
+                        }
+                        break;
                     }
                 }
             }
@@ -11190,17 +11274,53 @@ public class Ir2Tlcs900 {
                     }
                 }
 
-                // Bit reversal of a byte: shift the low bit out of A into the carry
-                // and rotate it into W, eight times. Needs no register besides WA.
+                // Bit reversal of a byte: specialize when known-bits narrow the varying
+                // lanes (e.g. `bitreverse(x & 3)` from NGPC sprite H/V flip flags), and
+                // otherwise use a 13-instruction SWAR parallel swap in WA alone.
                 if (callee.equals("llvm.bitreverse.i8") && args.size() == 1 && dst != null) {
-                    loadToWA(args.get(0).val(), args.get(0).type(), argOffsets);
-                    emit("ld w, 0");
-                    for (int i = 0; i < 8; i++) {
+                    String rawArg = args.get(0).val().trim();
+                    int kb = knownBitsI8(rawArg, 0);
+                    int knownZero = (kb >>> 8) & 0xff;
+                    int knownOne = kb & 0xff;
+                    int varMask = ~(knownZero | knownOne) & 0xff;
+                    int revOne = Integer.reverse(knownOne) >>> 24;
+                    if (varMask == 0) {
+                        emit("ld wa, " + fmtImm(revOne));
+                    } else if ((varMask & ~0x01) == 0) {
+                        loadToWA(rawArg, args.get(0).type(), argOffsets);
+                        if (knownOne != 0) emit("and a, 1");
                         emit("srl 1, a");
-                        emit("rl 1, w");
+                        emit("ld a, 0");
+                        emit("rr 1, a");
+                        if (revOne != 0) emit("or a, " + fmtImm(revOne));
+                        emit("ld w, 0");
+                    } else if ((varMask & ~0x03) == 0) {
+                        loadToWA(rawArg, args.get(0).type(), argOffsets);
+                        if (knownOne != 0) emit("and a, 3");
+                        emit("srl 1, a");
+                        emit("ld w, 0");
+                        emit("rr 1, w");
+                        emit("rrc 2, a");
+                        emit("or a, w");
+                        if (revOne != 0) emit("or a, " + fmtImm(revOne));
+                        emit("ld w, 0");
+                    } else {
+                        loadToWA(rawArg, args.get(0).type(), argOffsets);
+                        emit("rrc 4, a");
+                        emit("ld w, a");
+                        emit("and a, 0cch");
+                        emit("srl 2, a");
+                        emit("and w, 033h");
+                        emit("sla 2, w");
+                        emit("or a, w");
+                        emit("ld w, a");
+                        emit("and a, 0aah");
+                        emit("srl 1, a");
+                        emit("and w, 055h");
+                        emit("sla 1, w");
+                        emit("or a, w");
+                        emit("ld w, 0");
                     }
-                    emit("ld a, w");
-                    emit("ld w, 0");
                     storeWAtoSlot(dst, 8);
                     return;
                 }

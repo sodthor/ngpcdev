@@ -16,7 +16,7 @@ public final class Ir2Tlcs900XenonFixesTest {
         Path sub = Files.createDirectories(dir.resolve(name));
         Path in = sub.resolve(name + ".ll"), out = sub.resolve(name + ".asm");
         Files.writeString(in, ir);
-        String cp = Path.of("").toAbsolutePath().toString();
+        String cp = System.getProperty("java.class.path", Path.of("").toAbsolutePath().toString());
         Process p = new ProcessBuilder("java", "-cp", cp, "Ir2Tlcs900", in.toString(), "-o", out.toString())
             .redirectErrorStream(true).redirectOutput(sub.resolve("ir.log").toFile()).start();
         require(p.waitFor(180, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0,
@@ -105,7 +105,7 @@ public final class Ir2Tlcs900XenonFixesTest {
               ret i32 %2
             }
             """);
-        String cp = Path.of("").toAbsolutePath().toString();
+        String cp = System.getProperty("java.class.path", Path.of("").toAbsolutePath().toString());
         Process p = new ProcessBuilder("java", "-cp", cp, "Ir2Tlcs900", in.toString(), "-o", out.toString())
             .redirectErrorStream(true).redirectOutput(sub.resolve("bad.log").toFile()).start();
         require(p.waitFor() != 0, "unsupported instruction must fail instead of emitting TODO");
@@ -120,6 +120,22 @@ public final class Ir2Tlcs900XenonFixesTest {
             define dso_local zeroext i8 @brev(i8 noundef zeroext %0) {
               %2 = call i8 @llvm.bitreverse.i8(i8 %0)
               ret i8 %2
+            }
+            define dso_local zeroext i8 @brev2(i8 noundef zeroext %0) {
+              %2 = and i8 %0, 3
+              %3 = call i8 @llvm.bitreverse.i8(i8 %2)
+              ret i8 %3
+            }
+            define dso_local zeroext i8 @brev2_or24(i8 noundef zeroext %0) {
+              %2 = and i8 %0, 3
+              %3 = or disjoint i8 %2, 24
+              %4 = call i8 @llvm.bitreverse.i8(i8 %3)
+              ret i8 %4
+            }
+            define dso_local zeroext i8 @brev1(i8 noundef zeroext %0) {
+              %2 = and i8 %0, 1
+              %3 = call i8 @llvm.bitreverse.i8(i8 %2)
+              ret i8 %3
             }
             define dso_local zeroext i8 @rot8(i8 noundef zeroext %0) {
               %2 = call i8 @llvm.fshl.i8(i8 %0, i8 %0, i8 5)
@@ -139,10 +155,17 @@ public final class Ir2Tlcs900XenonFixesTest {
             }
             """;
         String asm = translate(dir, "bitops", ir);
-        for (int v : new int[]{0x00, 0x01, 0x80, 0x0f, 0xa5, 0xc3, 0xff}) {
+        require(!asm.contains("rl 1, w"), "bitreverse uses SWAR/known-bits instead of 8x shift loop:\n" + asm);
+        for (int v : new int[]{0x00, 0x01, 0x02, 0x03, 0x1b, 0x80, 0x0f, 0xa5, 0xc3, 0xff}) {
             int want = Integer.reverse(v) >>> 24;
             int got = runFn(dir, "brev", asm, "", new int[]{2}, v) & 0xff;
             require(got == want, "bitreverse " + v + ": " + got + " vs " + want);
+            int want2 = Integer.reverse(v & 3) >>> 24;
+            require((runFn(dir, "brev2", asm, "", new int[]{2}, v) & 0xff) == want2, "brev2 " + v);
+            int want24 = Integer.reverse((v & 3) | 24) >>> 24;
+            require((runFn(dir, "brev2_or24", asm, "", new int[]{2}, v) & 0xff) == want24, "brev2_or24 " + v);
+            int want1 = Integer.reverse(v & 1) >>> 24;
+            require((runFn(dir, "brev1", asm, "", new int[]{2}, v) & 0xff) == want1, "brev1 " + v);
             int wantR8 = ((v << 5) | (v >>> 3)) & 0xff;
             int gotR8 = runFn(dir, "rot8", asm, "", new int[]{2}, v) & 0xff;
             require(gotR8 == wantR8, "rot8 " + v + ": " + gotR8 + " vs " + wantR8);
@@ -363,7 +386,7 @@ public final class Ir2Tlcs900XenonFixesTest {
               ret i16 %2
             }
             """);
-        String cp = Path.of("").toAbsolutePath().toString();
+        String cp = System.getProperty("java.class.path", Path.of("").toAbsolutePath().toString());
         Process p = new ProcessBuilder("java", "-cp", cp, "Ir2Tlcs900", in.toString(), "-o", out.toString())
             .redirectErrorStream(true).redirectOutput(sub.resolve("badxsp.log").toFile()).start();
         require(p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() != 0,
@@ -492,7 +515,7 @@ public final class Ir2Tlcs900XenonFixesTest {
               ret void
             }
             """);
-        String cp = Path.of("").toAbsolutePath().toString();
+        String cp = System.getProperty("java.class.path", Path.of("").toAbsolutePath().toString());
         Process p = new ProcessBuilder("java", "-cp", cp, "Ir2Tlcs900", in.toString(), "-o", out.toString())
             .redirectErrorStream(true).redirectOutput(sub.resolve("badpoison.log").toFile()).start();
         require(p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() != 0,
@@ -1390,6 +1413,263 @@ public final class Ir2Tlcs900XenonFixesTest {
         sumMod.set(sumMod.indexOf("\tpop de"), "\tpop bc");
         require(AsmPatterns.calleePreservesBytes(sumMod, "_leaf_pres", bcLanes, new HashSet<>()),
             "restoring the callee re-validates the summary");
+
+        // 9) Inline hardware variable shifts + hardware _C9H_sll32/_srl32/_sra32 helpers.
+        String vshiftIr = """
+            define dso_local i32 @vsh32(i32 noundef %x, i32 noundef %n) {
+              %a = shl i32 1, %n
+              %b = lshr i32 %x, %n
+              %c = ashr i32 %x, %n
+              %d = add i32 %a, %b
+              %e = add i32 %d, %c
+              ret i32 %e
+            }
+            define dso_local zeroext i16 @vsh16(i16 noundef zeroext %x, i16 noundef zeroext %n) {
+              %r = lshr i16 %x, %n
+              ret i16 %r
+            }
+            """;
+        String vshOut = translate(dir, "vshift_hw", vshiftIr);
+        require(!vshOut.contains("call _C9H_sll32") && !vshOut.contains("call _C9H_srl")
+                && vshOut.contains("sla a, xhl") && vshOut.contains("srl a, xhl")
+                && vshOut.contains("sra a, xhl") && vshOut.contains("srl a, hl"),
+            "variable 16/32-bit shifts must inline hardware variable shifts:\n" + vshOut);
+
+        // 10) Short-circuit comparison chain across non-volatile loads, but never across volatile loads.
+        String scIr = """
+            @g_arr = external global [32 x i8], align 1
+            define dso_local zeroext i8 @sc_nonvol() {
+            entry:
+              %a = load i8, ptr getelementptr inbounds nuw (i8, ptr @g_arr, i32 8), align 1
+              %c1 = icmp ne i8 %a, 0
+              %b = load i8, ptr getelementptr inbounds nuw (i8, ptr @g_arr, i32 15), align 1
+              %c2 = icmp ne i8 %b, -1
+              %s1 = select i1 %c1, i1 %c2, i1 false
+              %c = load i8, ptr getelementptr inbounds nuw (i8, ptr @g_arr, i32 16), align 1
+              %c3 = icmp eq i8 %c, -1
+              %s2 = select i1 %s1, i1 %c3, i1 false
+              br i1 %s2, label %yes, label %no
+            yes:
+              ret i8 1
+            no:
+              ret i8 0
+            }
+            define dso_local zeroext i8 @sc_vol() {
+            entry:
+              %a = load i8, ptr getelementptr inbounds nuw (i8, ptr @g_arr, i32 8), align 1
+              %c1 = icmp ne i8 %a, 0
+              %b = load volatile i8, ptr getelementptr inbounds nuw (i8, ptr @g_arr, i32 15), align 1
+              %c2 = icmp ne i8 %b, -1
+              %s1 = select i1 %c1, i1 %c2, i1 false
+              br i1 %s1, label %yes, label %no
+            yes:
+              ret i8 1
+            no:
+              ret i8 0
+            }
+            """;
+        String scOut = translate(dir, "sc_loads", scIr);
+        String scNonVol = scOut.substring(scOut.indexOf("_sc_nonvol:"), scOut.indexOf("_sc_vol:"));
+        String scVol = scOut.substring(scOut.indexOf("_sc_vol:"));
+        require(!scNonVol.contains("scc "),
+            "non-volatile load comparison chain must short-circuit without scc:\n" + scNonVol);
+        require(scVol.contains("scc "),
+            "volatile load must NOT be skipped by short-circuit comparison lowering:\n" + scVol);
+
+        // 11) selectTier2Instructions: shift-pair -> exts/extz, and dead-flag mask -> extz.
+        List<String> t2In = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_t2_test:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tsla 16, xwa",
+            "\tsra 16, xwa",
+            "\tadd xwa, 1",
+            "\tsla 8, wa",
+            "\tsrl 8, wa",
+            "\tadd wa, 1",
+            "\tand wa, 0ffh",
+            "\tadd wa, 2",
+            "\tsla 16, xbc",
+            "\tsra 16, xbc",
+            "\tjr Z, .Lflag_live",
+            ".Lflag_live:",
+            "\tret"
+        );
+        String t2Out = String.join("\n", AsmPatterns.selectTier2Instructions(t2In));
+        require(t2Out.contains("\texts xwa") && t2Out.contains("\textz wa\n\tadd wa, 1")
+                && t2Out.contains("\textz wa\n\tadd wa, 2")
+                && t2Out.contains("\tsla 16, xbc\n\tsra 16, xbc"),
+            "selectTier2Instructions must fold dead-flag shift-pair to exts/extz and mask to extz while preserving live flags:\n" + t2Out);
+
+        // 12) narrowDeadHighByteStackLoads, compactPrivateLeafFrames with global lda,
+        //     eliminateUnsignedAddOverflowCompare, and direct indexed (xhl+wa) stores.
+        List<String> narrowLoad = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_nl:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld hl, (xsp+16)",
+            "\tcp a, l",
+            "\tret"
+        );
+        String nlStr = String.join("\n", AsmPatterns.narrowDeadHighByteStackLoads(narrowLoad));
+        require(nlStr.contains("\tld l, (xsp+16)") && !nlStr.contains("ld hl, (xsp+16)"),
+            "narrowDeadHighByteStackLoads must narrow 16-bit stack load with dead high byte:\n" + nlStr);
+
+        List<String> ldaCompact = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_caller:",
+            "\tcall _global_lda",
+            "\tcp wa, 0",
+            "\tret",
+            "_global_lda:",
+            "\tpush xbc",
+            "\tadd xsp, -12",
+            "\tld wa, (xsp+20)",
+            "\tld (xsp+8), wa",
+            "\tlda xhl, _g_table",
+            "\tld (xhl+0), wa",
+            "\tld wa, (xsp+8)",
+            "\tld (xhl+2), wa",
+            "\tadd xsp, 12",
+            "\tpop xbc",
+            "\tret"
+        );
+        String lcStr = String.join("\n", AsmPatterns.compactPrivateLeafFrames(ldaCompact));
+        require(lcStr.contains("add xsp, -2") || lcStr.contains("dec 2, xsp"),
+            "compactPrivateLeafFrames must allow global-symbol lda (not referencing xsp):\n" + lcStr);
+
+        List<String> ovfCmp = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_ovf:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld a, (xhl+0)",
+            "\tld w, a",
+            "\tadd a, e",
+            "\tld (xhl+0), a",
+            "\tcp a, w",
+            "\tjr NC, .Lskip",
+            "\tld a, 1",
+            "\tadd a, 2",
+            "\tret",
+            ".Lskip:",
+            "\tadd a, 3",
+            "\tret"
+        );
+        String ovfStr = String.join("\n", AsmPatterns.eliminateUnsignedAddOverflowCompare(ovfCmp));
+        require(!ovfStr.contains("cp a, w") && !ovfStr.contains("ld w, a") && ovfStr.contains("jr NC, .Lskip"),
+            "eliminateUnsignedAddOverflowCompare must remove redundant wraparound cp + dead save:\n" + ovfStr);
+
+        String idxStoreIr = """
+            @g_buf = external global [32 x i8], align 1
+            define dso_local void @idx_stores(i8 noundef zeroext %v) {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %ni, %loop ]
+              %p = getelementptr inbounds nuw i8, ptr @g_buf, i32 %i
+              store i8 0, ptr %p, align 1
+              %ni = add nuw nsw i32 %i, 1
+              %done = icmp eq i32 %ni, 32
+              br i1 %done, label %exit, label %loop
+            exit:
+              ret void
+            }
+            """;
+        String isOut = translate(dir, "idx_store", idxStoreIr);
+        require(isOut.contains("ldb (xhl+bc), 0") || isOut.contains("ldb (xhl+wa), 0"),
+            "bounded single-use GEP immediate store must emit ldb (xhl+r16), 0 directly:\n" + isOut);
+
+        // 13) foldMemoryAluRmw: reg RHS, immediate RHS, inc/dec, and liveness/alias guards.
+        List<String> rmwIn = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_rmw:",
+            AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld a, (xhl+0)",
+            "\tadd a, e",
+            "\tld (xhl+0), a",
+            "\tld wa, (_g_w)",
+            "\tor wa, 0100h",
+            "\tld (_g_w), wa",
+            "\tld a, (xde+3)",
+            "\tinc 1, a",
+            "\tld (xde+3), a",
+            "\tld a, (_g_live)",
+            "\tadd a, 2",
+            "\tld (_g_live), a",
+            "\tld (_g_copy), a",
+            "\tld l, (xhl+0)",
+            "\tadd l, l",
+            "\tld (xhl+0), l",
+            "\tret"
+        );
+        String rmwOut = String.join("\n", AsmPatterns.foldMemoryAluRmw(rmwIn));
+        require(rmwOut.contains("\tadd (xhl+0), e") && rmwOut.contains("\torw (_g_w), 0100h")
+                && rmwOut.contains("\tincb 1, (xde+3)")
+                && rmwOut.contains("\tld a, (_g_live)\n\tadd a, 2\n\tld (_g_live), a")
+                && rmwOut.contains("\tld l, (xhl+0)"),
+            "foldMemoryAluRmw must fold dead-temp RMWs and keep live/aliasing ones:\n" + rmwOut);
+
+        // 14) removeCallerDeadRegisterSaves: drop callee save when dead at every direct call site.
+        var prevExt = AsmPatterns.EXTERNAL_SYMBOLS.get();
+        try {
+            AsmPatterns.EXTERNAL_SYMBOLS.set(new HashSet<>());
+            List<String> cdBase = new ArrayList<>(List.of(
+                AsmPatterns.BANK_ZERO_ABI,
+                "_caller:",
+                AsmPatterns.VOID_SCRATCH_ABI,
+                "\tpush xbc",
+                "\tld bc, 5",
+                "\tpushw 7",
+                "\tcall _leaf",
+                "\tinc 2, xsp",
+                "\tld bc, 9",
+                "\tld (_g_out), bc",
+                "\tpop xbc",
+                "\tret",
+                "_leaf:",
+                AsmPatterns.VOID_SCRATCH_ABI,
+                "\tpush bc",
+                "\tld bc, (xsp+6)",
+                "\tld (_g_out), bc",
+                "\tpop bc",
+                "\tret"));
+            String cdOut = String.join("\n", AsmPatterns.removeCallerDeadRegisterSaves(cdBase));
+            require(cdOut.contains("_leaf:\n; function-abi: return=void clobbers=xwa,xhl,bc\n\tld bc, (xsp+4)"),
+                "caller-dead callee save must be removed, incoming args rebased, ABI clobbers extended:\n" + cdOut);
+            var liveCaller = new ArrayList<>(cdBase);
+            liveCaller.set(liveCaller.indexOf("\tld bc, 9"), "\tinc 1, bc");
+            require(String.join("\n", AsmPatterns.removeCallerDeadRegisterSaves(liveCaller)).contains("\tpush bc"),
+                "callee save must stay when a caller reads the register after the call");
+            var tailRef = new ArrayList<>(cdBase);
+            tailRef.add("_tramp:");
+            tailRef.add("\tjp _leaf");
+            require(String.join("\n", AsmPatterns.removeCallerDeadRegisterSaves(tailRef)).contains("\tpush bc"),
+                "callee save must stay when the callee is referenced other than by direct call");
+            AsmPatterns.EXTERNAL_SYMBOLS.set(new HashSet<>(Set.of("_leaf")));
+            require(String.join("\n", AsmPatterns.removeCallerDeadRegisterSaves(cdBase)).contains("\tpush bc"),
+                "callee save must stay when an included file references the callee");
+            AsmPatterns.EXTERNAL_SYMBOLS.set(null);
+            require(String.join("\n", AsmPatterns.removeCallerDeadRegisterSaves(cdBase)).contains("\tpush bc"),
+                "pass must be disabled when included symbols are unknown");
+        } finally {
+            AsmPatterns.EXTERNAL_SYMBOLS.set(prevExt);
+        }
+
+        // 15) foldSelectOfConditionalOp: select c, x, (x | K) -> x | select c, 0, K.
+        String selOrIr = """
+            @g_o = external global i16, align 2
+            define dso_local void @sel_or(i16 noundef zeroext %x, i16 noundef zeroext %c) {
+              %z = icmp eq i16 %c, 0
+              %s = shl i16 %x, 8
+              %o = or i16 %s, 1536
+              %r = select i1 %z, i16 %s, i16 %o
+              store i16 %r, ptr @g_o, align 2
+              ret void
+            }
+            """;
+        String soOut = translate(dir, "sel_or", selOrIr);
+        require(soOut.contains("0600h") && !soOut.contains("or wa, 0600h"),
+            "select of x / (x|K) must become x | select(0, K):\n" + soOut);
     }
 
     public static void main(String[] args) throws Exception {

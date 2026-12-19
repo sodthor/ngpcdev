@@ -35,10 +35,13 @@ final class AsmOptimizerQAllocation {
     static List<String> run(List<String> lines) {
         return run(lines, false, false);
     }
-    /** Same allocation, but also homes whose uses include byte aliases (RA1/RW1 -> QA/QW, ...). Runs after the
-     *  late scratch-register promotions so it only takes homes that nothing cheaper (W, H, ...) could claim. */
+    /** Late Q-word and Q-byte-lane allocation for both leaf and non-leaf functions:
+     *  Phase 1 promotes hot private stack spill slots (xsp+N) into free Q words / Q byte lanes
+     *  (packing pairs of 1-byte slots into high/low Q bytes, and mapping 2-byte/mixed slots to Q word + bytes).
+     *  Phase 2 reassigns remaining banked homes (rwa1..rhl2 and byte aliases) to any still-free Q hosts.
+     *  Runs after scratch-register promotions (W/H) so it never steals a home a cheaper scratch reg could take. */
     static List<String> runLanes(List<String> lines) {
-        return run(lines, false, true);
+        return runEnhancedQLanes(lines);
     }
     static List<String> allocateOrdinary(List<String> lines) {
         return run(lines, true, false);
@@ -316,5 +319,653 @@ final class AsmOptimizerQAllocation {
             work.add(new State(state.at() + 1, defined));
         }
         return true;
+    }
+
+    // ------------------------------------------------------------------ enhanced late Q-lane allocator
+
+    private enum HostKind { CALLER_FREE, ALREADY_X, GROW_PUSH }
+
+    private record QHost(String pair, String word, String hi, String lo, HostKind kind, int saveIndex) {}
+
+    private record SlotAccess(int codeIdx, int normOff, int bits, boolean memIsLeft, boolean pureWrite) {}
+
+    private static final class StackSlot {
+        final int offset;
+        final int size; // 1 or 2
+        final List<SlotAccess> accesses = new ArrayList<>();
+        int weightedScore;
+        StackSlot(int offset, int size) { this.offset = offset; this.size = size; }
+    }
+
+    private static boolean isShortReg(String reg, int bits) {
+        if (bits == 8) return reg.length() == 1 && "wabcdehl".indexOf(reg.charAt(0)) >= 0;
+        if (bits == 16) return reg.equals("wa") || reg.equals("bc") || reg.equals("de")
+                || reg.equals("hl") || reg.equals("ix") || reg.equals("iy") || reg.equals("iz");
+        return false;
+    }
+
+    private static String qHighByte(String pair) {
+        return pair.startsWith("i") ? "q" + pair + "h" : "q" + pair.charAt(0);
+    }
+
+    private static String qLowByte(String pair) {
+        return pair.startsWith("i") ? "q" + pair + "l" : "q" + pair.charAt(1);
+    }
+
+    private static String rawRightOperand(String raw) {
+        String c = AsmPatterns.stripComment(raw);
+        int comma = c.indexOf(',');
+        return comma < 0 ? "" : c.substring(comma + 1).strip();
+    }
+
+    private static boolean immFits(long val, int bits) {
+        return bits == 8 ? val >= -128 && val <= 255 : val >= -32768 && val <= 65535;
+    }
+
+    /** Rewrite one instruction accessing a private stack slot to use a Q word/byte register, or null if illegal. */
+    private static String rewriteSlotAccess(AsmPatterns.Instruction n, String rawLine, String targetReg,
+                                            int bits, boolean memIsLeft) {
+        String op = n.op();
+        if (op.equals("ld")) {
+            if (!memIsLeft) return isShortReg(n.left(), bits) ? "ld " + n.left() + ", " + targetReg : null;
+            return isShortReg(n.right(), bits) ? "ld " + targetReg + ", " + n.right() : null;
+        }
+        if ((op.equals("ldb") && bits == 8 || op.equals("ldw") && bits == 16) && memIsLeft) {
+            var imm = AsmOptimizer.parseAsmImmediate(n.right());
+            return imm.isPresent() && immFits(imm.getAsLong(), bits)
+                ? "ld " + targetReg + ", " + rawRightOperand(rawLine) : null;
+        }
+        if (op.matches("add|sub|adc|sbc|and|or|xor|cp") && !memIsLeft) {
+            return isShortReg(n.left(), bits) ? op + " " + n.left() + ", " + targetReg : null;
+        }
+        if (memIsLeft && ((bits == 8 && op.matches("cpb|addb|subb|andb|orb|xorb"))
+                || (bits == 16 && op.matches("cpw|addw|subw|andw|orw|xorw")))) {
+            var imm = AsmOptimizer.parseAsmImmediate(n.right());
+            if (imm.isEmpty() || !immFits(imm.getAsLong(), bits)) return null;
+            return op.substring(0, op.length() - 1) + " " + targetReg + ", " + rawRightOperand(rawLine);
+        }
+        // Only 8-bit incb/decb preserve exact flag semantics when turned into inc/dec r8.
+        // 16-bit incw/decw (mem) sets flags, whereas 16-bit inc/dec r16 leaves flags unchanged.
+        if (!memIsLeft && bits == 8 && (op.equals("incb") || op.equals("decb")) && n.left().matches("[1-8]")) {
+            return (op.equals("incb") ? "inc " : "dec ") + n.left() + ", " + targetReg;
+        }
+        if (!memIsLeft && bits == 8 && op.matches("bit|set|res")) {
+            var bit = AsmOptimizer.parseAsmImmediate(n.left());
+            return bit.isPresent() && bit.getAsLong() >= 0 && bit.getAsLong() <= 7
+                ? op + " " + n.left() + ", " + targetReg : null;
+        }
+        if (memIsLeft && bits == 16 && op.equals("pushw")) {
+            return "push " + targetReg;
+        }
+        return null;
+    }
+
+    /** Enhanced legalUse for banked homes moving to Q word/byte lanes (includes cp/alu home, imm and bit/set/res). */
+    private static boolean legalEnhancedBankUse(AsmPatterns.Instruction n, String home, String bank) {
+        int bits = home.equals(bank) ? 16 : 8;
+        String op = n.op();
+        if (op.equals("ld")) {
+            if (n.left().equals(home)) {
+                if (isShortReg(n.right(), bits)) return true;
+                var imm = AsmOptimizer.parseAsmImmediate(n.right());
+                return imm.isPresent() && immFits(imm.getAsLong(), bits);
+            }
+            return n.right().equals(home) && isShortReg(n.left(), bits);
+        }
+        if (op.matches("add|sub|adc|sbc|and|or|xor|cp")) {
+            if (n.right().equals(home) && isShortReg(n.left(), bits)) return true;
+            if (n.left().equals(home)) {
+                var imm = AsmOptimizer.parseAsmImmediate(n.right());
+                return imm.isPresent() && immFits(imm.getAsLong(), bits);
+            }
+            return false;
+        }
+        if (op.matches("inc|dec")) return n.right().equals(home) && n.left().matches("[1-8]");
+        if (bits == 8 && op.matches("bit|set|res")) {
+            var bit = AsmOptimizer.parseAsmImmediate(n.left());
+            return n.right().equals(home) && bit.isPresent() && bit.getAsLong() >= 0 && bit.getAsLong() <= 7;
+        }
+        return false;
+    }
+
+    /** Per-byte CFG proof that every byte of a private stack slot is written before any read. */
+    private static boolean slotDefinedBeforeReads(List<AsmPatterns.Instruction> codeInsts, int first, int end,
+                                                  Map<String, Integer> labels, StackSlot slot) {
+        Map<Integer, SlotAccess> byIdx = new HashMap<>();
+        for (SlotAccess a : slot.accesses) byIdx.put(a.codeIdx(), a);
+        record State(int at, int mask) {}
+        var seen = new HashSet<State>();
+        var work = new ArrayDeque<State>();
+        work.add(new State(first, 0));
+        while (!work.isEmpty()) {
+            var st = work.removeFirst();
+            if (st.at() == end || !seen.add(st)) continue;
+            if (st.at() < first || st.at() > end || seen.size() > 40000) return false;
+            int mask = st.mask();
+            SlotAccess acc = byIdx.get(st.at());
+            if (acc != null) {
+                int bitsMask = acc.bits() == 16 ? 3 : (acc.normOff() == slot.offset ? 1 : 2);
+                if (acc.pureWrite()) mask |= bitsMask;
+                else if ((mask & bitsMask) != bitsMask) return false;
+            }
+            var n = codeInsts.get(st.at());
+            if (n.op().matches("jr|jrl|jp")) {
+                Integer target = labels.get(n.right().isEmpty() ? n.left() : n.right());
+                if (target == null) return false;
+                work.add(new State(target, mask));
+                if (n.right().isEmpty()) continue;
+            }
+            work.add(new State(st.at() + 1, mask));
+        }
+        return true;
+    }
+
+    /** Per-lane CFG proof that every byte lane of a banked word home is written before any read. */
+    private static boolean bankDefinedBeforeReads(List<String> code, List<AsmPatterns.Instruction> codeInsts,
+                                                  int first, int end, Map<String, Integer> labels,
+                                                  Set<String> srcLanes, Set<String> names) {
+        record State(int at, Set<String> def) {}
+        var seen = new HashSet<State>();
+        var work = new ArrayDeque<State>();
+        work.add(new State(first, Set.of()));
+        while (!work.isEmpty()) {
+            var st = work.removeFirst();
+            if (st.at() == end || !seen.add(st)) continue;
+            if (st.at() < first || st.at() > end || seen.size() > 40000) return false;
+            var n = codeInsts.get(st.at());
+            var def = new HashSet<>(st.def());
+            String line = code.get(st.at());
+            Set<String> read = new HashSet<>(touched(line));
+            read.retainAll(srcLanes);
+            if (!read.isEmpty()) {
+                if (n.op().equals("ld") && names.contains(n.left())) {
+                    read = new HashSet<>(touched(n.right()));
+                    read.retainAll(srcLanes);
+                    if (!def.containsAll(read)) return false;
+                    def.addAll(lanes(n.left()));
+                } else if (!def.containsAll(read)) {
+                    return false;
+                }
+            }
+            if (n.op().matches("jr|jrl|jp")) {
+                Integer target = labels.get(n.right().isEmpty() ? n.left() : n.right());
+                if (target == null) return false;
+                work.add(new State(target, Set.copyOf(def)));
+                if (n.right().isEmpty()) continue;
+            }
+            work.add(new State(st.at() + 1, Set.copyOf(def)));
+        }
+        return true;
+    }
+
+    private static List<String> runEnhancedQLanes(List<String> lines) {
+        var out = new ArrayList<>(lines);
+        if (!lines.contains(AsmPatterns.BANK_ZERO_ABI)) return out;
+        Map<String, Integer> totalTokenLines = null;
+        Set<String> tokenScratch = new HashSet<>();
+
+        for (int start = out.size() - 1; start >= 0; start--) {
+            if (!AsmPatterns.isGlobalLabelRaw(out.get(start))) continue;
+            int end = start + 1;
+            while (end < out.size() && !AsmPatterns.isGlobalLabelRaw(out.get(end))
+                    && !out.get(end).startsWith(AsmOptimizer.PROTECTED_END)
+                    && !core(out.get(end)).equals("end")) end++;
+
+            String abiLine = "";
+            List<Integer> positions = new ArrayList<>();
+            List<String> code = new ArrayList<>();
+            List<AsmPatterns.Instruction> codeInsts = new ArrayList<>();
+            for (int i = start + 1; i < end; i++) {
+                String raw = out.get(i);
+                String trim = raw.trim();
+                if (trim.startsWith("; function-abi:")) abiLine = trim;
+                String c = core(raw);
+                if (!c.isEmpty()) {
+                    positions.add(i);
+                    code.add(c);
+                    codeInsts.add(AsmPatterns.parseCore(c));
+                }
+            }
+            int saves = 0;
+            while (saves < code.size() && PATTERN_PUSH_WORD.matcher(code.get(saves)).matches()) saves++;
+            int last = code.size() - 1, restore = last - saves;
+            if (last < 0 || restore <= saves || !code.get(last).equals("ret")) continue;
+            boolean safe = true;
+            for (int i = 0; i < saves; i++)
+                safe &= code.get(last - 1 - i).equals("pop " + code.get(i).substring(5));
+            if (!safe) continue;
+
+            int frame = 0, body = saves, bodyEnd = restore;
+            var alloc = codeInsts.get(body);
+            if (alloc.op().equals("add") && alloc.left().equals("xsp") && alloc.right().matches("-\\d+")) {
+                frame = Integer.parseInt(alloc.right().substring(1)); body++;
+            } else if (alloc.op().equals("dec") && alloc.right().equals("xsp") && alloc.left().matches("[1-8]")) {
+                frame = Integer.parseInt(alloc.left()); body++;
+            }
+            if (frame > 0) {
+                bodyEnd--;
+                if (bodyEnd <= body) continue;
+                String release = code.get(bodyEnd);
+                safe &= release.equals("add xsp, " + frame)
+                        || (frame <= 8 && release.equals("inc " + frame + ", xsp"));
+            }
+            if (!safe) continue;
+
+            Map<String, Integer> labelIdx = new HashMap<>();
+            for (int i = body; i < bodyEnd; i++) {
+                if (code.get(i).endsWith(":")) {
+                    String lbl = code.get(i).substring(0, code.get(i).length() - 1);
+                    if (labelIdx.put(lbl, i) != null) { safe = false; break; }
+                }
+            }
+            if (!safe) continue;
+            String fnName = core(out.get(start)).replaceFirst(":$", "");
+            if (!labelIdx.isEmpty()) {
+                if (totalTokenLines == null) totalTokenLines = AsmPatterns.countIdentLines(out, true);
+                Map<String, Integer> localTokenLines = new HashMap<>();
+                for (String s : code) AsmPatterns.addIdentTokensOnLine(s, true, localTokenLines, 1, tokenScratch);
+                for (String label : labelIdx.keySet()) {
+                    if (label.startsWith(".")) {
+                        // Dot-prefixed labels are scoped to the enclosing global label by Tlcs900Assembler;
+                        // only a qualified `fnName.label` reference could reach them from outside.
+                        if (totalTokenLines.containsKey(fnName + label)) { safe = false; break; }
+                        continue;
+                    }
+                    if (AsmPatterns.isAllIdentChars(label)) {
+                        if (localTokenLines.getOrDefault(label, 0) != totalTokenLines.getOrDefault(label, 0)) {
+                            safe = false; break;
+                        }
+                    } else {
+                        Pattern ref = token(label);
+                        long local = code.stream().filter(s -> ref.matcher(s).find()).count();
+                        long total = out.stream().filter(s -> ref.matcher(core(s)).find()).count();
+                        if (local != total) { safe = false; break; }
+                    }
+                }
+            }
+            if (!safe) continue;
+
+            int savedBytes = 0;
+            Set<String> savedLanes = new HashSet<>();
+            for (int i = 0; i < saves; i++) {
+                Set<String> sv = lanes(code.get(i).substring(5));
+                if (sv.isEmpty() || !Collections.disjoint(savedLanes, sv)) { safe = false; break; }
+                savedLanes.addAll(sv);
+                savedBytes += sv.size();
+            }
+            if (!safe) continue;
+
+            Map<Integer, Integer> depths = AsmPatterns.saveRemovalStackDepths(codeInsts, body, bodyEnd);
+            if (depths == null || depths.size() != bodyEnd - body) continue;
+
+            Set<String> callees = new LinkedHashSet<>();
+            Set<String> bodyTouched = new HashSet<>();
+            boolean hasBadXsp = false;
+            List<int[]> backEdges = new ArrayList<>();
+
+            for (int i = body; i < bodyEnd && safe; i++) {
+                String s = code.get(i);
+                var n = codeInsts.get(i);
+                if (s.endsWith(":")) continue;
+                if (n.op().matches("jr|jrl|jp")) {
+                    String tgt = n.right().isEmpty() ? n.left() : n.right();
+                    Integer tIdx = labelIdx.get(tgt);
+                    if (tIdx == null) { safe = false; break; }
+                    if (tIdx <= i) backEdges.add(new int[]{tIdx, i});
+                    continue;
+                }
+                if (n.op().equals("call") || n.op().equals("calr")) {
+                    if (!AsmPatterns.isGlobalName(n.left())) { safe = false; break; }
+                    callees.add(n.left());
+                    continue;
+                }
+                if (n.op().matches("ret|reti|retd")) { safe = false; break; }
+                if (s.matches("(?:ldirw?|lddrw?) \\(xde[+-]\\),\\s*\\(xhl[+-]\\)")) {
+                    bodyTouched.addAll(lanes("bc"));
+                    bodyTouched.addAll(lanes("xde"));
+                    bodyTouched.addAll(lanes("xhl"));
+                    continue;
+                }
+                var eff = AsmPatterns.memoryImmediateEffect(n);
+                boolean knownOp = AsmPatterns.dataflowInstruction(eff, s)
+                    || isExtraSafeDataflow(n, s);
+                if (!knownOp) { safe = false; break; }
+                bodyTouched.addAll(touched(s));
+                if (s.contains("xsp") && AsmPatterns.saveStackAdjustment(n) == 0) {
+                    if (n.op().equals("lda")) {
+                        // Allowed only if escapedFrameBytes later proves it stays below `frame`.
+                        continue;
+                    }
+                    String without = PATTERN_XSP_SLOT.matcher(s).replaceAll("");
+                    if (without.contains("xsp")) { hasBadXsp = true; safe = false; break; }
+                    Matcher refs = PATTERN_XSP_SLOT.matcher(s);
+                    int count = 0;
+                    while (refs.find()) {
+                        count++;
+                        int norm = Integer.parseInt(refs.group(1)) - depths.get(i);
+                        int w = AsmPatterns.stackAccessWidth(n);
+                        if (w == 0 || (norm < frame && norm + w > frame)
+                                || (norm >= frame && norm < frame + savedBytes + 4)) {
+                            hasBadXsp = true; safe = false; break;
+                        }
+                    }
+                    if (count > 1) { hasBadXsp = true; safe = false; break; }
+                }
+            }
+            if (!safe || hasBadXsp) continue;
+
+            // Discover all free Q-word hosts in cost order: CALLER_FREE (leaf only), ALREADY_X, GROW_PUSH.
+            boolean isLeaf = callees.isEmpty();
+            boolean hasScratchAbi = abiLine.contains("clobbers=xwa,xhl");
+            boolean returnsI32 = abiLine.contains("return=i32");
+            List<QHost> hosts = new ArrayList<>();
+            for (HostKind wantKind : List.of(HostKind.CALLER_FREE, HostKind.ALREADY_X, HostKind.GROW_PUSH)) {
+                for (String pair : PAIRS) {
+                    String q = "q" + pair;
+                    Set<String> upper = lanes(q);
+                    if (!Collections.disjoint(bodyTouched, upper)) continue;
+                    if (wantKind == HostKind.CALLER_FREE) {
+                        if (!isLeaf || !hasScratchAbi) continue;
+                        if (!(pair.equals("wa") || (pair.equals("hl") && !returnsI32))) continue;
+                        if (!Collections.disjoint(savedLanes, upper)) continue;
+                        hosts.add(new QHost(pair, q, qHighByte(pair), qLowByte(pair), HostKind.CALLER_FREE, -1));
+                    } else if (wantKind == HostKind.ALREADY_X) {
+                        int idx = code.subList(0, saves).indexOf("push x" + pair);
+                        if (idx < 0) continue;
+                        if (!allCalleesPreserve(out, callees, upper)) continue;
+                        hosts.add(new QHost(pair, q, qHighByte(pair), qLowByte(pair), HostKind.ALREADY_X, idx));
+                    } else {
+                        int idx = code.subList(0, saves).indexOf("push " + pair);
+                        if (idx < 0 || !Collections.disjoint(savedLanes, upper)) continue;
+                        if (!allCalleesPreserve(out, callees, upper)) continue;
+                        hosts.add(new QHost(pair, q, qHighByte(pair), qLowByte(pair), HostKind.GROW_PUSH, idx));
+                    }
+                }
+            }
+            if (hosts.isEmpty()) continue;
+
+            // Track planned transformations before mutating `out`
+            Map<Integer, String> lineRewrites = new HashMap<>(); // codeIdx -> new core instruction
+            Set<Integer> grownSaves = new HashSet<>();           // saveIndex (push pair -> push xpair)
+            Set<Integer> removedBankSaves = new HashSet<>();     // saveIndex (push rwa1 -> deleted)
+            List<QHost> remainingHosts = new ArrayList<>(hosts);
+
+            // ---- Phase 1: Promote hot private stack spill slots (xsp+N) to free Q words / Q byte lanes ----
+            int escaped = frame > 0
+                ? AsmPatterns.escapedFrameBytes(out, start, codeInsts, positions, saves, bodyEnd, frame, depths)
+                : -1;
+            if (frame > 0 && escaped >= 0 && escaped < frame) {
+                // Collect every frame access [norm, norm+w) inside [0, frame)
+                boolean[] byteForbidden = new boolean[frame];
+                boolean[] wordAt = new boolean[frame];
+                List<SlotAccess> allFrameAccesses = new ArrayList<>();
+                for (int i = body; i < bodyEnd; i++) {
+                    String s = code.get(i);
+                    var n = codeInsts.get(i);
+                    if (!s.contains("(xsp+") || n.op().equals("lda")) continue;
+                    Matcher m = PATTERN_XSP_SLOT.matcher(s);
+                    if (!m.find()) continue;
+                    int rawOff = Integer.parseInt(m.group(1));
+                    int norm = rawOff - depths.get(i);
+                    if (norm < 0 || norm >= frame) continue;
+                    int w = AsmPatterns.stackAccessWidth(n);
+                    if (w <= 0 || norm + w > frame) {
+                        for (int b = Math.max(0, norm); b < Math.min(frame, norm + Math.max(1, w)); b++)
+                            byteForbidden[b] = true;
+                        continue;
+                    }
+                    if (w > 2) {
+                        for (int b = norm; b < norm + w; b++) byteForbidden[b] = true;
+                        continue;
+                    }
+                    if (w == 2) wordAt[norm] = true;
+                    boolean memIsLeft = AsmPatterns.stackMemory(n.left());
+                    boolean pureWrite = memIsLeft && (n.op().equals("ld") || n.op().equals("ldb") || n.op().equals("ldw"));
+                    allFrameAccesses.add(new SlotAccess(i, norm, w * 8, memIsLeft, pureWrite));
+                }
+                // Detect overlapping misaligned word accesses (e.g. word at k and word at k+1)
+                for (int k = 0; k + 1 < frame; k++) {
+                    if (wordAt[k] && wordAt[k + 1]) {
+                        byteForbidden[k] = true;
+                        byteForbidden[k + 1] = true;
+                        if (k + 2 < frame) byteForbidden[k + 2] = true;
+                    }
+                }
+                // Partition [escaped, frame) into disjoint 1-byte and 2-byte candidate slots
+                List<StackSlot> byteSlots = new ArrayList<>();
+                List<StackSlot> wordSlots = new ArrayList<>();
+                for (int off = escaped; off < frame; ) {
+                    if (byteForbidden[off]) { off++; continue; }
+                    if (wordAt[off]) {
+                        if (off + 1 < frame && !byteForbidden[off + 1]) {
+                            StackSlot sl = new StackSlot(off, 2);
+                            for (SlotAccess a : allFrameAccesses)
+                                if (a.normOff() >= off && a.normOff() < off + 2) sl.accesses.add(a);
+                            if (eligibleStackSlot(sl, codeInsts, positions, out, body, bodyEnd, labelIdx, backEdges))
+                                wordSlots.add(sl);
+                        }
+                        off += 2;
+                    } else {
+                        StackSlot sl = new StackSlot(off, 1);
+                        for (SlotAccess a : allFrameAccesses)
+                            if (a.normOff() == off) sl.accesses.add(a);
+                        if (!sl.accesses.isEmpty()
+                                && eligibleStackSlot(sl, codeInsts, positions, out, body, bodyEnd, labelIdx, backEdges))
+                            byteSlots.add(sl);
+                        off++;
+                    }
+                }
+                byteSlots.sort((a, b) -> Integer.compare(b.weightedScore, a.weightedScore));
+                wordSlots.sort((a, b) -> Integer.compare(b.weightedScore, a.weightedScore));
+
+                // Greedily assign free Q hosts to the highest-scoring word slot OR pair of byte slots
+                int bIdx = 0, wIdx = 0;
+                List<QHost> unusedAfterSlots = new ArrayList<>();
+                for (QHost host : remainingHosts) {
+                    int bytePairScore = 0, bytePairRefs = 0;
+                    if (bIdx < byteSlots.size()) {
+                        bytePairScore += byteSlots.get(bIdx).weightedScore;
+                        bytePairRefs += byteSlots.get(bIdx).accesses.size();
+                        if (bIdx + 1 < byteSlots.size()) {
+                            bytePairScore += byteSlots.get(bIdx + 1).weightedScore;
+                            bytePairRefs += byteSlots.get(bIdx + 1).accesses.size();
+                        }
+                    }
+                    int wordScore = wIdx < wordSlots.size() ? wordSlots.get(wIdx).weightedScore : 0;
+                    int wordRefs = wIdx < wordSlots.size() ? wordSlots.get(wIdx).accesses.size() : 0;
+                    if (bytePairScore == 0 && wordScore == 0) { unusedAfterSlots.add(host); continue; }
+
+                    boolean pickBytes = bytePairScore >= wordScore;
+                    int bestScore = pickBytes ? bytePairScore : wordScore;
+                    int bestRefs = pickBytes ? bytePairRefs : wordRefs;
+                    boolean profitable = host.kind() != HostKind.GROW_PUSH
+                        ? bestRefs >= 1
+                        : (bestRefs >= 2 || bestScore >= 4);
+                    if (!profitable) { unusedAfterSlots.add(host); continue; }
+
+                    if (pickBytes) {
+                        assignByteSlot(byteSlots.get(bIdx++), host.lo(), codeInsts, positions, out, lineRewrites);
+                        if (bIdx < byteSlots.size())
+                            assignByteSlot(byteSlots.get(bIdx++), host.hi(), codeInsts, positions, out, lineRewrites);
+                    } else {
+                        assignWordSlot(wordSlots.get(wIdx++), host, codeInsts, positions, out, lineRewrites);
+                    }
+                    if (host.kind() == HostKind.GROW_PUSH) grownSaves.add(host.saveIndex());
+                }
+                remainingHosts = unusedAfterSlots;
+            }
+
+            // ---- Phase 2: Reassign remaining banked homes (rwa1..rhl2 + byte aliases) to remaining free Q hosts ----
+            Map<String, String> bankRenames = new LinkedHashMap<>();
+            if (!remainingHosts.isEmpty()) {
+                for (int bankSave = 0; bankSave < saves && !remainingHosts.isEmpty(); bankSave++) {
+                    String bank = code.get(bankSave).substring(5);
+                    if (!bank.matches("r(?:wa|bc|de|hl)[12]")) continue;
+                    String bankPair = bank.substring(1, 3), bankNumber = bank.substring(3);
+                    String highAlias = "r" + bankPair.charAt(0) + bankNumber;
+                    String lowAlias = "r" + bankPair.charAt(1) + bankNumber;
+                    Set<String> srcLanes = lanes(bank);
+                    Set<String> names = Set.of(bank, highAlias, lowAlias);
+                    boolean eligible = true, byteUse = false;
+                    int uses = 0;
+                    for (int i = body; i < bodyEnd; i++) {
+                        String s = lineRewrites.getOrDefault(i, code.get(i));
+                        if (Collections.disjoint(touched(s), srcLanes)) continue;
+                        var n = AsmPatterns.parseCore(s);
+                        String home = homeOperand(n, srcLanes, bank, highAlias, lowAlias);
+                        if (home == null || !legalEnhancedBankUse(n, home, bank)) { eligible = false; break; }
+                        byteUse |= !home.equals(bank);
+                        uses++;
+                    }
+                    if (!eligible || uses == 0) continue;
+                    if (!bankDefinedBeforeReads(code, codeInsts, body, bodyEnd, labelIdx, srcLanes, names)) continue;
+
+                    QHost host = remainingHosts.remove(0);
+                    bankRenames.put(bank, host.word());
+                    if (byteUse) {
+                        bankRenames.put(highAlias, host.hi());
+                        bankRenames.put(lowAlias, host.lo());
+                    }
+                    if (host.kind() == HostKind.GROW_PUSH) grownSaves.add(host.saveIndex());
+                    removedBankSaves.add(bankSave);
+                }
+            }
+
+            if (lineRewrites.isEmpty() && bankRenames.isEmpty()) continue;
+
+            // Verify incoming stack argument offsets remain in range if savedBytes changes
+            int savedDelta = 2 * grownSaves.size() - 2 * removedBankSaves.size();
+            if (savedDelta != 0) {
+                boolean offsetsOk = true;
+                for (int i = body; i < bodyEnd && offsetsOk; i++) {
+                    if (lineRewrites.containsKey(i)) continue;
+                    String s = code.get(i);
+                    if (!s.contains("(xsp+")) continue;
+                    Matcher m = PATTERN_XSP_SLOT.matcher(s);
+                    while (m.find()) {
+                        int rawOff = Integer.parseInt(m.group(1));
+                        int norm = rawOff - depths.get(i);
+                        if (norm >= frame + savedBytes + 4) {
+                            int shifted = rawOff + savedDelta;
+                            if (shifted < 0 || shifted > 32767) { offsetsOk = false; break; }
+                        }
+                    }
+                }
+                if (!offsetsOk) continue;
+            }
+
+            // Commit prologue / epilogue save changes
+            for (int lowSave : grownSaves) {
+                String pair = code.get(lowSave).substring(5);
+                out.set(positions.get(lowSave), AsmPatterns.emit(out.get(positions.get(lowSave)), "push x" + pair));
+                out.set(positions.get(last - 1 - lowSave), AsmPatterns.emit(out.get(positions.get(last - 1 - lowSave)), "pop x" + pair));
+            }
+            // Commit stack-slot rewrites, incoming-arg offset shifts, and banked-home renames in body
+            for (int i = body; i < bodyEnd; i++) {
+                int at = positions.get(i);
+                String raw = out.get(at);
+                if (lineRewrites.containsKey(i)) {
+                    raw = AsmPatterns.emit(raw, lineRewrites.get(i));
+                } else if (savedDelta != 0 && code.get(i).contains("(xsp+")) {
+                    int comment = raw.indexOf(';');
+                    String insn = comment < 0 ? raw : raw.substring(0, comment);
+                    Matcher m = PATTERN_XSP_SLOT.matcher(insn);
+                    StringBuffer sb = new StringBuffer();
+                    boolean changed = false;
+                    while (m.find()) {
+                        int rawOff = Integer.parseInt(m.group(1));
+                        int norm = rawOff - depths.get(i);
+                        if (norm >= frame + savedBytes + 4) {
+                            m.appendReplacement(sb, "(xsp+" + (rawOff + savedDelta) + ")");
+                            changed = true;
+                        } else {
+                            m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0)));
+                        }
+                    }
+                    if (changed) {
+                        m.appendTail(sb);
+                        raw = sb.toString() + (comment < 0 ? "" : raw.substring(comment));
+                    }
+                }
+                if (!bankRenames.isEmpty()) {
+                    int comment = raw.indexOf(';');
+                    String insn = comment < 0 ? raw : raw.substring(0, comment);
+                    for (var e : bankRenames.entrySet())
+                        insn = token(e.getKey()).matcher(insn).replaceAll(e.getValue());
+                    raw = insn + (comment < 0 ? "" : raw.substring(comment));
+                }
+                out.set(at, raw);
+            }
+            // Remove eliminated banked saves from prologue/epilogue in descending line order
+            if (!removedBankSaves.isEmpty()) {
+                Set<Integer> removeLines = new HashSet<>();
+                for (int bs : removedBankSaves) {
+                    removeLines.add(positions.get(bs));
+                    removeLines.add(positions.get(last - 1 - bs));
+                }
+                for (int i = end - 1; i > start; i--)
+                    if (removeLines.contains(i)) AsmPatterns.removeInstruction(out, i);
+            }
+            totalTokenLines = null;
+        }
+        return out;
+    }
+
+    static boolean isExtraSafeDataflow(AsmPatterns.Instruction n, String core) {
+        if (!n.op().matches("neg|cpl|rl|rr|rlc|rrc|incb|decb|incw|decw|set|res|chg")) return false;
+        if (core.matches(".*\\b(?:sr|rfp|f|sp|qsp)\\b.*")) return false;
+        if (core.indexOf('(') >= 0 && core.matches(".*\\([^)]*(?:[+-]{2}|[+-]\\s*\\)|[+-]:|:[+-]|\\(\\s*[+-]).*")) return false;
+        return true;
+    }
+
+    private static boolean allCalleesPreserve(List<String> lines, Set<String> callees, Set<String> upper) {
+        for (String callee : callees) {
+            if (!AsmPatterns.calleePreservesBytes(lines, callee, upper, new HashSet<>())) return false;
+        }
+        return true;
+    }
+
+    private static boolean eligibleStackSlot(StackSlot sl, List<AsmPatterns.Instruction> codeInsts,
+                                             List<Integer> positions, List<String> out,
+                                             int body, int bodyEnd, Map<String, Integer> labelIdx,
+                                             List<int[]> backEdges) {
+        if (sl.accesses.isEmpty()) return false;
+        boolean hasWrite = false;
+        for (SlotAccess a : sl.accesses) {
+            hasWrite |= a.pureWrite();
+            String dummyTarget = a.bits() == 16 ? "qbc" : "qc";
+            if (rewriteSlotAccess(codeInsts.get(a.codeIdx()), out.get(positions.get(a.codeIdx())),
+                    dummyTarget, a.bits(), a.memIsLeft()) == null) return false;
+        }
+        if (!hasWrite) return false;
+        if (!slotDefinedBeforeReads(codeInsts, body, bodyEnd, labelIdx, sl)) return false;
+        int score = 0;
+        for (SlotAccess a : sl.accesses) {
+            int w = 1;
+            for (int[] be : backEdges) if (a.codeIdx() >= be[0] && a.codeIdx() <= be[1]) { w = 4; break; }
+            score += w;
+        }
+        sl.weightedScore = score;
+        return true;
+    }
+
+    private static void assignByteSlot(StackSlot sl, String qByte, List<AsmPatterns.Instruction> codeInsts,
+                                       List<Integer> positions, List<String> out, Map<Integer, String> rewrites) {
+        for (SlotAccess a : sl.accesses) {
+            String rw = rewriteSlotAccess(codeInsts.get(a.codeIdx()), out.get(positions.get(a.codeIdx())),
+                qByte, 8, a.memIsLeft());
+            rewrites.put(a.codeIdx(), rw);
+        }
+    }
+
+    private static void assignWordSlot(StackSlot sl, QHost host, List<AsmPatterns.Instruction> codeInsts,
+                                       List<Integer> positions, List<String> out, Map<Integer, String> rewrites) {
+        for (SlotAccess a : sl.accesses) {
+            String target = a.bits() == 16 ? host.word()
+                : (a.normOff() == sl.offset ? host.lo() : host.hi());
+            String rw = rewriteSlotAccess(codeInsts.get(a.codeIdx()), out.get(positions.get(a.codeIdx())),
+                target, a.bits(), a.memIsLeft());
+            rewrites.put(a.codeIdx(), rw);
+        }
     }
 }

@@ -294,18 +294,35 @@ public class AsmOptimizer {
             new Pass("strengthReduceContiguousFillLoops", AsmPatterns::strengthReduceContiguousFillLoops, true),
             new Pass("eliminateUnsignedAddOverflowCompare", AsmPatterns::eliminateUnsignedAddOverflowCompare, true),
             new Pass("eliminateDeadRegisterCopies[final]", AsmPatterns::eliminateDeadRegisterCopies, true),
+            new Pass("narrowDeadUpperImmediateLoads", AsmPatterns::narrowDeadUpperImmediateLoads, true),
+            new Pass("eliminateReturnSlotSpill", AsmPatterns::eliminateReturnSlotSpill, true),
+            new Pass("forwardAvailableStackStores[late]", AsmPatterns::forwardAvailableStackStores, true),
+            new Pass("foldDeadLoadRegisterCopy[pre-q]", AsmPatterns::foldDeadLoadRegisterCopy, true),
+            new Pass("eliminateDeadPrivateStackStores[late]", AsmPatterns::eliminateDeadPrivateStackStores, true),
             // Banked byte homes that no scratch register could take move to Q byte lanes of an already saved register.
             new Pass("allocateFreeQLanes", AsmOptimizerQAllocation::runLanes, true),
+            new Pass("promoteCc900StackSlots", AsmOptimizerCc900StackAlloc::run, true, true),
             new Pass("foldLoadIntoImmediateCompare[q-lanes]", AsmPatterns::foldLoadIntoImmediateCompare, true),
+            new Pass("forwardOrdinaryBankCopySources[late]", AsmPatterns::forwardOrdinaryBankCopySources, true, true),
+            new Pass("eliminateAvailableRegisterCopies[late]", AsmPatterns::eliminateAvailableRegisterCopies, true, true),
+            new Pass("foldDirectAndSwappedCompares[late]", AsmPatterns::foldDirectAndSwappedCompares, true),
+            new Pass("foldInPlaceCounterIncrements[late]", AsmPatterns::foldInPlaceCounterIncrements, true),
+            new Pass("foldSingleUseSymbolOffsets[final]", AsmPatterns::foldSingleUseSymbolOffsets, true),
+            new Pass("foldDeadRegisterCopyIntoUses", AsmPatterns::foldDeadRegisterCopyIntoUses, true),
+            new Pass("eliminateDeadRegisterCopies[post-q]", AsmPatterns::eliminateDeadRegisterCopies, true),
+            new Pass("eliminateKnownZeroExtensions[pre-sw]", AsmPatterns::eliminateKnownZeroExtensions, true),
             new Pass("removeUnusedRegisterSaves[late]", AsmPatterns::removeUnusedRegisterSaves, true),
             new Pass("compactPrivateLeafFrames[final]", AsmPatterns::compactPrivateLeafFrames, true),
             new Pass("shrinkWrapEarlyExits", AsmOptimizer::shrinkWrapEarlyExits, true),
             new Pass("shrinkWrapDisjointPaths", AsmOptimizer::shrinkWrapDisjointPaths, true),
+            new Pass("foldJumpToBareRet", AsmPatterns::foldJumpToBareRet, true, true),
             new Pass("foldMemoryAluRmw", AsmPatterns::foldMemoryAluRmw, true),
             new Pass("selectTier2Instructions", AsmPatterns::selectTier2Instructions, true),
             new Pass("branchOnMaterializedCondition[late]", AsmOptimizerBooleanBranches::branchOnSetCondition, true, true),
             new Pass("strengthReduceAffineLoopAddresses", AsmPatterns::strengthReduceAffineLoopAddresses, true),
             new Pass("rerollVramInitializationStores", AsmPatterns::rerollVramInitializationStores, true),
+            new Pass("eliminateKnownZeroExtensions", AsmPatterns::eliminateKnownZeroExtensions, true),
+            new Pass("foldDeadLoadRegisterCopy[late]", AsmPatterns::foldDeadLoadRegisterCopy, true),
             new Pass("foldPushRegistersAndStack", AsmPatterns::foldPushRegistersAndStack, true, true),
             new Pass("rotateLoopBackedges", AsmOptimizer::rotateLoopBackedges, true, true),
             new Pass("removeCallerDeadRegisterSaves", AsmPatterns::removeCallerDeadRegisterSaves, true),
@@ -314,6 +331,7 @@ public class AsmOptimizer {
             new Pass("foldPushMemory", AsmPatterns::foldPushMemory, true),
             new Pass("foldSingleBitMemory", AsmPatterns::foldSingleBitMemory, true),
             new Pass("foldCountedLoops", AsmPatterns::foldCountedLoops, true),
+            new Pass("foldAddSubToIncDec[final]", linesForPass -> foldAddSubToIncDec(linesForPass, true, true), true),
             new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls)
         );
 
@@ -422,8 +440,9 @@ public class AsmOptimizer {
         if (inFence || boundaries.size() < 2) return null;
         int firstStart = boundaries.get(0);
         List<String> preamble = lines.subList(0, firstStart);
-        List<String> markers = new ArrayList<>(2);
+        List<String> markers = new ArrayList<>(3);
         if (lines.contains(AsmPatterns.BANK_ZERO_ABI)) markers.add(AsmPatterns.BANK_ZERO_ABI);
+        if (lines.contains(AsmPatterns.PARTIAL_MODULE_MARKER)) markers.add(AsmPatterns.PARTIAL_MODULE_MARKER);
         if (lines.contains("; experimental-loop-register-allocation")) markers.add("; experimental-loop-register-allocation");
         List<List<String>> functions = new ArrayList<>(boundaries.size());
         for (int b = 0; b < boundaries.size(); b++) {
@@ -2158,6 +2177,7 @@ public class AsmOptimizer {
     static boolean asmConsumesFlags(String t) {
         if (t.startsWith("scc ")) return true;
         if (t.startsWith("adc ") || t.startsWith("sbc ")) return true;
+        if (t.startsWith("retc ") || t.startsWith("callc ")) return true;
         if (t.startsWith("ret ")) {
             String cc = t.substring(4).trim();
             return !cc.isEmpty();
@@ -3492,10 +3512,14 @@ public class AsmOptimizer {
 
     static List<String> foldAddSubToIncDec(List<String> lines, boolean expanded, boolean cfg) {
         Pattern pLabel = Pattern.compile("^[.\\w].*:.*$");
-        List<String> out = new ArrayList<>(lines);
+        boolean hasBankZero = cfg && lines.contains(AsmPatterns.BANK_ZERO_ABI);
+        List<String> out = hasBankZero ? AsmPatterns.workingCopy(lines) : new ArrayList<>(lines);
+        boolean protectedFn = false;
         for (int i = 0; i < out.size(); i++) {
             String line = out.get(i);
             if (line == null) continue;
+            if (line.startsWith(PROTECTED_BEGIN)) { protectedFn = true; continue; }
+            if (line.startsWith(PROTECTED_END)) { protectedFn = false; continue; }
             var instruction = AsmPatterns.parse(line);
             // Preserve early canonical forms consumed by exact structural
             // specialization gates. Expanded signed/hex selection runs late.
@@ -3516,7 +3540,8 @@ public class AsmOptimizer {
             if (delta == 0 || delta < -8 || delta > 8) continue;
             // Check affected flags dead after this instruction
             if (!flagsAreDeadAfterLine(out, i, pLabel)
-                    && !(cfg && flagsDeadAfterInstruction(out, i))) continue;
+                    && !(cfg && (flagsDeadAfterInstruction(out, i)
+                        || (hasBankZero && !protectedFn && AsmPatterns.saveFlagsKilledBeforeReadFull(out, i + 1))))) continue;
             out.set(i, AsmPatterns.emit(line, (delta > 0 ? "inc" : "dec") + " " + Math.abs(delta) + ", " + reg));
         }
         return out;
@@ -3786,7 +3811,7 @@ public class AsmOptimizer {
         // Absolute bank aliases can overlap an ordinary GP register depending
         // on RFP. Do not assume a bank number or pass a bank/flag-register write.
         Pattern bankAlias = Pattern.compile("(?<![\\w.$])(?:(?:"
-                + String.join("|", aliases) + ")[0-3]|[rq](?:wa|bc|de|hl|ix|iy|iz|sp|[wabcdehl])[0-9]*"
+                + String.join("|", aliases) + ")[0-3]|[rq](?:wa|bc|de|hl|ix|iy|iz|sp|i[xyz][hl]|[wabcdehl])[0-9]*"
                 + "|sr|rfp|f)(?![\\w.$])");
         Pattern localLabel = Pattern.compile("\\.[\\w.$]+:");
         Pattern boundary = Pattern.compile("_[\\w.$]+:|end");
@@ -3831,7 +3856,7 @@ public class AsmOptimizer {
                 if (jump.group(1) != null) work.add(new Pending(state.line() + 1, state.bytes()));
                 continue;
             }
-            if (bankAlias.matcher(core).find()) return false;
+            if (bankAlias.matcher(core).find() || core.contains("+:") || core.contains("-:")) return false;
             int pending = state.bytes();
             Matcher assignment = write.matcher(core);
             Matcher restore = pop.matcher(core);
