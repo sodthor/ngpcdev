@@ -48,7 +48,7 @@ public class VramDump {
         long nextVbl = CYCLES_PER_VBL;
         // boot to _update
         while (ic[0] < 500_000_000L && reg.getPC() != updateAddr) {
-            if (cpu.getCycles() >= nextVbl) { nextVbl+=CYCLES_PER_VBL; fireVbl(reg,mem,romEnd); }
+            if (cpu.getCycles() >= nextVbl) { nextVbl+=CYCLES_PER_VBL; fireVbl(cpu,reg,mem,romEnd); }
             cpu.step(); ic[0]++;
             int pc=reg.getPC();
             if (pc<ROM_BASE||pc>=romEnd) { reg.setPC(mem.readDword(reg.getXSP())&0xFFFFFF); reg.setXSP(reg.getXSP()+4); }
@@ -57,7 +57,7 @@ public class VramDump {
         int retAddr = mem.readDword(reg.getXSP())&0xFFFFFF;
         // run one _update
         while (reg.getPC() != retAddr) {
-            if (cpu.getCycles() >= nextVbl) { nextVbl+=CYCLES_PER_VBL; fireVbl(reg,mem,romEnd); }
+            if (cpu.getCycles() >= nextVbl) { nextVbl+=CYCLES_PER_VBL; fireVbl(cpu,reg,mem,romEnd); }
             cpu.step(); ic[0]++;
         }
         // dump tile RAM 0xA000-0xC000
@@ -66,10 +66,10 @@ public class VramDump {
         }
         System.out.println("Dumped VRAM to "+outPath+" after "+ic[0]+" instr");
     }
-    static void fireVbl(Registers reg, Memory mem, int romEnd) {
+    static void fireVbl(Cpu cpu, Registers reg, Memory mem, int romEnd) {
         int h=mem.readDword(VBL_VECTOR)&0xFFFFFF;
         if (h==0||h<ROM_BASE||h>=romEnd) return;
         int xsp=reg.getXSP(); xsp-=2; mem.writeWord(xsp,reg.getSR()); xsp-=4; mem.writeDword(xsp,reg.getPC());
-        reg.setXSP(xsp); reg.setPC(h);
+        reg.setXSP(xsp); reg.setPC(h); cpu.interruptEntry();
     }
 }

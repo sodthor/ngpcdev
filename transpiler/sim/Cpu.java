@@ -100,6 +100,16 @@ public class Cpu {
 
     private boolean halted = false;
     private long    cycles = 0;
+    // Per-instruction timing bookkeeping (see step()).
+    private int     fetchCount;
+    private int     shiftCountUsed;
+    private int     blockIterations;   // > 0 when a repeating block copy ran
+    private int     blockCartBytes;    // bytes of the first iteration read from the cartridge
+    private int     blockCartTotal;    // bytes read from the cartridge over all iterations
+    private String  lastDebug = "";
+
+    /** "queue e dataClocks" of the last settled instruction (differential-test diagnostics). */
+    public String lastTimingDebug() { return lastDebug; }
     private final int[] ctrlRegs = new int[256];
     private boolean trace  = false;
     /** When set, logs every (base+index) register-offset memory read (the map
@@ -117,19 +127,24 @@ public class Cpu {
     public void setSwiHandler(SwiHandler h) { swiHandler = h; }
     public boolean isHalted()               { return halted; }
     public long    getCycles()              { return cycles; }
+    /** Sets the clock phase (used by differential tests to start inside a known scanline). */
+    public void    setCycles(long c)        { cycles = c; }
     public String  getRamReport()           { return mem.getRamReport(); }
 
     // ── Fetch ────────────────────────────────────────────────────────────────
-    private int fetch8()  { int v=mem.readFetchByte(reg.getPC()); reg.addPC(1); return v; }
+    private int fetch8()  { fetchCount++; int v=mem.readFetchByte(reg.getPC()); reg.addPC(1); return v; }
     private int fetch16() {
+        fetchCount += 2;
         int v=mem.readFetchByte(reg.getPC())|(mem.readFetchByte(reg.getPC()+1)<<8);
         reg.addPC(2); return v;
     }
     private int fetch24() {
+        fetchCount += 3;
         int v=mem.readFetchByte(reg.getPC())|(mem.readFetchByte(reg.getPC()+1)<<8)|(mem.readFetchByte(reg.getPC()+2)<<16);
         reg.addPC(3); return v;
     }
     private int fetch32() {
+        fetchCount += 4;
         int v=mem.readFetchByte(reg.getPC())|(mem.readFetchByte(reg.getPC()+1)<<8)
             |(mem.readFetchByte(reg.getPC()+2)<<16)|(mem.readFetchByte(reg.getPC()+3)<<24);
         reg.addPC(4); return v;
@@ -350,7 +365,9 @@ public class Cpu {
 
     private int shiftCount(int opcode) {
         int count = ((opcode & 0x10) == 0 ? fetch8() : reg.getA()) & 15;
-        return count == 0 ? 16 : count;
+        count = count == 0 ? 16 : count;
+        shiftCountUsed = count;
+        return count;
     }
 
     // ── Register-prefix operations ────────────────────────────────────────────
@@ -365,22 +382,21 @@ public class Cpu {
             writeReg(r, v, sz);
             int disp = se8(fetch8());
             if(v != 0) reg.setPC((reg.getPC() + disp) & 0xFFFFFF);
-            cycles += (v!=0)?11:7;
             return;
         }
 
         // Quick LD reg, n (A8..AF, n=0..7). B0..B7 are SBC R,R.
-        if(op2>=0xA8&&op2<=0xAF){ writeReg(r,op2-0xA8,sz); cycles+=4; return; }
+        if(op2>=0xA8&&op2<=0xAF){ writeReg(r,op2-0xA8,sz); return; }
 
         // LD dst, reg  (88..8F)
-        if(op2>=0x88&&op2<=0x8F){ writeReg(op2-0x88, readReg(r,sz), sz); cycles+=4; return; }
+        if(op2>=0x88&&op2<=0x8F){ writeReg(op2-0x88, readReg(r,sz), sz); return; }
 
         // CP reg, #n  quick-immediate form (op2 = 0xD8+n, n=0..7): a TWO-byte
         // instruction with NO trailing immediate. asl encodes `cp <reg>,#n` for
         // small n=0..7 as prefix + (0xD8+n): 0xD8=CP#0, 0xD9=CP#1, ... 0xDF=CP#7.
         // (For n>=8 asl falls back to the 0xCF immediate form, handled below.)
         // Sets flags from (reg - n); does NOT write the register.
-        if(op2>=0xD8&&op2<=0xDF){ int v=readReg(r,sz); int n=op2-0xD8; subFlags(v, n, (v-n)&mask(sz), sz); cycles+=4; return; }
+        if(op2>=0xD8&&op2<=0xDF){ int v=readReg(r,sz); int n=op2-0xD8; subFlags(v, n, (v-n)&mask(sz), sz); return; }
 
         // Arithmetic reg, imm (C8..CF): ADD/ADC/SUB/SBC/AND/XOR/OR/CP reg, imm_n
         if(op2>=0xC8&&op2<=0xCF){
@@ -388,8 +404,7 @@ public class Cpu {
             int aop = op2-0xC8;   // 0=ADD,1=ADC,2=SUB,3=SBC,4=AND,5=XOR,6=OR,7=CP
             int a   = readReg(r, sz);
             int res = doArith(aop, a, imm, sz);
-            if(aop != 7) writeReg(r, res, sz);
-            cycles += 6; return;
+            if(aop != 7) writeReg(r, res, sz); return;
         }
 
         // Encoding: op2 = base + dst_reg_idx
@@ -419,16 +434,14 @@ public class Cpu {
                 int a = readReg(dst, sz);  // dst is first operand
                 int b = readReg(r,   sz);  // src (this register from prefix) is second operand
                 int res = doArith(aop, a, b, sz);
-                if(aop != 7) writeReg(dst, res, sz);
-                cycles += 4; return;
+                if(aop != 7) writeReg(dst, res, sz); return;
             }
         }
 
         // Arithmetic reg op imm  (C8..CF)
         if(op2>=0xC8&&op2<=0xCF){
             int aop=op2-0xC8, a=readReg(r,sz), b=fetchImm(sz)&mask(sz), res=doArith(aop,a,b,sz);
-            if(aop!=7) writeReg(r,res,sz);
-            cycles+=6; return;
+            if(aop!=7) writeReg(r,res,sz); return;
         }
 
         // NOTE: op2=0x40-0x5F in register context is MUL/MULS/DIV/DIVS (handled
@@ -440,19 +453,19 @@ public class Cpu {
         // WORD/LONG reg change NO flags at all (`- - - - - -`). DEC is identical
         // with N=1. (Both cores historically set S/Z at every size and were wrong.)
         if(op2>=0x60&&op2<=0x67){ int n=(op2&7)==0?8:(op2&7); int v=readReg(r,sz); int res=(v+n)&mask(sz); writeReg(r,res,sz);
-            if(sz==1){ boolean c=reg.flagC(); addFlags(v,n,res,sz); reg.setFlagC(c); } cycles+=4; return; }
+            if(sz==1){ boolean c=reg.flagC(); addFlags(v,n,res,sz); reg.setFlagC(c); } return; }
         // DEC #3, reg: op2 = 0x68+#3 (field 0 -> 8, field 1..7 -> 1..7)
         if(op2>=0x68&&op2<=0x6F){ int n=(op2&7)==0?8:(op2&7); int v=readReg(r,sz); int res=(v-n)&mask(sz); writeReg(r,res,sz);
-            if(sz==1){ boolean c=reg.flagC(); subFlags(v,n,res,sz); reg.setFlagC(c); } cycles+=4; return; }
+            if(sz==1){ boolean c=reg.flagC(); subFlags(v,n,res,sz); reg.setFlagC(c); } return; }
 
         // E8..EF use an immediate count; F8..FF use A. Zero encodes 16.
         // Keep the existing flat cycle estimate for shifts and rotates.
         if ((op2 >= 0xE8 && op2 <= 0xEF) || op2 >= 0xF8) {
             int n = shiftCount(op2);
             int res = doShift(shiftOperation(op2), readReg(r, sz), n, sz);
-            writeReg(r, res, sz); cycles+=4; return;
+            writeReg(r, res, sz); return;
         }
-        if(op2>=0xC0&&op2<=0xC7){ int n=(fetch8()&0x0F); if(n==0)n=16; writeReg(r, doShift(op2-0xC0, readReg(r,sz), n, sz), sz); cycles+=4; return; }
+        if(op2>=0xC0&&op2<=0xC7){ int n=(fetch8()&0x0F); if(n==0)n=16; writeReg(r, doShift(op2-0xC0, readReg(r,sz), n, sz), sz); return; }
 
         // Bit ops: 0x30=RES, 0x31=SET, 0x32=CHG, 0x33=BIT (bit-number byte follows)
         if(op2>=0x30&&op2<=0x33){
@@ -462,17 +475,16 @@ public class Cpu {
                 case 0x31->writeReg(r,v|(1<<b),sz);
                 case 0x32->writeReg(r,v^(1<<b),sz);
                 case 0x33->{ reg.setFlagZ(((v>>b)&1)==0); reg.setFlagH(true); reg.setFlagN(false); }
-            }
-            cycles+=4; return;
+            } return;
         }
         // 0x34-0x3F: extended bit/flag ops with bit-number byte (TSET, LDCF, etc.)
         // 0x3F is dummy per TLCS opcode map; others treated as BIT-test + TSET
         if(op2>=0x34&&op2<=0x3F){
-            if(op2==0x3F){ cycles+=4; return; }
+            if(op2==0x3F){ return; }
             int b=fetch8()&31; int v=readReg(r,sz);
             reg.setFlagZ(((v>>b)&1)==0); reg.setFlagH(true); reg.setFlagN(false);
             if(op2==0x34){ writeReg(r,v|(1<<b),sz); } // TSET: test and set
-            cycles+=4; return;
+            return;
         }
 
         // Bit ops old mapping kept for safety (E0..E3 with bit-number byte)
@@ -483,12 +495,11 @@ public class Cpu {
                 case 0xE1->writeReg(r,v&~(1<<b),sz);
                 case 0xE2->writeReg(r,v|(1<<b),sz);
                 case 0xE3->writeReg(r,v^(1<<b),sz);
-            }
-            cycles+=4; return;
+            } return;
         }
 
         // SCC cc, reg  (70..7F)
-        if(op2>=0x70&&op2<=0x7F){ writeReg(r,cc(op2-0x70)?1:0,sz); cycles+=6; return; }
+        if(op2>=0x70&&op2<=0x7F){ writeReg(r,cc(op2-0x70)?1:0,sz); return; }
 
         // MUL/MULS/DIV/DIVS reg, #imm : op2 0x08/0x09/0x0A/0x0B. The immediate width is
         // the PREFIX size (byte prefix -> imm8, word prefix -> imm16); the result is
@@ -506,17 +517,17 @@ public class Cpu {
             long res;
             if(!signed){ res=a*b; }
             else{ int sh=32-sz*8; long as=(readReg(src,sz)<<sh)>>sh; long bs=(((int)b)<<sh)>>sh; res=as*bs; }
-            writeReg(pair,(int)(res&mask(rsz)),rsz); cycles+=14; return;
+            writeReg(pair,(int)(res&mask(rsz)),rsz); return;
         }
         if(op2==0x0A||op2==0x0B){                       // DIV / DIVS (immediate)
             boolean signed=(op2==0x0B);
             long b=(sz==1)?(fetch8()&0xFF):(fetch16()&0xFFFF);
-            execDiv(sz==1 ? (r>>1) : r, b, sz, signed); cycles+=18; return;
+            execDiv(sz==1 ? (r>>1) : r, b, sz, signed); return;
         }
 
         // LD r, #imm32 : op2=0x03 (a 4-byte immediate always follows, result is 32-bit).
         // ngpc_disasm decode_zz_r: reg-prefix op2 0x03 = `ld r32, imm32`.
-        if(op2==0x03){ writeReg(r, fetch32(), 4); cycles+=8; return; }
+        if(op2==0x03){ writeReg(r, fetch32(), 4); return; }
 
         // DAA / EXTZ / EXTS / NEG / CPL
         if(op2==0x10){ execDAA(); return; }
@@ -527,28 +538,28 @@ public class Cpu {
         // The low half is the low hsz bytes of the register's current value — NOT
         // readReg(r,hsz), which for a word target (hsz=1) would read byte-register
         // code r (=W, the HIGH byte of WA) instead of the low byte A.
-        if(op2==0x12){ int hsz=sz/2; int v=readReg(r,sz)&mask(hsz); writeReg(r,v,sz); cycles+=4; return; } // EXTZ
+        if(op2==0x12){ int hsz=sz/2; int v=readReg(r,sz)&mask(hsz); writeReg(r,v,sz); return; } // EXTZ
         // EXTS: sign-extend the LOW half (byte→word, word→dword)
-        if(op2==0x13){ int hsz=sz/2; int v=readReg(r,sz)&mask(hsz); int sv=(v<<((32-hsz*8)))>>(32-hsz*8); writeReg(r,sv&mask(sz),sz); cycles+=4; return; } // EXTS
-        if(op2==0x07){ int v=readReg(r,sz); int res=(-v)&mask(sz); writeReg(r,res,sz); subFlags(0,v,res,sz); cycles+=4; return; } // NEG
-        if(op2==0x06){ writeReg(r,(~readReg(r,sz))&mask(sz),sz); reg.setFlagH(true); reg.setFlagN(true); cycles+=4; return; } // CPL
+        if(op2==0x13){ int hsz=sz/2; int v=readReg(r,sz)&mask(hsz); int sv=(v<<((32-hsz*8)))>>(32-hsz*8); writeReg(r,sv&mask(sz),sz); return; } // EXTS
+        if(op2==0x07){ int v=readReg(r,sz); int res=(-v)&mask(sz); writeReg(r,res,sz); subFlags(0,v,res,sz); return; } // NEG
+        if(op2==0x06){ writeReg(r,(~readReg(r,sz))&mask(sz),sz); reg.setFlagH(true); reg.setFlagN(true); return; } // CPL
 
         // PUSH / POP
-        if(op2==0x1A){ push32(readReg(r,sz)); cycles+=6; return; }
-        if(op2==0x1B){ writeReg(r,pop32(),sz); cycles+=6; return; }
+        if(op2==0x1A){ push32(readReg(r,sz)); return; }
+        if(op2==0x1B){ writeReg(r,pop32(),sz); return; }
 
         // JP / CALL via register
-        if(op2==0x18){ reg.setPC(readReg(r,sz)&0xFFFFFF); cycles+=6; return; }
-        if(op2==0x1C){ pushPC(); reg.setPC(readReg(r,sz)&0xFFFFFF); cycles+=12; return; }
+        if(op2==0x18){ reg.setPC(readReg(r,sz)&0xFFFFFF); return; }
+        if(op2==0x1C){ pushPC(); reg.setPC(readReg(r,sz)&0xFFFFFF); return; }
 
         // LDA R, mem  (load effective address into register; mem prefix follows)
-        if(op2==0x16){ int pfx2=fetch8(); writeReg(r,ea(pfx2),sz); cycles+=8; return; }
+        if(op2==0x16){ int pfx2=fetch8(); writeReg(r,ea(pfx2),sz); return; }
 
         // SWAP
         if(op2==0x0D){
             int v=readReg(r,sz);
             int res=(sz==1)?((v<<4)|(v>>4))&0xFF:(sz==2)?((v<<8)|(v>>8))&0xFFFF:Integer.rotateLeft(v,16);
-            writeReg(r,res,sz); cycles+=6; return;
+            writeReg(r,res,sz); return;
         }
 
         // MUL RR, r  (op2=0x40+R) / MULS RR, r (op2=0x48+R): register form.
@@ -572,7 +583,7 @@ public class Cpu {
                 int bs=(int)((readReg(s,sz)<<sh)>>sh);
                 res=(long)as*(long)bs;
             }
-            writeReg(d,(int)(res&mask(rsz)),rsz); cycles+=14; return;
+            writeReg(d,(int)(res&mask(rsz)),rsz); return;
         }
         // DIV RR, r (op2=0x50+R) / DIVS RR, r (op2=0x58+R): register form.
         // Same operand convention as MUL: dst = op2&7 (the dividend, 2*sz wide),
@@ -581,7 +592,7 @@ public class Cpu {
         // XIX(32)/IY(16) -> XIX = rem:quot). On divide-by-zero V is set, dst unchanged.
         if(op2>=0x50&&op2<=0x5F){
             boolean signed=op2>=0x58; int d=(sz==1) ? (op2&7)>>1 : (op2&7); int s=r;
-            execDiv(d, readReg(s,sz)&mask(sz), sz, signed); cycles+=18; return;
+            execDiv(d, readReg(s,sz)&mask(sz), sz, signed); return;
         }
         // NOTE on immediate-source MUL/DIV (`MUL rr,#`, op2 0x08-0x0B per some
         // opcode tables): NOT decoded here because op2=0x08/0x09 are already used
@@ -606,18 +617,18 @@ public class Cpu {
                 int bs=(int)((readReg(s,sz)<<sh)>>sh);
                 res=(long)as*(long)bs;
             }
-            writeReg(r,(int)(res&mask(rsz)),rsz); cycles+=14; return;
+            writeReg(r,(int)(res&mask(rsz)),rsz); return;
         }
 
         // LDC cr,r (op2 0x2E) / LDC r,cr (op2 0x2F): the control registers are the
         // micro-DMA source/destination/count/mode registers. Stored only.
-        if (op2 == 0x2E) { int cr = fetch8() & 0xFF; ctrlRegs[cr] = (int) readReg(r, sz); cycles += 8; return; }
-        if (op2 == 0x2F) { int cr = fetch8() & 0xFF; writeReg(r, ctrlRegs[cr], sz); cycles += 8; return; }
+        if (op2 == 0x2E) { int cr = fetch8() & 0xFF; ctrlRegs[cr] = (int) readReg(r, sz); return; }
+        if (op2 == 0x2F) { int cr = fetch8() & 0xFF; writeReg(r, ctrlRegs[cr], sz); return; }
 
         // Ordinary byte-register PUSH/POP use the register prefix followed by
         // 04/05 (word/dword compact stack opcodes are decoded elsewhere).
-        if (sz == 1 && op2 == 0x04) { pushSized(readReg(r, sz), sz); cycles += 8; return; }
-        if (sz == 1 && op2 == 0x05) { writeReg(r, popSized(sz), sz); cycles += 8; return; }
+        if (sz == 1 && op2 == 0x04) { pushSized(readReg(r, sz), sz); return; }
+        if (sz == 1 && op2 == 0x05) { writeReg(r, popSized(sz), sz); return; }
         throw new CpuException(String.format("Unhandled reg-op2=0x%02X (r=%d sz=%d) at PC=%06X",op2,r,sz,reg.getPC()));
     }
 
@@ -684,9 +695,9 @@ public class Cpu {
                 }
             };
             // LD reg[op2-0x88], r  (0x88..0x8F): index reg is SOURCE.
-            if (op2 >= 0x88 && op2 <= 0x8F) { writeReg(op2 - 0x88, readR.getAsInt(), sz); cycles += 4; return; }
+            if (op2 >= 0x88 && op2 <= 0x8F) { writeReg(op2 - 0x88, readR.getAsInt(), sz); return; }
             // LD r, reg[op2-0x98]  (0x98..0x9F): index reg is DEST.
-            if (op2 >= 0x98 && op2 <= 0x9F) { writeR.accept(readReg(op2 - 0x98, sz)); cycles += 4; return; }
+            if (op2 >= 0x98 && op2 <= 0x9F) { writeR.accept(readReg(op2 - 0x98, sz)); return; }
             // Bit ops (0x30=RES,0x31=SET,0x32=CHG,0x33=BIT) + bit-number byte.
             if (op2 >= 0x30 && op2 <= 0x33) {
                 int b = fetch8() & 31; int v = readR.getAsInt();
@@ -695,8 +706,7 @@ public class Cpu {
                     case 0x31 -> writeR.accept(v |  (1 << b));
                     case 0x32 -> writeR.accept(v ^  (1 << b));
                     case 0x33 -> { reg.setFlagZ(((v >> b) & 1) == 0); reg.setFlagH(true); reg.setFlagN(false); }
-                }
-                cycles += 4; return;
+                } return;
             }
             // Arith reg[op2&7], r  (0x80 ADD..0xF0 CP): index reg is SECOND operand.
             int abase = op2 & 0xF8;
@@ -707,45 +717,42 @@ public class Cpu {
             if (iaop >= 0) {
                 int dst = op2 & 0x07; int a = readReg(dst, sz); int b = readR.getAsInt();
                 int res = doArith(iaop, a, b, sz);
-                if (iaop != 7) writeReg(dst, res, sz);
-                cycles += 4; return;
+                if (iaop != 7) writeReg(dst, res, sz); return;
             }
             // r op= #imm (0xC8..0xCF).
             if (op2 >= 0xC8 && op2 <= 0xCF) {
                 int imm = (sz == 1) ? se8(fetch8()) : (sz == 2 ? se16(fetch16()) : fetch32());
                 int a2 = readR.getAsInt(); int res = doArith(op2 - 0xC8, a2, imm, sz);
-                if ((op2 - 0xC8) != 7) writeR.accept(res);
-                cycles += 6; return;
+                if ((op2 - 0xC8) != 7) writeR.accept(res); return;
             }
             // CP r,#quick (0xD8..0xDF).
             if (op2 >= 0xD8 && op2 <= 0xDF) {
                 int v = readR.getAsInt(); int n = op2 - 0xD8;
-                subFlags(v, n, (v - n) & mask(sz), sz); cycles += 4; return;
+                subFlags(v, n, (v - n) & mask(sz), sz); return;
             }
             // Quick LD r,#n (0xA8..0xAF, n=0..7).
-            if (op2 >= 0xA8 && op2 <= 0xAF) { writeR.accept(op2 - 0xA8); cycles += 4; return; }
+            if (op2 >= 0xA8 && op2 <= 0xAF) { writeR.accept(op2 - 0xA8); return; }
             // INC/DEC #n,r (0x60..0x6F).
             if (op2 >= 0x60 && op2 <= 0x6F) {
                 boolean dec = (op2 & 0x08) != 0; int n = (op2 & 7) == 0 ? 8 : (op2 & 7);
                 int v = readR.getAsInt(); int res = (dec ? (v - n) : (v + n)) & mask(sz);
                 writeR.accept(res);
-                if (sz == 1) { boolean c = reg.flagC(); if (dec) subFlags(v, n, res, sz); else addFlags(v, n, res, sz); reg.setFlagC(c); }
-                cycles += 4; return;
+                if (sz == 1) { boolean c = reg.flagC(); if (dec) subFlags(v, n, res, sz); else addFlags(v, n, res, sz); reg.setFlagC(c); } return;
             }
-            if (op2 == 0x07) { int v = readR.getAsInt(); int res = (-v) & mask(sz); writeR.accept(res); subFlags(0, v, res, sz); cycles += 4; return; } // NEG
-            if (op2 == 0x06) { writeR.accept((~readR.getAsInt()) & mask(sz)); reg.setFlagH(true); reg.setFlagN(true); cycles += 4; return; }             // CPL
-            if (op2 == 0x12) { int hsz = sz / 2; writeR.accept(readR.getAsInt() & mask(hsz)); cycles += 4; return; }                                     // EXTZ
-            if (op2 == 0x13) { int hsz = sz / 2; int v = readR.getAsInt() & mask(hsz); int sv = (v << (32 - hsz * 8)) >> (32 - hsz * 8); writeR.accept(sv & mask(sz)); cycles += 4; return; } // EXTS
-            if (op2 == 0x04) { pushSized(readR.getAsInt(), sz); cycles += 8; return; } // PUSH r
-            if (op2 == 0x05) { writeR.accept(popSized(sz)); cycles += 8; return; }      // POP r
+            if (op2 == 0x07) { int v = readR.getAsInt(); int res = (-v) & mask(sz); writeR.accept(res); subFlags(0, v, res, sz); return; } // NEG
+            if (op2 == 0x06) { writeR.accept((~readR.getAsInt()) & mask(sz)); reg.setFlagH(true); reg.setFlagN(true); return; }             // CPL
+            if (op2 == 0x12) { int hsz = sz / 2; writeR.accept(readR.getAsInt() & mask(hsz)); return; }                                     // EXTZ
+            if (op2 == 0x13) { int hsz = sz / 2; int v = readR.getAsInt() & mask(hsz); int sv = (v << (32 - hsz * 8)) >> (32 - hsz * 8); writeR.accept(sv & mask(sz)); return; } // EXTS
+            if (op2 == 0x04) { pushSized(readR.getAsInt(), sz); return; } // PUSH r
+            if (op2 == 0x05) { writeR.accept(popSized(sz)); return; }      // POP r
             if ((op2 >= 0xE8 && op2 <= 0xEF) || op2 >= 0xF8) {
                 int n = shiftCount(op2);
-                writeR.accept(doShift(shiftOperation(op2), readR.getAsInt(), n, sz)); cycles+=4; return;
+                writeR.accept(doShift(shiftOperation(op2), readR.getAsInt(), n, sz)); return;
             }
             // LD r, #imm (0x03): immediate width follows the operand size (sz).
             if (op2 == 0x03) {
                 int imm = (sz == 1) ? fetch8() : (sz == 2 ? fetch16() : fetch32());
-                writeR.accept(imm); cycles += 4; return;
+                writeR.accept(imm); return;
             }
             // MUL/MULS/DIV/DIVS RR, r with the index register as the source (same
             // operand convention as the general register form: byte ops name the
@@ -753,14 +760,14 @@ public class Cpu {
             if (op2 >= 0x40 && op2 <= 0x5F) {
                 int enc = op2 & 7, d = (sz == 1) ? enc >> 1 : enc;
                 long b = readR.getAsInt() & mask(sz);
-                if (op2 >= 0x50) { execDiv(d, b, sz, op2 >= 0x58); cycles += 18; return; }
+                if (op2 >= 0x50) { execDiv(d, b, sz, op2 >= 0x58); return; }
                 boolean signedMul = op2 >= 0x48;
                 int rsz = sz * 2;
                 int dstOperand = (sz == 1) ? readReg(enc, 1) : readReg(d, sz);
                 long res;
                 if (!signedMul) res = (dstOperand & mask(sz)) * b;
                 else { int sh = 32 - sz * 8; res = (long) ((dstOperand << sh) >> sh) * (long) (((int) b << sh) >> sh); }
-                writeReg(d, (int) (res & mask(rsz)), rsz); cycles += 14; return;
+                writeReg(d, (int) (res & mask(rsz)), rsz); return;
             }
             throw new CpuException(String.format(
                 "Unhandled idx-reg op2=0x%02X (rfa=0x%02X sz=%d) at PC=%06X", op2, rfa, sz, reg.getPC()));
@@ -780,8 +787,8 @@ public class Cpu {
             };
 
             // PUSH R (0x04) / POP R (0x05): stack width follows the operand size.
-            if (op2 == 0x04) { pushSized(readR.getAsInt(), sz); cycles += 8; return; }
-            if (op2 == 0x05) { writeR.accept(popSized(sz)); cycles += 8; return; }
+            if (op2 == 0x04) { pushSized(readR.getAsInt(), sz); return; }
+            if (op2 == 0x05) { writeR.accept(popSized(sz)); return; }
 
             // Bit ops on R (0x30=RES,0x31=SET,0x32=CHG,0x33=BIT), bit-number byte follows.
             if (op2 >= 0x30 && op2 <= 0x33) {
@@ -791,15 +798,14 @@ public class Cpu {
                     case 0x31 -> writeR.accept(v |  (1 << b));
                     case 0x32 -> writeR.accept(v ^  (1 << b));
                     case 0x33 -> { reg.setFlagZ(((v >> b) & 1) == 0); reg.setFlagH(true); reg.setFlagN(false); }
-                }
-                cycles += 4; return;
+                } return;
             }
 
             // LD reg[op2-0x88], R  (0x88..0x8F): R is the SOURCE.
-            if (op2 >= 0x88 && op2 <= 0x8F) { writeReg(op2 - 0x88, readR.getAsInt(), sz); cycles += 4; return; }
+            if (op2 >= 0x88 && op2 <= 0x8F) { writeReg(op2 - 0x88, readR.getAsInt(), sz); return; }
 
             // LD R, reg[op2-0x98]  (0x98..0x9F): R is the DESTINATION.
-            if (op2 >= 0x98 && op2 <= 0x9F) { writeR.accept(readReg(op2 - 0x98, sz)); cycles += 4; return; }
+            if (op2 >= 0x98 && op2 <= 0x9F) { writeR.accept(readReg(op2 - 0x98, sz)); return; }
 
             // Arith reg[op2&7], R  (0x80..0x87 ADD, 0x90.. ADC, 0xA0.. SUB, 0xB0.. SBC,
             // 0xC0.. AND, 0xD0.. XOR, 0xE0.. OR, 0xF0.. CP). R is the SECOND operand; the
@@ -815,8 +821,7 @@ public class Cpu {
                 int a = readReg(dst, sz);
                 int b = readR.getAsInt();
                 int res = doArith(aop, a, b, sz);
-                if (aop != 7) writeReg(dst, res, sz);
-                cycles += 4; return;
+                if (aop != 7) writeReg(dst, res, sz); return;
             }
 
             // Arith R, #imm  (0xC8..0xCF): R op= immediate. Rare, but supported.
@@ -824,50 +829,48 @@ public class Cpu {
                 int imm = (sz == 1) ? se8(fetch8()) : (sz == 2 ? se16(fetch16()) : fetch32());
                 int a2 = readR.getAsInt();
                 int res = doArith(op2 - 0xC8, a2, imm, sz);
-                if ((op2 - 0xC8) != 7) writeR.accept(res);
-                cycles += 6; return;
+                if ((op2 - 0xC8) != 7) writeR.accept(res); return;
             }
             // CP R,#quick (0xD8..0xDF, n=0..7): flags only, 2 bytes, no trailing imm.
             if (op2 >= 0xD8 && op2 <= 0xDF) {
                 int v = readR.getAsInt(); int n = op2 - 0xD8;
-                subFlags(v, n, (v - n) & mask(sz), sz); cycles += 4; return;
+                subFlags(v, n, (v - n) & mask(sz), sz); return;
             }
             // Quick LD R,#n (0xA8..0xAF): n = op2-0xA8 (0..7).
-            if (op2 >= 0xA8 && op2 <= 0xAF) { writeR.accept(op2 - 0xA8); cycles += 4; return; }
+            if (op2 >= 0xA8 && op2 <= 0xAF) { writeR.accept(op2 - 0xA8); return; }
             // INC/DEC #n,R (0x60..0x6F): byte sets S,Z,H,V,N (C preserved); word/long no flags.
             if (op2 >= 0x60 && op2 <= 0x6F) {
                 boolean dec = (op2 & 0x08) != 0; int n = (op2 & 7) == 0 ? 8 : (op2 & 7);
                 int v = readR.getAsInt(); int res = (dec ? (v - n) : (v + n)) & mask(sz);
                 writeR.accept(res);
-                if (sz == 1) { boolean c = reg.flagC(); if (dec) subFlags(v, n, res, sz); else addFlags(v, n, res, sz); reg.setFlagC(c); }
-                cycles += 4; return;
+                if (sz == 1) { boolean c = reg.flagC(); if (dec) subFlags(v, n, res, sz); else addFlags(v, n, res, sz); reg.setFlagC(c); } return;
             }
             // NEG/CPL/EXTZ/EXTS on R (0x06 CPL, 0x07 NEG, 0x12 EXTZ, 0x13 EXTS).
-            if (op2 == 0x07) { int v = readR.getAsInt(); int res = (-v) & mask(sz); writeR.accept(res); subFlags(0, v, res, sz); cycles += 4; return; }
-            if (op2 == 0x06) { writeR.accept((~readR.getAsInt()) & mask(sz)); reg.setFlagH(true); reg.setFlagN(true); cycles += 4; return; }
-            if (op2 == 0x12) { int hsz = sz / 2; writeR.accept(readR.getAsInt() & mask(hsz)); cycles += 4; return; }              // EXTZ
-            if (op2 == 0x13) { int hsz = sz / 2; int v = readR.getAsInt() & mask(hsz); int sv = (v << (32 - hsz * 8)) >> (32 - hsz * 8); writeR.accept(sv & mask(sz)); cycles += 4; return; } // EXTS
+            if (op2 == 0x07) { int v = readR.getAsInt(); int res = (-v) & mask(sz); writeR.accept(res); subFlags(0, v, res, sz); return; }
+            if (op2 == 0x06) { writeR.accept((~readR.getAsInt()) & mask(sz)); reg.setFlagH(true); reg.setFlagN(true); return; }
+            if (op2 == 0x12) { int hsz = sz / 2; writeR.accept(readR.getAsInt() & mask(hsz)); return; }              // EXTZ
+            if (op2 == 0x13) { int hsz = sz / 2; int v = readR.getAsInt() & mask(hsz); int sv = (v << (32 - hsz * 8)) >> (32 - hsz * 8); writeR.accept(sv & mask(sz)); return; } // EXTS
 
             if ((op2 >= 0xE8 && op2 <= 0xEF) || op2 >= 0xF8) {
                 int n = shiftCount(op2);
-                writeR.accept(doShift(shiftOperation(op2), readR.getAsInt(), n, sz)); cycles+=4; return;
+                writeR.accept(doShift(shiftOperation(op2), readR.getAsInt(), n, sz)); return;
             }
             // LD r, #imm (0x03): immediate width follows the operand size (sz).
             if (op2 == 0x03) {
                 int imm = (sz == 1) ? fetch8() : (sz == 2 ? fetch16() : fetch32());
-                writeR.accept(imm); cycles += 4; return;
+                writeR.accept(imm); return;
             }
             if (op2 >= 0x40 && op2 <= 0x5F) {
                 int enc = op2 & 7, d = (sz == 1) ? enc >> 1 : enc;
                 long b = readR.getAsInt() & mask(sz);
-                if (op2 >= 0x50) { execDiv(d, b, sz, op2 >= 0x58); cycles += 18; return; }
+                if (op2 >= 0x50) { execDiv(d, b, sz, op2 >= 0x58); return; }
                 boolean signedMul = op2 >= 0x48;
                 int rsz = sz * 2;
                 int dstOperand = (sz == 1) ? readReg(enc, 1) : readReg(d, sz);
                 long res;
                 if (!signedMul) res = (dstOperand & mask(sz)) * b;
                 else { int sh = 32 - sz * 8; res = (long) ((dstOperand << sh) >> sh) * (long) (((int) b << sh) >> sh); }
-                writeReg(d, (int) (res & mask(rsz)), rsz); cycles += 14; return;
+                writeReg(d, (int) (res & mask(rsz)), rsz); return;
             }
             throw new CpuException(String.format(
                 "Unhandled R-op2=0x%02X (bank%d pair%d sz=%d) at PC=%06X", op2, bank, pair, sz, reg.getPC()));
@@ -898,12 +901,19 @@ public class Cpu {
             int stride = op2 >= 0x12 ? -msz : msz;
             boolean repeat = (op2 & 1) != 0;
             int transfers = 0;
-            // The existing block cost is all-in. Like the C++ core, do not also
-            // add ordinary data or active-display waits for its internal accesses.
-            boolean oldTimingSuppressed = mem.suppressTiming(true);
+            // Block copies are billed as a whole by step() (7n+1 states, 14 clocks per
+            // iteration in the C++ core), so their own bus traffic is not billed again.
+            boolean oldTimingSuppressed = mem.suppressTiming(repeat);
+            mem.setBlockCopy(true);
+            int cartBytes = 0, firstCartBytes = 0;
             try {
                 do {
-                    int value = readMem(reg.getDword32(source), msz);
+                    int src = reg.getDword32(source);
+                    if (BusModel.is8Bit(src)) {
+                        cartBytes += msz;
+                        if (transfers == 0) firstCartBytes = msz;
+                    }
+                    int value = readMem(src, msz);
                     writeMem(reg.getDword32(destination), value, msz);
                     reg.setDword32(source, reg.getDword32(source) + stride);
                     reg.setDword32(destination, reg.getDword32(destination) + stride);
@@ -912,28 +922,33 @@ public class Cpu {
                 } while (repeat && reg.getBC() != 0);
             } finally {
                 mem.suppressTiming(oldTimingSuppressed);
+                mem.setBlockCopy(false);
             }
             reg.setFlagV(reg.getBC() != 0);
             reg.setFlagH(false);
             reg.setFlagN(false);
-            cycles += repeat ? 10 + 14L * transfers : 10;
+            if (repeat) {
+                blockIterations = transfers;
+                blockCartBytes = firstCartBytes;
+                blockCartTotal = cartBytes;
+            }
             return;
         }
 
         // PUSH (mem): op2=0x04 — push the value at (mem), width from prefix size.
-        if(op2==0x04){ pushSized(readMem(addr,msz), msz); cycles+=8; return; }
+        if(op2==0x04){ pushSized(readMem(addr,msz), msz); return; }
         // RLD/RRD [A],(mem): op2=0x06/0x07 — nibble rotate through A (byte memory).
         if(op2==0x06){ int m=readMem(addr,1)&0xFF, a=reg.getA()&0xFF;
             int nm=((m<<4)&0xF0)|(a&0x0F); reg.setA((a&0xF0)|((m>>4)&0x0F)); writeMem(addr,nm,1);
-            setSZ(reg.getA()&0xFF,1); reg.setFlagH(false); reg.setFlagN(false); cycles+=12; return; }   // RLD
+            setSZ(reg.getA()&0xFF,1); reg.setFlagH(false); reg.setFlagN(false); return; }   // RLD
         if(op2==0x07){ int m=readMem(addr,1)&0xFF, a=reg.getA()&0xFF;
             int nm=((a<<4)&0xF0)|((m>>4)&0x0F); reg.setA((a&0xF0)|(m&0x0F)); writeMem(addr,nm,1);
-            setSZ(reg.getA()&0xFF,1); reg.setFlagH(false); reg.setFlagN(false); cycles+=12; return; }   // RRD
+            setSZ(reg.getA()&0xFF,1); reg.setFlagH(false); reg.setFlagN(false); return; }   // RRD
 
         // LD reg[r], (ea): 0x20+r  (load value from memory into register; size from prefix)
-        if(op2>=0x20&&op2<=0x27){ writeReg(op2-0x20, readMem(addr,msz), msz); cycles+=8; return; }
+        if(op2>=0x20&&op2<=0x27){ writeReg(op2-0x20, readMem(addr,msz), msz); return; }
         // EX (mem), R : 0x30+r  (swap register and memory)
-        if(op2>=0x30&&op2<=0x37){ int r2=op2&7; int mv=readMem(addr,msz); writeMem(addr, readReg(r2,msz), msz); writeReg(r2, mv, msz); cycles+=8; return; }
+        if(op2>=0x30&&op2<=0x37){ int r2=op2&7; int mv=readMem(addr,msz); writeMem(addr, readReg(r2,msz), msz); writeReg(r2, mv, msz); return; }
 
         // op2 0x3C/0x3D/0x3E: logic op on (ea) with a trailing 8-bit immediate.
         //   0x3C: AND (ea), #n    0x3D: XOR (ea), #n    0x3E: OR (ea), #n
@@ -945,8 +960,7 @@ public class Cpu {
             int imm=fetchImm(msz)&mask(msz);
             int v=readMem(addr,msz)&mask(msz);
             int res=doArith(aop, v, imm, msz);
-            if(aop!=7) writeMem(addr, res&mask(msz), msz);
-            cycles+=8; return;
+            if(aop!=7) writeMem(addr, res&mask(msz), msz); return;
         }
 
         // MUL/MULS RR, (mem) : op2 0x40-0x47 / 0x48-0x4F
@@ -965,12 +979,12 @@ public class Cpu {
                 int bs=(int)((srcOperand<<sh)>>sh);
                 res=(long)as*(long)bs;
             }
-            writeReg(d,(int)(res&mask(rsz)),rsz); cycles+=16; return;
+            writeReg(d,(int)(res&mask(rsz)),rsz); return;
         }
         // DIV/DIVS RR, (mem) : op2 0x50-0x57 / 0x58-0x5F
         if(op2>=0x50&&op2<=0x5F){
             boolean signed=op2>=0x58; int d=(msz==1) ? (op2&7)>>1 : (op2&7);
-            execDiv(d, readMem(addr,msz)&mask(msz), msz, signed); cycles+=20; return;
+            execDiv(d, readMem(addr,msz)&mask(msz), msz, signed); return;
         }
 
         // INC #n,(mem) / DEC #n,(mem): op2 0x60-0x67 / 0x68-0x6F, n = (op2&7) or 8.
@@ -980,14 +994,13 @@ public class Cpu {
             boolean dec=(op2&0x08)!=0; int n=(op2&7)==0?8:(op2&7);
             int v=readMem(addr,msz); int res=(dec?(v-n):(v+n))&mask(msz);
             writeMem(addr,res,msz);
-            if(msz==1){ boolean c=reg.flagC(); if(dec) subFlags(v,n,res,msz); else addFlags(v,n,res,msz); reg.setFlagC(c); }
-            cycles+=8; return;
+            if(msz==1){ boolean c=reg.flagC(); if(dec) subFlags(v,n,res,msz); else addFlags(v,n,res,msz); reg.setFlagC(c); } return;
         }
 
         // Rotate/shift (mem) by 1: op2 0x78-0x7F = RLC/RRC/RL/RR/SLA/SRA/SLL/SRL, count 1.
         if(op2>=0x78&&op2<=0x7F){
             int[] map={3,4,5,6,0,1,7,2}; // 78=RLC,79=RRC,7A=RL,7B=RR,7C=SLA,7D=SRA,7E=SLL,7F=SRL
-            writeMem(addr, doShift(map[op2-0x78], readMem(addr,msz), 1, msz), msz); cycles+=8; return;
+            writeMem(addr, doShift(map[op2-0x78], readMem(addr,msz), 1, msz), msz); return;
         }
 
         // Arithmetic R[r], (ea): op2 = 0x80/0x90/0xA0/0xB0/0xC0/0xD0/0xE0/0xF0 + r.
@@ -997,16 +1010,14 @@ public class Cpu {
         if(op2>=0x80 && (op2&0x08)==0){
             int aop=(op2>>4)-0x8; int r2=op2&7;
             int a=readReg(r2,msz), b=readMem(addr,msz), res=doArith(aop,a,b,msz);
-            if(aop!=7) writeReg(r2,res,msz);
-            cycles+=10; return;
+            if(aop!=7) writeReg(r2,res,msz); return;
         }
         // Arithmetic (mem) op= R : op2 = 0x88/0x98/.../0xF8 + r  (mem = dst, R = src).
         // (asl: `add (xsp+4),wa`=9F 04 88, `cp (xsp+4),wa`=..F8.)
         if(op2>=0x88 && (op2&0x08)!=0 && op2<=0xFF){
             int aop=(op2>>4)-0x8; int r2=op2&7;
             int a=readMem(addr,msz), b=readReg(r2,msz), res=doArith(aop,a,b,msz);
-            if(aop!=7) writeMem(addr,res,msz);
-            cycles+=10; return;
+            if(aop!=7) writeMem(addr,res,msz); return;
         }
 
         throw new CpuException(String.format("Unhandled mem-op2=0x%02X (pfx=0x%02X zz=%d addr=0x%06X) at PC=%06X",op2,pfx,zz,addr,reg.getPC()));
@@ -1025,44 +1036,43 @@ public class Cpu {
         // RET cc — encoded only under prefix 0xB0, op2 0xF0+cc (addr is unused).
         if(pfx==0xB0 && op2>=0xF0){
             int cci=op2&0xF;
-            if(cci==8 || cc(cci)) reg.setPC(popPC());
-            cycles+=10; return;
+            if(cci==8 || cc(cci)) reg.setPC(popPC()); return;
         }
         // Stores of immediates
-        if(op2==0x00){ mem.writeByte(addr, fetch8()&0xFF); cycles+=8; return; }       // LD (mem),#imm8
-        if(op2==0x02){ mem.writeWord(addr, fetch16()&0xFFFF); cycles+=10; return; }    // LDW (mem),#imm16
-        if(op2==0x04){ mem.writeWord(addr, pop16()); cycles+=8; return; }             // POP (mem)
-        if(op2==0x06){ mem.writeWord(addr, pop16()); cycles+=8; return; }             // POPW (mem)
+        if(op2==0x00){ mem.writeByte(addr, fetch8()&0xFF); return; }       // LD (mem),#imm8
+        if(op2==0x02){ mem.writeWord(addr, fetch16()&0xFFFF); return; }    // LDW (mem),#imm16
+        if(op2==0x04){ mem.writeWord(addr, pop16()); return; }             // POP (mem)
+        if(op2==0x06){ mem.writeWord(addr, pop16()); return; }             // POPW (mem)
 
         // LDA R,(mem) — load effective address (not the value)
-        if(op2>=0x20&&op2<=0x27){ reg.setWord16(op2-0x20, addr&0xFFFF); cycles+=8; return; }   // LDA R16
-        if(op2>=0x30&&op2<=0x37){ reg.setDword32(op2-0x30, addr); cycles+=8; return; }         // LDA R32
+        if(op2>=0x20&&op2<=0x27){ reg.setWord16(op2-0x20, addr&0xFFFF); return; }   // LDA R16
+        if(op2>=0x30&&op2<=0x37){ reg.setDword32(op2-0x30, addr); return; }         // LDA R32
 
         // Carry-flag ops on A / immediate bit
-        if(op2>=0x28&&op2<=0x2C){ carryOp(op2-0x28, addr, reg.getA()&7, memSize(pfx)); cycles+=6; return; }
-        if(op2>=0x80&&op2<=0xA7){ carryOp((op2>>3)-0x10, addr, op2&7, memSize(pfx)); cycles+=6; return; }
+        if(op2>=0x28&&op2<=0x2C){ carryOp(op2-0x28, addr, reg.getA()&7, memSize(pfx)); return; }
+        if(op2>=0x80&&op2<=0xA7){ carryOp((op2>>3)-0x10, addr, op2&7, memSize(pfx)); return; }
 
         // Stores of registers to (mem)
-        if(op2>=0x40&&op2<=0x47){ mem.writeByte(addr, readReg(op2-0x40,1)); cycles+=8; return; }        // LD (mem),R8
-        if(op2>=0x50&&op2<=0x57){ mem.writeWord(addr, readReg(op2-0x50,2)); cycles+=8; return; }        // LDW (mem),R16
-        if(op2>=0x60&&op2<=0x67){ mem.writeDword(addr, readReg(op2-0x60,4)); cycles+=10; return; }      // LD (mem),R32
+        if(op2>=0x40&&op2<=0x47){ mem.writeByte(addr, readReg(op2-0x40,1)); return; }        // LD (mem),R8
+        if(op2>=0x50&&op2<=0x57){ mem.writeWord(addr, readReg(op2-0x50,2)); return; }        // LDW (mem),R16
+        if(op2>=0x60&&op2<=0x67){ mem.writeDword(addr, readReg(op2-0x60,4)); return; }      // LD (mem),R32
 
         int msz=memSize(pfx);
         // TSET #b,(mem): test bit then set it (Z = !bit)
         if(op2>=0xA8&&op2<=0xAF){ int b=op2&7; int v=readMem(addr,msz);
             reg.setFlagZ(((v>>b)&1)==0); reg.setFlagH(true); reg.setFlagN(false);
-            writeMem(addr, v|(1<<b), msz); cycles+=8; return; }
+            writeMem(addr, v|(1<<b), msz); return; }
         // Bit ops #b,(mem)
-        if(op2>=0xB0&&op2<=0xB7){ int b=op2&7; writeMem(addr, readMem(addr,msz)&~(1<<b), msz); cycles+=8; return; } // RES
-        if(op2>=0xB8&&op2<=0xBF){ int b=op2&7; writeMem(addr, readMem(addr,msz)| (1<<b), msz); cycles+=8; return; } // SET
-        if(op2>=0xC0&&op2<=0xC7){ int b=op2&7; writeMem(addr, readMem(addr,msz)^ (1<<b), msz); cycles+=8; return; } // CHG
+        if(op2>=0xB0&&op2<=0xB7){ int b=op2&7; writeMem(addr, readMem(addr,msz)&~(1<<b), msz); return; } // RES
+        if(op2>=0xB8&&op2<=0xBF){ int b=op2&7; writeMem(addr, readMem(addr,msz)| (1<<b), msz); return; } // SET
+        if(op2>=0xC0&&op2<=0xC7){ int b=op2&7; writeMem(addr, readMem(addr,msz)^ (1<<b), msz); return; } // CHG
         if(op2>=0xC8&&op2<=0xCF){ int b=op2&7; int v=readMem(addr,msz);                                             // BIT
-            reg.setFlagZ(((v>>b)&1)==0); reg.setFlagH(true); reg.setFlagN(false); cycles+=8; return; }
+            reg.setFlagZ(((v>>b)&1)==0); reg.setFlagH(true); reg.setFlagN(false); return; }
 
         // JP cc,(mem): addr is the branch target
-        if(op2>=0xD0&&op2<=0xDF){ int cci=op2&0xF; if(cci==8||cc(cci)) reg.setPC(addr&0xFFFFFF); cycles+=8; return; }
+        if(op2>=0xD0&&op2<=0xDF){ int cci=op2&0xF; if(cci==8||cc(cci)) reg.setPC(addr&0xFFFFFF); return; }
         // CALL cc,(mem): addr is the target
-        if(op2>=0xE0&&op2<=0xEF){ int cci=op2&0xF; if(cci==8||cc(cci)){ pushPC(); reg.setPC(addr&0xFFFFFF); } cycles+=12; return; }
+        if(op2>=0xE0&&op2<=0xEF){ int cci=op2&0xF; if(cci==8||cc(cci)){ pushPC(); reg.setPC(addr&0xFFFFFF); } return; }
 
         throw new CpuException(String.format("Unhandled zz3 mem-op2=0x%02X (pfx=0x%02X addr=0x%06X) at PC=%06X",op2,pfx,addr,reg.getPC()));
     }
@@ -1090,40 +1100,39 @@ public class Cpu {
             if(reg.flagC()) a-=0x60;
         }
         a&=0xFF; reg.setA(a); setSZ(a,1); reg.setFlagV((Integer.bitCount(a)&1)==0);
-        cycles+=4;
     }
 
     // ── NORMAL prefix (0x01) ──────────────────────────────────────────────────
     private void execNormal() {
         int op2=fetch8();
         // LDAR xrr, PC+d16 (0x00..0x07 = XWA..XSP)
-        if(op2<=0x07){ int d=se16(fetch16()); reg.setDword32(op2,(reg.getPC()+d)&0xFFFFFF); cycles+=8; return; }
+        if(op2<=0x07){ int d=se16(fetch16()); reg.setDword32(op2,(reg.getPC()+d)&0xFFFFFF); return; }
         // DAA / EXTZ / EXTS
         if(op2==0x10){ execDAA(); return; }
         if(op2>=0x12&&op2<=0x13){
             // EXTZ/EXTS for special registers
-            cycles+=4; return;
+            return;
         }
         // SWI via NORMAL prefix: 0x01 (F8+n) = SWI n
         if(op2>=0xF8){ execSWI(op2-0xF8); return; }
         // Unknown NORMAL sub-opcodes: treat as NOP
-        cycles+=4;
     }
 
     // ── SWI ───────────────────────────────────────────────────────────────────
     private void execSWI(int n) {
         if(swiHandler!=null) swiHandler.handle(n,reg,mem);
-        cycles+=16;
     }
 
     // ── Main decode ───────────────────────────────────────────────────────────
     public void step() {
         if(halted) return;
         long cyclesBefore = cycles;
-        mem.beginInstruction(cyclesBefore);
-        try {
         int startPC=reg.getPC();
-        mem.setInstructionAddress(startPC);
+        fetchCount = 0;
+        shiftCountUsed = 0;
+        blockIterations = 0;
+        mem.beginInstruction(cyclesBefore, startPC);
+        try {
         int op=fetch8();
         if(trace) System.out.printf("[%06X] op=%02X  %s%n",startPC,op,reg);
 
@@ -1150,82 +1159,119 @@ public class Cpu {
 
         // Standalone opcodes
         switch(op) {
-            case 0x00 -> cycles+=4;                                               // NOP
+            case 0x00 -> { }                                               // NOP
             case 0x01 -> execNormal();                                            // NORMAL prefix
-            case 0x02 -> { push16(reg.getSR()); cycles+=8; }                      // PUSH SR
-            case 0x03 -> { reg.setSR(pop16()); cycles+=8; }                       // POP SR
-            case 0x04 -> cycles+=4;                                               // MIN (ignored, we run in MAX mode)
-            case 0x05 -> { halted=true; cycles+=4; }                              // HALT
-            case 0x06 -> { fetch8(); cycles+=8; }                                 // EI n / DI
-            case 0x07 -> { reg.setPC(popPC()); reg.setSR(pop16()); cycles+=12; }  // RETI
+            case 0x02 -> { push16(reg.getSR()); }                      // PUSH SR
+            case 0x03 -> { reg.setSR(pop16()); }                       // POP SR
+            case 0x04 -> { }                                               // MIN (ignored, we run in MAX mode)
+            case 0x05 -> { halted=true; }                              // HALT
+            case 0x06 -> { fetch8(); }                                 // EI n / DI
+            case 0x07 -> { reg.setPC(popPC()); reg.setSR(pop16()); }  // RETI
             // 0x08-0x0D: LD (n8),imm / PUSH imm / INCF / DECF. Verified against asl -L
             // listings (as/bin/asl.exe) and ngpc_disasm.py: the transpiler never emits
             // these forms (it assembles `add xsp,N` as EF C8 <imm32>, and uses no raw
             // push-imm), so the earlier ADD-XSP/PUSH-(n16) decodes were dead guesses.
             // cc900 emits pushw/incf/decf heavily.
-            case 0x08 -> { int a=fetch8()&0xFF; int v=fetch8(); mem.writeByte(a,v); cycles+=8; } // LDB (n8), i8
-            case 0x09 -> { int v=fetch8()&0xFF; push16(v); cycles+=6; }           // PUSH #imm8: WORD push (XSP-=2), imm zero-extended. cc900's stack discipline (bomberman) requires SP-=2; 09/0B differ only in immediate width, both push a word.
-            case 0x0A -> { int a=fetch8()&0xFF; int v=fetch16()&0xFFFF; mem.writeWord(a,v); cycles+=10; } // LDW (n8), i16
-            case 0x0B -> { int v=fetch16()&0xFFFF; push16(v); cycles+=8; }        // PUSHW #imm16
-            case 0x0C -> { reg.setBank((reg.bank()+1)&3); cycles+=4; }            // INCF: RFP+1 (RFP2 fixed 0)
-            case 0x0D -> { reg.setBank((reg.bank()-1)&3); cycles+=4; }            // DECF: RFP-1
-            case 0x0E -> { reg.setPC(popPC()); cycles+=12; }                      // RET
-            case 0x0F -> { int d=se16(fetch16()); int ret=popPC(); reg.setXSP(reg.getXSP()+d); reg.setPC(ret); cycles+=12; } // RETD d16
+            case 0x08 -> { int a=fetch8()&0xFF; int v=fetch8(); mem.writeByte(a,v); } // LDB (n8), i8
+            case 0x09 -> { int v=fetch8()&0xFF; push16(v); }           // PUSH #imm8: WORD push (XSP-=2), imm zero-extended. cc900's stack discipline (bomberman) requires SP-=2; 09/0B differ only in immediate width, both push a word.
+            case 0x0A -> { int a=fetch8()&0xFF; int v=fetch16()&0xFFFF; mem.writeWord(a,v); } // LDW (n8), i16
+            case 0x0B -> { int v=fetch16()&0xFFFF; push16(v); }        // PUSHW #imm16
+            case 0x0C -> { reg.setBank((reg.bank()+1)&3); }            // INCF: RFP+1 (RFP2 fixed 0)
+            case 0x0D -> { reg.setBank((reg.bank()-1)&3); }            // DECF: RFP-1
+            case 0x0E -> { reg.setPC(popPC()); }                      // RET
+            case 0x0F -> { int d=se16(fetch16()); int ret=popPC(); reg.setXSP(reg.getXSP()+d); reg.setPC(ret); } // RETD d16
             // 0x10-0x1F: misc CPU control (confirmed + PDF-derived)
-            case 0x10 -> cycles+=4;                                               // NOP alt / reserved
-            case 0x11 -> cycles+=4;                                               // NOP alt / reserved
-            case 0x12 -> { reg.setFlagC(false); cycles+=4; }                     // RCF
-            case 0x13 -> { reg.setFlagC(true);  cycles+=4; }                     // SCF
-            case 0x14 -> { reg.setFlagC(!reg.flagC()); cycles+=4; }              // CCF
-            case 0x15 -> { reg.setFlagC(reg.flagZ());  cycles+=4; }              // ZCF
-            case 0x16 -> { push16(reg.getA() | (reg.getF() << 8)); cycles+=6; } // PUSH A (or PUSH AF)
-            case 0x17 -> { reg.setBank(fetch8()&3); cycles+=4; }                  // LDF n
-            case 0x18 -> cycles+=4;                                               // EX F,F' (no shadow regs — NOP)
-            case 0x19 -> { reg.setF(pop8()); cycles+=6; }                         // POP F (or alternate)
-            case 0x1A -> { reg.setPC(fetch16()&0xFFFF); cycles+=8; }              // JP #16
-            case 0x1B -> { reg.setPC(fetch24()); cycles+=8; }                     // JP #24
-            case 0x1C -> { int a=fetch16()&0xFFFF; pushPC(); reg.setPC(a); cycles+=14; } // CALL #16
-            case 0x1D -> { int a=fetch24(); pushPC(); reg.setPC(a); cycles+=14; }  // CALL #24
-            case 0x1E -> { int d=se16(fetch16()); pushPC(); reg.addPC(d); cycles+=14; } // CALR d16
-            case 0x1F -> { reg.setPC(reg.getXSP()&0xFFFFFF); cycles+=6; }        // JP (XSP)
+            case 0x10 -> { }                                               // NOP alt / reserved
+            case 0x11 -> { }                                               // NOP alt / reserved
+            case 0x12 -> { reg.setFlagC(false); }                     // RCF
+            case 0x13 -> { reg.setFlagC(true); }                     // SCF
+            case 0x14 -> { reg.setFlagC(!reg.flagC()); }              // CCF
+            case 0x15 -> { reg.setFlagC(reg.flagZ()); }              // ZCF
+            case 0x16 -> { push16(reg.getA() | (reg.getF() << 8)); } // PUSH A (or PUSH AF)
+            case 0x17 -> { reg.setBank(fetch8()&3); }                  // LDF n
+            case 0x18 -> { }                                               // EX F,F' (no shadow regs — NOP)
+            case 0x19 -> { reg.setF(pop8()); }                         // POP F (or alternate)
+            case 0x1A -> { reg.setPC(fetch16()&0xFFFF); }              // JP #16
+            case 0x1B -> { reg.setPC(fetch24()); }                     // JP #24
+            case 0x1C -> { int a=fetch16()&0xFFFF; pushPC(); reg.setPC(a); } // CALL #16
+            case 0x1D -> { int a=fetch24(); pushPC(); reg.setPC(a); }  // CALL #24
+            case 0x1E -> { int d=se16(fetch16()); pushPC(); reg.addPC(d); } // CALR d16
+            case 0x1F -> { reg.setPC(reg.getXSP()&0xFFFFFF); }        // JP (XSP)
             default   -> {
                 // LD byte_reg[r], #n  (0x20..0x27)
-                if(op>=0x20&&op<=0x27){ reg.setByteReg(op-0x20, fetch8()); cycles+=6; return; }
+                if(op>=0x20&&op<=0x27){ reg.setByteReg(op-0x20, fetch8()); return; }
                 // PUSH word_reg[r] (0x28..0x2F)
-                if(op>=0x28&&op<=0x2F){ push16(reg.getWord16(op-0x28)); cycles+=6; return; }
+                if(op>=0x28&&op<=0x2F){ push16(reg.getWord16(op-0x28)); return; }
                 // LD word_reg[r], #d16 (0x30..0x37)
-                if(op>=0x30&&op<=0x37){ reg.setWord16(op-0x30, fetch16()); cycles+=8; return; }
+                if(op>=0x30&&op<=0x37){ reg.setWord16(op-0x30, fetch16()); return; }
                 // PUSH dword_reg[r] (0x38..0x3F)
-                if(op>=0x38&&op<=0x3F){ push32(reg.getDword32(op-0x38)); cycles+=8; return; }
+                if(op>=0x38&&op<=0x3F){ push32(reg.getDword32(op-0x38)); return; }
                 // LD dword_reg[r], #d32 (0x40..0x47)
-                if(op>=0x40&&op<=0x47){ reg.setDword32(op-0x40, fetch32()); cycles+=12; return; }
+                if(op>=0x40&&op<=0x47){ reg.setDword32(op-0x40, fetch32()); return; }
                 // POP word_reg[r] (0x48..0x4F)
-                if(op>=0x48&&op<=0x4F){ reg.setWord16(op-0x48, pop16()); cycles+=6; return; }
+                if(op>=0x48&&op<=0x4F){ reg.setWord16(op-0x48, pop16()); return; }
                 // SWI n (0x50..0x57)
                 if(op>=0x50&&op<=0x57){ execSWI(op-0x50); return; }
                 // POP dword_reg[r] (0x58..0x5F)
-                if(op>=0x58&&op<=0x5F){ reg.setDword32(op-0x58, pop32()); cycles+=8; return; }
+                if(op>=0x58&&op<=0x5F){ reg.setDword32(op-0x58, pop32()); return; }
                 // JR cc, d8 (0x60..0x6F)
                 if(op>=0x60&&op<=0x6F){
                     int d=se8(fetch8());
-                    if(cc(op-0x60)){ reg.addPC(d); cycles+=8; } else cycles+=4;
+                    if(cc(op-0x60)){ reg.addPC(d); }
                     return;
                 }
                 // JRL cc, d16 (0x70..0x7F)
                 if(op>=0x70&&op<=0x7F){
                     int d=se16(fetch16());
-                    if(cc(op-0x70)){ reg.addPC(d); cycles+=10; } else cycles+=6;
+                    if(cc(op-0x70)){ reg.addPC(d); }
                     return;
                 }
                 throw new CpuException(String.format("Unknown opcode 0x%02X at PC=0x%06X",op,startPC));
             }
         }
         } finally {
-            long instructionStates = cycles - cyclesBefore;
-            cycles = cyclesBefore
-                + instructionStates * NgpcTiming.INSTRUCTION_STATE_SCALE
-                + mem.endInstruction();
+            cycles = cyclesBefore + settleInstruction(startPC);
         }
+    }
+
+    /**
+     * Duration of the instruction just executed, in clocks, following the C++ core's bus model:
+     * the instruction list gives execution states (x2 clocks), the bus model adds prefetch
+     * stalls and data-bus time. Block copies are billed per iteration instead (7n+1 states).
+     */
+    private int settleInstruction(int startPC) {
+        int dataClocks = mem.endInstruction();
+        BusModel bus = mem.bus();
+        int len = fetchCount;
+        int newPc = reg.getPC();
+        int op = mem.peekByte(startPC);
+        if (blockIterations > 0) {
+            int n = blockIterations;
+            int first = NgpcTiming.BLOCK_COPY_ITERATION + (n == 1 ? 2 : 0)
+                + blockCartBytes * NgpcTiming.BLOCK_CART_SOURCE_PER_BYTE;
+            int rest = n > 1 ? NgpcTiming.BLOCK_COPY_ITERATION * (n - 1) + 2
+                + (blockCartTotal - blockCartBytes) * NgpcTiming.BLOCK_CART_SOURCE_PER_BYTE : 0;
+            int total = bus.settle(startPC, len, first, 0, false, newPc);
+            bus.flush();
+            return total + rest;
+        }
+        boolean taken = newPc != ((startPC + len) & 0xFFFFFF) || (op >= 0x1A && op <= 0x1D);
+        int e = InsnCost.states(mem, startPC, len, taken, shiftCountUsed) * NgpcTiming.INSTRUCTION_STATE_SCALE;
+        if (op == 0xC7 || op == 0xD7 || op == 0xE7) e += NgpcTiming.INSTRUCTION_STATE_SCALE;
+        int total = bus.settle(startPC, len, e, dataClocks, taken, newPc);
+        lastDebug = bus.debugQueueIn + " " + e + " " + dataClocks;
+        if (len == 1 && op == 0x07) bus.returnFromInterrupt();
+        return total;
+    }
+
+    /**
+     * A harness delivered an interrupt (PC already points at the handler): bill the 18-state
+     * acceptance and the BIOS dispatch stub, and refill the prefetch queue at the handler, as
+     * the C++ core does.
+     */
+    public void interruptEntry() {
+        mem.bus().interruptEntry(reg.getPC());
+        cycles += NgpcTiming.IRQ_ENTRY_CYCLES + NgpcTiming.IRQ_BIOS_STUB_CYCLES;
     }
 
     public static class CpuException extends RuntimeException {

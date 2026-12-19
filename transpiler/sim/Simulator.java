@@ -220,7 +220,7 @@ public class Simulator {
                 if (vblEnabled && cycleCount >= nextVblCycle) {
                     nextVblCycle += cyclesPerVbl;
                     vblCount++;
-                    fireVbl(reg, mem, traceF, vblCount);
+                    fireVbl(cpu, reg, mem, traceF, vblCount);
                     if (wMask >= 0 && instrCount >= WATCH_WARMUP) {
                         int mapX  = mem.readWord(0x4000) & 0xFFFF;
                         int mapY  = mem.readWord(0x4006) & 0xFFFF;
@@ -530,7 +530,7 @@ public class Simulator {
      *   PC = pop32()   (4 bytes)
      *   SR = pop16()   (2 bytes)
      */
-    private static void fireVbl(Registers reg, Memory mem, boolean trace,
+    private static void fireVbl(Cpu cpu, Registers reg, Memory mem, boolean trace,
                                 long vblCount) {
         // Read the VBL handler address from the vector table (4-byte little-endian at 0x6FCC)
         int handlerAddr = mem.readDword(VBL_VECTOR_ADDR) & 0xFFFFFF;
@@ -553,6 +553,6 @@ public class Simulator {
         mem.writeDword(xsp, reg.getPC());
         reg.setXSP(xsp);
 
-        reg.setPC(handlerAddr);
+        reg.setPC(handlerAddr); cpu.interruptEntry();
     }
 }

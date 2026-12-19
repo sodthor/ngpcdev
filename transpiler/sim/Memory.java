@@ -24,13 +24,13 @@ public class Memory {
     private IoDevice io;
 
     // Timing is accumulated only while Cpu.step() executes. Debug/tool reads therefore
-    // do not perturb the emulated clock. The C++ core also models BIU prefetch overlap
-    // and measured block-copy costs; this compact simulator applies region costs additively.
-    private long accessWait;
+    // do not perturb the emulated clock. Data traffic is billed to the shared bus model
+    // (BusModel), which also owns instruction prefetch, as in the C++ core's bus_sim.
+    private final BusModel bus = new BusModel();
     private boolean timingEnabled;
     private boolean timingSuppressed;
     private boolean inVBlank;
-    private boolean executingFromCart;
+    private boolean inBlockCopy;
 
     // RAM consumption tracking
     private int minStackAddrSeen = 0x006F80;  // will be set by setStackBase(); conservative upper bound
@@ -51,15 +51,14 @@ public class Memory {
         return Region.UNMAPPED;
     }
 
-    void beginInstruction(long totalCycles) {
-        accessWait = 0;
-        timingEnabled = true;
-        inVBlank = NgpcTiming.isInVBlank(totalCycles);
-        executingFromCart = false;
-    }
+    BusModel bus() { return bus; }
 
-    void setInstructionAddress(int address) {
-        executingFromCart = regionOf(address) == Region.CART_ROM;
+    void beginInstruction(long totalCycles, int pc) {
+        timingEnabled = true;
+        timingSuppressed = false;
+        inBlockCopy = false;
+        inVBlank = NgpcTiming.isInVBlank(totalCycles);
+        bus.begin(pc);
     }
 
     boolean suppressTiming(boolean suppress) {
@@ -68,50 +67,66 @@ public class Memory {
         return old;
     }
 
-    long endInstruction() {
+    void setBlockCopy(boolean on) { inBlockCopy = on; }
+
+    /** Data-bus clocks of the instruction just executed; closes the instruction. */
+    int endInstruction() {
         timingEnabled = false;
         timingSuppressed = false;
-        long result = accessWait;
-        accessWait = 0;
-        return result;
+        inBlockCopy = false;
+        int d = bus.dataClocks();
+        bus.end();
+        return d;
     }
 
-    private void chargeDataAccess(int addr) {
-        if (!timingEnabled || timingSuppressed || !executingFromCart) return;
-        Region region = regionOf(addr);
-        if (region == Region.RAM || region == Region.CART_ROM) {
-            accessWait += NgpcTiming.DATA_ACCESS_CYCLES;
-            if (region == Region.CART_ROM) accessWait += NgpcTiming.CART_DATA_WAIT;
-        } else if (region == Region.BIOS) {
-            accessWait += NgpcTiming.BIOS_WAIT;
-        }
+    private static boolean writable(int addr) {
+        Region r = regionOf(addr);
+        return r == Region.IO_PAGE || r == Region.RAM || r == Region.K2GE || r == Region.VRAM;
     }
 
-    private void chargeDisplayWrite(int addr) {
-        if (!timingEnabled || timingSuppressed || inVBlank) return;
+    private void noteRead(int addr, int size) {
+        if (!timingEnabled || timingSuppressed) return;
+        for (int i = 0; i < size; i++) bus.note(addr + i, false);
         int a = addr & 0xFFFFFF;
-        if (a >= 0x8000 && a <= 0xBFFF)
-            accessWait += NgpcTiming.VRAM_WRITE_WAIT_PER_ACCESS;
+        if (a >= 0x9000 && a <= 0xBFFF && !inVBlank) bus.addDataClocks(NgpcTiming.VRAM_READ_WAIT);
     }
 
-    /** Instruction fetch; cartridge wait is charged per fetched byte. */
-    public int readFetchByte(int addr) {
-        if (timingEnabled && !timingSuppressed) {
-            Region region = regionOf(addr);
-            if (region == Region.CART_ROM) accessWait += NgpcTiming.CART_FETCH_WAIT_PER_BYTE;
-            else if (region == Region.BIOS) accessWait += NgpcTiming.BIOS_WAIT;
+    private void noteWrite(int addr, int size) {
+        if (!timingEnabled || timingSuppressed) return;
+        for (int i = 0; i < size; i++) {
+            if (writable(addr + i)) bus.note(addr + i, true);
         }
+        int a = addr & 0xFFFFFF;
+        if (!inBlockCopy && !inVBlank && a >= 0x8200 && a <= 0xBFFF)
+            bus.addDataClocks(NgpcTiming.VRAM_WRITE_WAIT);
+    }
+
+    /** Instruction fetch: billed by the bus model as prefetch, never as data. */
+    public int readFetchByte(int addr) {
         boolean old = timingSuppressed;
         timingSuppressed = true;
         try { return readByte(addr); }
         finally { timingSuppressed = old; }
     }
 
+    /** Side-effect-free read of code bytes for timing classification. */
+    int peekByte(int addr) {
+        addr &= 0xFFFFFF;
+        if (addr >= 0x200000) {
+            int off = addr - 0x200000;
+            return off < cartRom.length ? cartRom[off] & 0xFF : 0xFF;
+        }
+        if (addr >= 0x4000 && addr <= 0x6F7F) return workRam[addr - 0x4000] & 0xFF;
+        if (addr >= 0x7000 && addr <= 0x7FFF) return soundRam[addr - 0x7000] & 0xFF;
+        if (addr >= 0x8000 && addr <= 0xBFFF) return videoRam[addr - 0x8000] & 0xFF;
+        return 0xFF;
+    }
+
     // ---- read ----
 
     public int readByte(int addr) {
         addr &= 0xFFFFFF;
-        chargeDataAccess(addr);
+        noteRead(addr, 1);
         if (addr >= 0x200000) {
             int off = addr - 0x200000;
             return off < cartRom.length ? cartRom[off] & 0xFF : 0xFF;
@@ -145,7 +160,7 @@ public class Memory {
     }
 
     public int readWord(int addr) {
-        chargeDataAccess(addr);
+        noteRead(addr, 2);
         boolean old = timingSuppressed;
         timingSuppressed = true;
         try { return readByte(addr) | (readByte(addr + 1) << 8); }
@@ -153,7 +168,7 @@ public class Memory {
     }
 
     public int readDword(int addr) {
-        chargeDataAccess(addr);
+        noteRead(addr, 4);
         boolean old = timingSuppressed;
         timingSuppressed = true;
         try { return readWord(addr) | (readWord(addr + 2) << 16); }
@@ -164,8 +179,7 @@ public class Memory {
 
     public void writeByte(int addr, int v) {
         addr &= 0xFFFFFF; v &= 0xFF;
-        chargeDataAccess(addr);
-        chargeDisplayWrite(addr);
+        noteWrite(addr, 1);
         if (addr >= 0x200000) return;               // ROM write-protected
         if (addr < 0x100) {
             if (io != null) io.write(addr, v);
@@ -194,8 +208,7 @@ public class Memory {
     }
 
     public void writeWord(int addr, int v) {
-        chargeDataAccess(addr);
-        chargeDisplayWrite(addr);
+        noteWrite(addr, 2);
         boolean old = timingSuppressed;
         timingSuppressed = true;
         try { writeByte(addr, v & 0xFF); writeByte(addr + 1, (v >> 8) & 0xFF); }
@@ -203,8 +216,7 @@ public class Memory {
     }
 
     public void writeDword(int addr, int v) {
-        chargeDataAccess(addr);
-        chargeDisplayWrite(addr);
+        noteWrite(addr, 4);
         boolean old = timingSuppressed;
         timingSuppressed = true;
         try { writeWord(addr, v & 0xFFFF); writeWord(addr + 2, (v >>> 16) & 0xFFFF); }

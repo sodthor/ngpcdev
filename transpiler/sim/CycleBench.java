@@ -117,7 +117,7 @@ public final class CycleBench {
                     xsp -= 2; memory.writeWord(xsp, registers.getSR());
                     xsp -= 4; memory.writeDword(xsp, registers.getPC());
                     registers.setXSP(xsp);
-                    registers.setPC(handler);
+                    registers.setPC(handler); cpu.interruptEntry();
                     inIsr = true;
                 }
                 vbl++;
