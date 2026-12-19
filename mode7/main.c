@@ -270,8 +270,7 @@ void __interrupt myHBL()
     __asm("    andb (TRUN),08eh");
  	__asm("    reti");
 #else
-    //if (RAS_Y == 76) // 64 + WIN_Y
-    	SCR2_X = 240; // Track dx
+   	SCR2_X = 240; // Track dx
 #ifdef NGPCRAFT
     TRUN &= 0x8e;
 #else
@@ -285,7 +284,7 @@ void setHBLTimer()
 #ifdef NGPCRAFT
     TRUN &= 0x8e;
     T01MOD = 0;
-    TREG0 = 76;
+    TREG0 = 85;
     __asm("ldb rw3,4");
     __asm("ldb rb3,3");
     __asm("ldb rc3,2");
@@ -293,12 +292,11 @@ void setHBLTimer()
 #elif defined(CLANG)
     __asm("andb (TRUN),08eh");
     __asm("ldb  (TMOD),0");
-    __asm("ldb  (TREG0),76");
+    __asm("ldb  (TREG0),85");
     __asm("ldb  rw3,4");
     __asm("ldb  rb3,3");
     __asm("ldb  rc3,2");
     __asm("swi  1");
-//    __asm("orb  (TRUN),1");
 #else
     __asm("TRUN          equ 0x0020");
     __asm("T01MOD        equ 0x0024");
@@ -306,12 +304,11 @@ void setHBLTimer()
     __asm("VECT_INTLVSET equ 0x4");
     __asm("andb (TRUN),0x8e");
     __asm("ldb  (T01MOD),0x00");
-    __asm("ldb  (TREG0),0x4c");
+    __asm("ldb  (TREG0),0x55");
     __asm("ldb  rw3,VECT_INTLVSET");
     __asm("ldb  rb3,0x03");
     __asm("ldb  rc3,0x02");
     __asm("swi  1");
-//    __asm("orb  (TRUN),0x1");
 #endif
 }
 
