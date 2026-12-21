@@ -23,6 +23,9 @@ public final class RomFunctionDiff {
         for (int a = 0x4000; a < 0x6000; a++) m.writeByte(a, rnd.nextInt(256));
         for (int a = 0x6f80; a < 0x7000; a++) m.writeByte(a, rnd.nextInt(256));
         for (int a = 0x8000; a < 0x8100; a++) m.writeByte(a, rnd.nextInt(256));
+        // -Dzero=6f85,...: bytes forced to zero after randomisation (e.g. flags that divert into endless loops).
+        for (String z : System.getProperty("zero", "").split(","))
+            if (!z.isBlank()) m.writeByte(Integer.parseInt(z.strip(), 16), 0);
         for (int bank = 0; bank < 4; bank++) for (int pair = 0; pair < 4; pair++) r.setBankGP32(bank, pair, rnd.nextInt());
         r.setXIX(rnd.nextInt()); r.setXIY(rnd.nextInt()); r.setXIZ(rnd.nextInt());
         for (String name : clamp) {
@@ -30,6 +33,11 @@ public final class RomFunctionDiff {
             if (a != null) m.writeByte(a, rnd.nextInt(17));
         }
         r.setXSP(0x6b00); m.writeDword(0x6b00, 0x20fff0);
+        // -Dreti=true: interrupt frame (return PC below the SR word), so reti lands on the sentinel at XSP 0x6b04.
+        if (Boolean.getBoolean("reti")) {
+            r.setXSP(0x6afe); m.writeDword(0x6afe, 0x20fff0); m.writeWord(0x6b02, r.getSR());
+            r.setSR(r.getSR() | 0x7000);
+        }
         int[] entryRegs = new int[4 * 4 + 4];
         for (int bank = 0; bank < 4; bank++) for (int pair = 0; pair < 4; pair++) entryRegs[bank * 4 + pair] = r.getBankGP32(bank, pair);
         entryRegs[16] = r.getXIX(); entryRegs[17] = r.getXIY(); entryRegs[18] = r.getXIZ(); entryRegs[19] = 0x6b04;
