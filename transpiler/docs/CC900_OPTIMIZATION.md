@@ -17,7 +17,7 @@ translates back. Anything it cannot model is passed through untouched.
 java -cp <classes> AsmOptimizer --dialect cc900 [--passes a,b|none] [-v] in.asm [out.asm] [--pre-opt-output pre.asm]
 ```
 
-- No `--passes`: `AsmOptimizerCc900.DEFAULT_PASSES` — twenty-one passes reviewed across all eight cc900 projects in
+- No `--passes`: `AsmOptimizerCc900.DEFAULT_PASSES` — thirty-one passes reviewed across all eight cc900 projects in
   this repo: the original 7 (`eliminateRedundantRegReload`, `foldPushImmediate`, `foldDirectLoadCopies`,
   `foldComputedRegisterCopies`, `foldByteLoadsToHighLanes`, `mergeConsecutiveImmediateOps`,
   `foldAddSubToIncDec[cfg]`), 13 bank-0 dataflow/peephole passes (`narrowDeadUpperImmediateLoads`,
@@ -27,7 +27,16 @@ java -cp <classes> AsmOptimizer --dialect cc900 [--passes a,b|none] [-v] in.asm 
   `foldPushRegistersAndStack`, `foldPushMemory`), plus `promoteCc900StackSlots` (`AsmOptimizerCc900StackAlloc`),
   which promotes hot non-escaped local frame slots and read-only incoming stack arguments into callee-saved
   bank-1/bank-2 registers (`XWA1..XHL2` / `RWA1..RHL2` / `QWA1..QHL2` / `RA1..QH2`, pushed at entry and popped
-  before every `ret`) or already-saved bank-0 `QIZ`.
+  before every `ret`) or already-saved bank-0 `QIZ`. A December 2026 sweep (each pipeline pass added alone to the
+  defaults, XENON + PDROMS3) added ten more that change cc900 code: `cleanupRegisterValuesAndSaves`,
+  `selectFlagDeadMasks`, `foldCommutativeAluIntoReg`, `foldLoadIntoImmediateCompare`,
+  `narrowDeadHighByteStackLoads`, `eliminateDeadZeroExtensions[late]`, `forwardAvailablePointerCopy[late]`,
+  `foldIndirectAluOperand`, `eliminateKnownRegisterAssignments[late]`, `eliminateRedundantZeroTests`
+  (XENON −136 B, PDROMS3 −64 B; XenonSync cc900 vs cc900-opt identical over 4000 frames, 415.2M → 404.9M
+  cycles; `Cc900RomDiff` PASS). `promoteShortByteTempToW` changes code but not for the better (`add A,A` →
+  `ld W,A ; add A,W`) and stays out. The other LLVM-pattern passes (frame-slot promotion, register-home
+  arithmetic/`lda`, constant-store regrouping, return-tail merging, memory dec/zero-test, …) find no site in cc900
+  output.
 - `--passes none`: translate and re-emit only. The result assembles to the same code as the input.
 - Unknown passes, and passes in `REJECTED_PASSES`, are refused. The tool exits with code 2 and writes nothing
   when any internal check fails (lost or reordered verbatim block, undefined jump target, unknown symbol).
