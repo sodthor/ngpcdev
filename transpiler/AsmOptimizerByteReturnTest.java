@@ -4,6 +4,69 @@ import java.util.*;
 public final class AsmOptimizerByteReturnTest {
     private static int checks;
     private static void require(boolean ok, String message) { checks++; if (!ok) throw new AssertionError(message); }
+
+    private static void frameSlotPromotionAndMaskChecks() {
+        // A 4-byte frame that is only one plain register slot becomes push/pop of a free register.
+        var frame = List.of(AsmPatterns.BANK_ZERO_ABI, "_slot:", "\tdec 4, xsp", "\tld xwa, (_seed)",
+            "\tld (xsp+0), xwa", "\tld xwa, 100", "\tpush xwa", "\tld xwa, (xsp+4)", "\tld (_out), xwa",
+            "\tinc 4, xsp", "\tinc 4, xsp", "\tret");
+        var promoted = AsmPatterns.promoteFrameSlotsToSavedRegisters(frame);
+        require(promoted.contains("\tpush xde") && promoted.contains("\tpop xde")
+            && promoted.contains("\tld xde, xwa") && promoted.contains("\tld xwa, xde")
+            && promoted.stream().noneMatch(s -> s.contains("(xsp+")), "frame slot promoted: " + promoted);
+        // A byte read inside the slot keeps it in memory.
+        var partial = new java.util.ArrayList<>(frame); partial.add(8, "\tld b, (xsp+5)");
+        require(AsmPatterns.promoteFrameSlotsToSavedRegisters(partial).equals(partial), "partial slot access kept");
+        // A register the body uses cannot host the slot.
+        var busy = new java.util.ArrayList<>(frame);
+        for (String reg : List.of("xde", "xbc", "xiy", "xix")) busy.add(3, "\tld " + reg + ", 0");
+        require(AsmPatterns.promoteFrameSlotsToSavedRegisters(busy).equals(busy), "no free register");
+
+        // Interrupt handler (reti) after a fenced function: the slot read by an ALU op moves into a
+        // saved register; a no-return call (self loop after it) does not block the promotion.
+        var isr = List.of(AsmPatterns.BANK_ZERO_ABI, AsmOptimizer.PROTECTED_END + " prev", "", "_isr:",
+            "\tpush xwa", "\tpush xhl", "\tdec 4, xsp", "\tld a, (06f85h)", "\tor a, a", "\tjr Z, .Lok",
+            "\tcalr _halt", ".Lspin:", "\tjr .Lspin", ".Lok:", "\tld wa, (_teta)", "\tld (xsp+0), wa",
+            "\tld wa, (_x)", "\tadd wa, (xsp+0)", "\tld (_out), wa", "\tadd xsp, 4", "\tpop xhl", "\tpop xwa", "\treti",
+            "_halt:", "\tld xix, (_vec)", "\tcall xix", "\tret");
+        var isrOut = AsmPatterns.compactPrivateLeafFrames(AsmPatterns.promoteFrameSlotsToSavedRegisters(isr));
+        require(isrOut.contains("\tld hl, wa") && isrOut.contains("\tadd wa, hl")
+            && isrOut.stream().noneMatch(s -> s.contains("xsp")), "interrupt frame slot promoted: " + isrOut);
+
+        // Dead store before a call whose callee has an `unreachable` trap (jp 0ffffh), an index-register
+        // ldir and a frame release merged with its own call-argument cleanup.
+        var callee = new java.util.ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_caller:", "\tpush xbc", "\tdec 4, xsp",
+            "\tld (xsp+0), a", "\tpushw 1", "\tcalr _cal", "\tinc 2, xsp", "\tinc 4, xsp", "\tpop xbc", "\tret",
+            "_cal:", "\tpush xix", "\tpush xiy", "\tadd xsp, -4\t; frame: 4 bytes, escaped: 4", "\tcpb (xsp+16), 0",
+            "\tjr NZ, .Lgo", "\tjp 0ffffh", ".Lgo:", "\tlda xiy, xsp+0", "\tld xix, _buf", "\tld bc, 4",
+            "\tldir (xix+), (xiy+)", "\tpushw 0", "\tcalr _leaf2", "\tadd xsp, 6", "\tpop xiy", "\tpop xix", "\tret",
+            "_leaf2:", "\tret"));
+        require(!AsmPatterns.eliminateDeadPrivateStackStores(callee).contains("\tld (xsp+0), a"), "dead store before proven call");
+        callee.set(15, "\tcpb (xsp+20), 0");
+        require(AsmPatterns.eliminateDeadPrivateStackStores(callee).contains("\tld (xsp+0), a"), "callee reading caller frame keeps store");
+
+        var mask = List.of(AsmPatterns.BANK_ZERO_ABI, "_mask:", "\tand bc, 0fffh", "\tld (_out), bc", "\tcp a, 1", "\tret");
+        require(AsmPatterns.selectFlagDeadMasks(mask).contains("\tand b, 0fh"), "high-byte mask narrowed");
+
+        // Operate on the home register instead of copy / op / copy back.
+        var home = List.of(AsmPatterns.BANK_ZERO_ABI, "_home:", "\tld wa, bc", "\tand w, 0fh", "\tld bc, wa",
+            "\tld xwa, 0", "\tld (_out), bc", "\tret");
+        var inPlace = AsmPatterns.foldRegisterHomeArithmetic(home);
+        require(inPlace.contains("\tand b, 0fh") && inPlace.size() == home.size() - 2, "in-place op: " + inPlace);
+        var live = new java.util.ArrayList<>(home); live.set(5, "\tld (_t), wa");
+        require(AsmPatterns.foldRegisterHomeArithmetic(live).equals(live), "copy still read");
+
+        // ld + add -> lda only when the 24-bit sum is provably an address.
+        var gep = List.of(AsmPatterns.BANK_ZERO_ABI, "_gep:", "\tld xhl, xbc", "\tadd xhl, 38 " + AsmPatterns.POINTER_SUM_MARKER,
+            "\tpush xhl", "\tcp a, 1", "\tret");
+        require(AsmPatterns.foldRegisterHomeArithmetic(gep).stream().anyMatch(s -> s.startsWith("\tlda xhl, (xbc+38)")), "gep lda");
+        var plain = new java.util.ArrayList<>(gep); plain.set(3, "\tadd xhl, 38");
+        require(AsmPatterns.foldRegisterHomeArithmetic(plain).equals(plain), "integer sum stays add");
+        var based = new java.util.ArrayList<>(plain); based.set(4, "\tld a, (xhl+2)"); based.add(5, "\tld xhl, 0");
+        require(AsmPatterns.foldRegisterHomeArithmetic(based).contains("\tlda xhl, (xbc+38)"), "address-only use lda");
+        var flags = new java.util.ArrayList<>(gep); flags.set(5, "\tjr C, _gep");
+        require(AsmPatterns.foldRegisterHomeArithmetic(flags).equals(flags), "carry read keeps add");
+    }
     private static List<String> fixture(String source, String temp, String dest, String zero) {
         return new ArrayList<>(List.of(AsmPatterns.BANK_ZERO_ABI, "_caller:", "\tcall _leaf",
             "\tld (04000h), " + dest, "\tld " + temp + ", 0", "\tld " + zero + ", 0", "\tcp " + dest + ", 0", "\tret",
@@ -11,6 +74,7 @@ public final class AsmOptimizerByteReturnTest {
             "\tld " + temp + ", " + source, "\tld " + dest + ", " + temp, "\tpop xix", "\tret"));
     }
     public static void main(String[] args) throws Exception {
+        frameSlotPromotionAndMaskChecks();
         for (String[] roles : List.of(new String[]{"b", "a", "l", "w"}, new String[]{"c", "e", "h", "d"},
                 new String[]{"d", "l", "a", "h"})) {
             var input = fixture(roles[0], roles[1], roles[2], roles[3]); var output = AsmPatterns.foldByteReturnCopies(input);
@@ -34,11 +98,142 @@ public final class AsmOptimizerByteReturnTest {
         require(AsmPatterns.foldByteReturnCopies(noCaller).equals(noCaller), "no caller ABI guessed");
         shiftAndStackChecks(Arrays.asList(args).contains("--assemble"));
         copyThroughTemporaryChecks();
+        reachingLoadCoalescingChecks();
+        singleLoadLeafInliningChecks();
+        zeroTestFoldChecks();
+        lateCleanupChecks();
         if (Arrays.asList(args).contains("--assemble")) {
             assembled();
             assembledCopyThroughTemporary();
         }
         System.out.println("AsmOptimizerByteReturnTest: PASS (" + checks + " checks)");
+    }
+    private static void reachingLoadCoalescingChecks() {
+        List<String> base = List.of(AsmPatterns.BANK_ZERO_ABI, "_f:", AsmPatterns.BYTE_RETURN_ABI, "\tpush de",
+            "\tcp a, 3", "\tjr C, .Lz", "\tld e, (04000h)", "\tjr .Lj", ".Lz:", "\tld e, 0", ".Lj:",
+            "\tld l, e", "\tpop de", "\tret");
+        var out = AsmPatterns.coalesceCopiesWithReachingLoads(base);
+        require(out.contains("\tld l, (04000h)") && out.contains("\tld l, 0") && !out.contains("\tld l, e"),
+            "reaching loads write the copy destination");
+        require(AsmPatterns.coalesceCopiesWithReachingLoads(out).equals(out), "coalescing fixed point");
+        var saves = AsmPatterns.removeUnusedRegisterSaves(out);
+        require(!saves.contains("\tpush de") && !saves.contains("\tpop de"), "freed save removed");
+        for (int[] at : new int[][]{{7, 0}, {12, 1}}) {
+            var blocked = new ArrayList<>(base);
+            blocked.add(at[0], at[1] == 0 ? "\tld (04004h), l" : "\tld (04004h), e");
+            require(AsmPatterns.coalesceCopiesWithReachingLoads(blocked).equals(blocked),
+                at[1] == 0 ? "destination read before copy" : "source live after copy");
+        }
+        var conditional = new ArrayList<>(base); conditional.set(7, "\tjr nz, .Lj");
+        require(AsmPatterns.coalesceCopiesWithReachingLoads(conditional).equals(conditional), "branching definition path");
+        var undefined = new ArrayList<>(base); undefined.set(5, "\tjr C, .Lj");
+        require(AsmPatterns.coalesceCopiesWithReachingLoads(undefined).equals(undefined), "path without definition");
+        var escaped = new ArrayList<>(base); escaped.add("\tdd .Lj");
+        require(AsmPatterns.coalesceCopiesWithReachingLoads(escaped).equals(escaped), "label referenced outside jumps");
+        var self = new ArrayList<>(base); self.set(6, "\tld e, l");
+        out = AsmPatterns.coalesceCopiesWithReachingLoads(self);
+        require(!out.contains("\tld l, l") && !out.contains("\tld e, l") && out.contains("\tld l, 0"), "self copy deleted");
+        List<String> early = List.of(AsmPatterns.BANK_ZERO_ABI, "_g:", "\tcp a, 3", "\tjr C, .Le", "\tld l, 1", "\tret",
+            ".Le:", "\tpush bc", "\tld c, 2", "\tld l, c", "\tpop bc", "\tret");
+        require(AsmPatterns.calleePreservesBytes(early, "_g", AsmPatterns.registerBytes("ix"), new HashSet<>()),
+            "early-return leaf preserves untouched lanes");
+        require(!AsmPatterns.calleePreservesBytes(early, "_g", AsmPatterns.registerBytes("c"), new HashSet<>()),
+            "early-return leaf push/pop counts as a touch");
+        var conditionalRet = new ArrayList<>(early); conditionalRet.set(5, "\tret nz");
+        require(!AsmPatterns.calleePreservesBytes(conditionalRet, "_g", AsmPatterns.registerBytes("ix"), new HashSet<>()),
+            "conditional return not summarized");
+    }
+    private static void lateCleanupChecks() {
+        // Redundant zero test across a join: b unchanged, flags untouched by loads/stores.
+        List<String> fps = List.of(AsmPatterns.BANK_ZERO_ABI, "_f:", "\tld a, b", "\tor a, a", "\tjr Z, .L1",
+            "\tld wa, 2", "\tjr .L2", ".L1:", "\tld wa, 3", ".L2:", "\tld (_x), a", "\tld a, b", "\tor a, a",
+            "\tjr Z, .L3", "\tld wa, 4", ".L3:", "\tld wa, 5", "\tcp l, 0", "\tret");
+        var out = AsmPatterns.eliminateRedundantZeroTests(fps);
+        require(out.stream().filter(l -> l.equals("\tor a, a")).count() == 1 && out.stream().filter(l -> l.equals("\tld a, b")).count() == 1,
+            "second test and its copy removed");
+        var changed = new ArrayList<>(fps); changed.set(10, "\tld b, (_x)");
+        require(AsmPatterns.eliminateRedundantZeroTests(changed).equals(changed), "b rewritten keeps test");
+        var flags = new ArrayList<>(fps); flags.set(10, "\tadd a, 1");
+        require(AsmPatterns.eliminateRedundantZeroTests(flags).equals(flags), "flag write keeps test");
+        var external = new ArrayList<>(fps); external.add("\tdd .L2");
+        require(AsmPatterns.eliminateRedundantZeroTests(external).equals(external), "unknown entry keeps test");
+
+        // Duplicate return tail: the jump-only block is deleted and its jump retargeted.
+        List<String> tails = List.of(AsmPatterns.BANK_ZERO_ABI, "_g:", "\tpush ix", "\tcp a, 0", "\tjr NZ, .Le",
+            "\tpush xbc", "\tpop xbc", "\tinc 4, xsp", "\tpop ix", "\tret", ".Le:", "\tinc 4, xsp", "\tpop ix", "\tret");
+        out = AsmPatterns.mergeDuplicateReturnTails(tails);
+        require(out.size() == tails.size() - 3 && out.get(4).equals("\tjrl NZ, .Ltail_le_0")
+            && out.get(7).equals(".Ltail_le_0:"), "return tail merged: " + out);
+        var fall = new ArrayList<>(tails); fall.set(9, "\tnop");
+        require(AsmPatterns.mergeDuplicateReturnTails(fall).equals(fall), "fall-through block kept");
+
+        // Constant stores through one base are grouped by value.
+        List<String> stores = List.of(AsmPatterns.BANK_ZERO_ABI, "_h:", "\tldb (xbc+55), 0", "\tld wa, 0ffffh",
+            "\tld (xbc+60), wa", "\tld (xbc+56), a", "\tld wa, 0", "\tld (xbc+57), a", "\tld a, 255", "\tld (xbc+38), a",
+            "\tld a, 0", "\tld (xbc+46), wa", "\tld a, 255", "\tld (xbc+39), a", "\tld a, 0", "\tld (xbc+48), wa", "\tret");
+        out = AsmPatterns.regroupConstantStores(stores);
+        require(out.equals(List.of(AsmPatterns.BANK_ZERO_ABI, "_h:", "\tld wa, 0ffffh", "\tld (xbc+38), wa",
+            "\tld (xbc+60), wa", "\tld (xbc+56), a", "\tld wa, 0", "\tld (xbc+46), wa", "\tld (xbc+48), wa",
+            "\tld (xbc+55), a", "\tld (xbc+57), a", "\tret")), "constant stores regrouped: " + out);
+        var device = new ArrayList<>(stores); device.add(2, "\tld xbc, 08c00h");
+        require(AsmPatterns.regroupConstantStores(device).equals(device), "constant base keeps store order");
+        var live = new ArrayList<>(stores); live.set(16, "\tld (_z), w"); live.add("\tret");
+        out = AsmPatterns.regroupConstantStores(live);
+        String lastLoad = out.stream().filter(l -> l.startsWith("\tld wa, ") || l.startsWith("\tld w, ")).reduce((x, y) -> y).orElse("");
+        require(!out.equals(live) && lastLoad.equals("\tld wa, 0"), "live final register value kept: " + out);
+    }
+
+    private static void zeroTestFoldChecks() {
+        List<String> dec = List.of(AsmPatterns.BANK_ZERO_ABI, "_f:", AsmPatterns.BYTE_RETURN_ABI, "\tld a, (xde+49)", "\tdec 1, a", "\tld (xde+49), a",
+            "\tor a, a", "\tjr Z, .L1", "\tcp l, 1", "\tret", ".L1:", "\tcp l, 2", "\tret");
+        var out = AsmPatterns.foldMemoryIncDecZeroTest(dec);
+        require(out.contains("\tdecb 1, (xde+49)") && !out.contains("\tor a, a"), "memory dec + zero test folded");
+        var live = new ArrayList<>(dec); live.set(11, "\tld (04000h), a");
+        require(AsmPatterns.foldMemoryIncDecZeroTest(live).equals(live), "live register keeps test");
+        var carry = new ArrayList<>(dec); carry.set(7, "\tjr C, .L1");
+        require(AsmPatterns.foldMemoryIncDecZeroTest(carry).equals(carry), "carry consumer keeps test");
+
+        List<String> cp = List.of(AsmPatterns.BANK_ZERO_ABI, "_g:", AsmPatterns.BYTE_RETURN_ABI, "\tld a, (_x)", "\tcp a, 0ffh", "\tjr Z, .L1",
+            "\tcp l, 1", "\tret", ".L1:", "\tcp l, 2", "\tret");
+        require(AsmPatterns.foldCompareAllOnesToInc(cp).contains("\tinc 1, a"), "cp 0ffh -> inc");
+        var cpLive = new ArrayList<>(cp); cpLive.set(9, "\tinc 1, a");
+        require(AsmPatterns.foldCompareAllOnesToInc(cpLive).equals(cpLive), "live register keeps cp");
+        var cpFlag = new ArrayList<>(cp); cpFlag.set(9, "\tadc a, 2");
+        require(AsmPatterns.foldCompareAllOnesToInc(cpFlag).equals(cpFlag), "carry read at target keeps cp");
+
+        List<String> add = List.of(AsmPatterns.BANK_ZERO_ABI, "_h:", "\tld w, a", "\tld a, (xsp+64)", "\tadd a, w",
+            "\tld (xsp+68), a", "\tld w, 0", "\tret");
+        require(AsmPatterns.foldCommutativeStackOperands(add).contains("\tadd a, (xsp+64)"), "commutative add folded");
+        var sub = new ArrayList<>(add); sub.set(4, "\tsub a, w");
+        require(AsmPatterns.foldCommutativeStackOperands(sub).equals(sub), "sub not commuted");
+    }
+
+    private static void singleLoadLeafInliningChecks() {
+        List<String> base = List.of(AsmPatterns.BANK_ZERO_ABI, "_caller:", "\tcall _leaf", "\tld (04000h), l", "\tret",
+            "", "_leaf:", AsmPatterns.BYTE_RETURN_ABI, "\tld l, (_g_x+1)", "\tret");
+        var previous = AsmPatterns.EXTERNAL_SYMBOLS.get();
+        try {
+            AsmPatterns.EXTERNAL_SYMBOLS.set(Set.of());
+            var out = AsmPatterns.inlineSingleLoadLeaves(base);
+            require(out.get(2).equals("\tld l, (_g_x+1)") && out.stream().noneMatch(l -> l.contains("_leaf")),
+                "call inlined and dead leaf deleted");
+            var escaped = new ArrayList<>(base); escaped.add(5, "\tdd _leaf");
+            out = AsmPatterns.inlineSingleLoadLeaves(escaped);
+            require(out.get(2).equals("\tld l, (_g_x+1)") && out.contains("_leaf:"), "address-taken leaf kept");
+            AsmPatterns.EXTERNAL_SYMBOLS.set(Set.of("_leaf"));
+            require(AsmPatterns.inlineSingleLoadLeaves(base).contains("_leaf:"), "included reference keeps leaf");
+            AsmPatterns.EXTERNAL_SYMBOLS.set(null);
+            require(AsmPatterns.inlineSingleLoadLeaves(base).contains("_leaf:"), "unknown includes keep leaf");
+            AsmPatterns.EXTERNAL_SYMBOLS.set(Set.of());
+            for (String body : List.of("\tld l, (xsp+4)", "\tld l, (xhl+1)", "\tinc 1, (_g_x)")) {
+                var other = new ArrayList<>(base); other.set(8, body);
+                require(AsmPatterns.inlineSingleLoadLeaves(other).equals(other), "not inlined: " + body);
+            }
+            var longer = new ArrayList<>(base); longer.add(9, "\tld a, l");
+            require(AsmPatterns.inlineSingleLoadLeaves(longer).equals(longer), "multi-instruction leaf kept");
+        } finally {
+            AsmPatterns.EXTERNAL_SYMBOLS.set(previous);
+        }
     }
     private static void copyThroughTemporaryChecks() {
         List<String> base = List.of(AsmPatterns.BANK_ZERO_ABI, "_f:", "\tld xwa, xhl", "\tld xde2, xwa",

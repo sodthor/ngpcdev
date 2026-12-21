@@ -5788,7 +5788,7 @@ public class Ir2Tlcs900 {
                 if (activeAddressAliases.containsKey(vname)) {
                     loadToXHL("%" + addressAliasBase.get(vname), "ptr", argOffsets);
                     int offset = addressAliasOffset.get(vname);
-                    if (offset != 0) emit("add xhl, " + offset);
+                    if (offset != 0) emitPointerOffset(offset);
                     xhlSlotName = null;
                     return;
                 }
@@ -5922,7 +5922,7 @@ public class Ir2Tlcs900 {
                 OptionalLong ceOff = constExprGepOffset(val.trim());
                 if (ceOff.isPresent()) {
                     emit("lda xhl, _" + constExprGepSymbol(val.trim()));
-                    if (ceOff.getAsLong() != 0) emit("add xhl, " + ceOff.getAsLong());
+                    if (ceOff.getAsLong() != 0) emitPointerOffset(ceOff.getAsLong());
                     xhlSlotName = null;
                     return;
                 }
@@ -6619,7 +6619,7 @@ public class Ir2Tlcs900 {
                     long off = ceOff.getAsLong();
                     loadToWA(valStr, irType, argOffsets);
                     emit("lda xhl, " + sym);
-                    if (off != 0) emit("add xhl, " + off);
+                    if (off != 0) emitPointerOffset(off);
                     if (bits <= 8)       emit("ld (xhl+0), a");
                     else if (bits <= 16) emit("ld (xhl+0), wa");
                     else                 emit("ld (xhl+0), xwa");
@@ -6947,7 +6947,7 @@ public class Ir2Tlcs900 {
                 String sym = "_" + constExprGepSymbol(srcStr.trim());
                 long off = ceOff.getAsLong();
                 emit("lda xhl, " + sym);
-                if (off != 0) emit("add xhl, " + off);
+                if (off != 0) emitPointerOffset(off);
                 if (bits <= 8)       { if (normalizeByte) emit("ld wa, 0"); emit("ld a, (xhl+0)"); }
                 else if (bits <= 16)   emit("ld wa, (xhl+0)");
                 else                   emit("ld xwa, (xhl+0)");
@@ -7331,7 +7331,7 @@ public class Ir2Tlcs900 {
                             finishGepIndexed(dst, value, 4);
                         } else {
                             long offset = Long.parseLong(value) * 4;
-                            if (offset != 0) emit("add xhl, " + offset);
+                            if (offset != 0) emitPointerOffset(offset);
                             gepStoreXHL(dst);
                         }
                         return;
@@ -7367,7 +7367,7 @@ public class Ir2Tlcs900 {
                 emit("lda xhl, _" + sym);
                 if (fOff != 0) {
                     emit("add xhl, xwa");
-                    emit("add xhl, " + fOff);
+                    emitPointerOffset(fOff);
                     gepStoreXHL(dst);
                 } else {
                     finishGepIndexed(dst, "%" + idx, esz);
@@ -7440,7 +7440,7 @@ public class Ir2Tlcs900 {
             if (m.find()) {
                 String sym = m.group(1).replaceAll(",$",""); int off = Integer.parseInt(m.group(2));
                 emit("lda xhl, _" + sym);
-                if (off != 0) emit("add xhl, " + off);
+                if (off != 0) emitPointerOffset(off);
                 gepStoreXHL(dst);
                 return;
             }
@@ -7469,7 +7469,7 @@ public class Ir2Tlcs900 {
             if (m.find()) {
                 String sym = m.group(1).replaceAll(",$",""); int n = Integer.parseInt(m.group(2));
                 emit("lda xhl, _" + sym);
-                if (n != 0) emit("add xhl, " + (n * 2));
+                if (n != 0) emitPointerOffset((n * 2));
                 gepStoreXHL(dst);
                 return;
             }
@@ -7497,7 +7497,7 @@ public class Ir2Tlcs900 {
             if (m.matches()) {
                 String sym = m.group(1).replaceAll(",$",""); int n = Integer.parseInt(m.group(2));
                 emit("lda xhl, _" + sym);
-                if (n != 0) emit("add xhl, " + (n * 4));
+                if (n != 0) emitPointerOffset((n * 4));
                 gepStoreXHL(dst);
                 return;
             }
@@ -7516,7 +7516,7 @@ public class Ir2Tlcs900 {
                 String sname = m.group(1), sym = m.group(2).replaceAll(",$",""); int n = Integer.parseInt(m.group(3));
                 int esz = structSize(sname);
                 emit("lda xhl, _" + sym);
-                if (n != 0) emit("add xhl, " + (n * esz));
+                if (n != 0) emitPointerOffset((n * esz));
                 gepStoreXHL(dst);
                 return;
             }
@@ -7539,7 +7539,7 @@ public class Ir2Tlcs900 {
             if (m.find()) {
                 String base = m.group(1).replaceAll(",$",""); int off = Integer.parseInt(m.group(2));
                 loadToXHL("%" + base, "ptr", argOffsets);
-                if (off != 0) emit("add xhl, " + off);
+                if (off != 0) emitPointerOffset(off);
                 gepStoreXHL(dst);
                 return;
             }
@@ -7562,7 +7562,7 @@ public class Ir2Tlcs900 {
                 String base = m.group(1).replaceAll(",$",""); int n = Integer.parseInt(m.group(2));
                 loadToXHL("%" + base, "ptr", argOffsets);
                 int byteOff = n * 2;
-                if (byteOff != 0) emit("add xhl, " + byteOff);
+                if (byteOff != 0) emitPointerOffset(byteOff);
                 gepStoreXHL(dst);
                 return;
             }
@@ -7582,7 +7582,7 @@ public class Ir2Tlcs900 {
                 String sname = m.group(1), base = m.group(2).replaceAll(",$",""); int fIdx = Integer.parseInt(m.group(3));
                 int fOff = structFieldOffset(sname, fIdx);
                 loadToXHL("%" + base, "ptr", argOffsets);
-                if (fOff != 0) emit("add xhl, " + fOff);
+                if (fOff != 0) emitPointerOffset(fOff);
                 gepStoreXHL(dst);
                 return;
             }
@@ -7609,13 +7609,13 @@ public class Ir2Tlcs900 {
                         loadToWA(idx, "i32", argOffsets);
                         if (esz != 1) emitMulImm(esz, false);
                         emit("lda xhl, _" + inner.symbol());
-                        if (inner.offset() != 0) emit("add xhl, " + inner.offset());
+                        if (inner.offset() != 0) emitPointerOffset(inner.offset());
                         emit("add xhl, xwa");
                         gepStoreXHL(dst);
                     } else {
                         long total = inner.offset() + Long.parseLong(idx) * esz;
                         emit("lda xhl, _" + inner.symbol());
-                        if (total != 0) emit("add xhl, " + total);
+                        if (total != 0) emitPointerOffset(total);
                         gepStoreXHL(dst);
                     }
                     return;
@@ -7713,7 +7713,7 @@ public class Ir2Tlcs900 {
                 emit("lda xhl, _" + base.substring(1));
                 if (constOff != 0) {
                     emit("add xhl, xwa");
-                    emit("add xhl, " + constOff);
+                    emitPointerOffset(constOff);
                     gepStoreXHL(dst);
                 } else {
                     finishGepIndexed(dst, idxTok, varStride);
@@ -7732,14 +7732,14 @@ public class Ir2Tlcs900 {
                     if (stride != 1) emitMulImm((int) stride, true);
                     emit("add xhl, xwa");
                 }
-                if (constOff != 0) emit("add xhl, " + constOff);
+                if (constOff != 0) emitPointerOffset(constOff);
                 gepStoreXHL(dst);
                 return true;
             }
             if (base.startsWith("@")) emit("lda xhl, _" + base.substring(1));
             else                      loadToXHL(base, "ptr", argOffsets);
             if (varIdxs.isEmpty()) {
-                if (constOff != 0) emit("add xhl, " + constOff);
+                if (constOff != 0) emitPointerOffset(constOff);
                 gepStoreXHL(dst);
                 return true;
             }
@@ -7765,7 +7765,7 @@ public class Ir2Tlcs900 {
                 if (varStride != 1) emitMulImm((int) varStride);
                 if (constOff != 0) {
                     emit("add xhl, xwa");
-                    emit("add xhl, " + constOff);
+                    emitPointerOffset(constOff);
                     gepStoreXHL(dst);
                 } else {
                     finishGepIndexed(dst, idxTok, varStride);
@@ -7778,7 +7778,7 @@ public class Ir2Tlcs900 {
                 if (stride != 1) emitMulImm((int) stride);
                 emit("add xhl, xwa");
             }
-            if (constOff != 0) emit("add xhl, " + constOff);
+            if (constOff != 0) emitPointerOffset(constOff);
             gepStoreXHL(dst);
             return true;
         }
@@ -11672,6 +11672,12 @@ public class Ir2Tlcs900 {
             if (useXIX) out.add("\tpop " + savedRegister("ix", ixSaveBits));
             if (useXDE) out.add("\tpop " + savedRegister("de", deSaveBits));
             if (useXBC) out.add("\tpop " + savedRegister("bc", bcSaveBits));
+        }
+
+        /** Constant GEP offset on XHL. The marker tells the optimizer the sum is a C
+         *  pointer, so a 24-bit LDA (Y+K) computes the same address. */
+        void emitPointerOffset(long offset) {
+            emit("add xhl, " + offset + " " + AsmPatterns.POINTER_SUM_MARKER);
         }
 
         void emit(String s) {

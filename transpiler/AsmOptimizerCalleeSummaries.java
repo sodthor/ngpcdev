@@ -56,6 +56,7 @@ final class AsmOptimizerCalleeSummaries {
     private static final Pattern ADDB_SUBB_IMM = Pattern.compile("(?:addb|subb) \\([^)]*\\), (?:[0-9]+|0[0-9a-f]+h)");
     private static final Pattern RET_OPS = Pattern.compile("ret|reti|retd");
     private static final Pattern JUMP_OPS = Pattern.compile("jr|jrl|jp");
+    private static final AsmPatterns.Instruction RET = new AsmPatterns.Instruction("ret", "", "");
 
     private static final ThreadLocal<AsmOptimizerCalleeSummaries> CURRENT = new ThreadLocal<>();
 
@@ -130,6 +131,10 @@ final class AsmOptimizerCalleeSummaries {
         return tokenCounts.getOrDefault(tokLower, 0);
     }
 
+    /** Symbol definitions (`name equ value`) emitted between or after functions; not code. */
+    private static final java.util.regex.Pattern EQU_DIRECTIVE =
+        java.util.regex.Pattern.compile("[\\w.$]+\\s+(?:equ|eval)\\s+.+");
+
     private static boolean isEndLine(String raw) {
         int i = 0, n = raw.length();
         while (i < n && Character.isWhitespace(raw.charAt(i))) i++;
@@ -158,7 +163,7 @@ final class AsmOptimizerCalleeSummaries {
         for (int i = s + 1; i < end; i++) {
             if (snapshot[i].startsWith(AsmOptimizer.PROTECTED_END)) break;
             String core = AsmPatterns.coreLower(snapshot[i]);
-            if (core.isEmpty()) continue;
+            if (core.isEmpty() || EQU_DIRECTIVE.matcher(core).matches()) continue;
             f.pos.add(i); f.cores.add(core);
             f.code.add(AsmPatterns.parseCore(core));
             if (AsmPatterns.hasUnstableBankOp(core)) f.bankStable = false;
@@ -269,10 +274,17 @@ final class AsmOptimizerCalleeSummaries {
         }
         int last = code.size() - 1;
         if (!code.get(last).equals(new AsmPatterns.Instruction("ret", "", ""))) return null;
-        for (int i = 0; i < last; i++) if (RET_OPS.matcher(code.get(i).op()).matches()) return null;
+        // Early plain RETs are exact exits only when nothing is restored on the
+        // way out; every PUSH/POP then counts as a touch, as does every other write.
+        boolean earlyReturn = false;
+        for (int i = 0; i < last; i++) {
+            if (!RET_OPS.matcher(code.get(i).op()).matches()) continue;
+            if (!code.get(i).equals(new AsmPatterns.Instruction("ret", "", ""))) return null;
+            earlyReturn = true;
+        }
         int saves = 0, savedBytes = 0;
         Set<String> savedLanes = new HashSet<>();
-        while (2 * (saves + 1) <= last && code.get(saves).op().equals("push")) {
+        while (!earlyReturn && 2 * (saves + 1) <= last && code.get(saves).op().equals("push")) {
             String reg = code.get(saves).left();
             Set<String> lb = AsmPatterns.registerBytes(reg);
             if (lb.isEmpty() || !code.get(last - 1 - saves).equals(new AsmPatterns.Instruction("pop", reg, ""))) break;
@@ -282,7 +294,7 @@ final class AsmOptimizerCalleeSummaries {
         }
         int body = saves, bodyEnd = last - saves, frame = 0;
         int frameDelta = body < bodyEnd ? AsmPatterns.saveStackAdjustment(code.get(body)) : 0;
-        if (frameDelta < 0 && bodyEnd - 1 > body && AsmPatterns.saveStackAdjustment(code.get(bodyEnd - 1)) == -frameDelta) {
+        if (!earlyReturn && frameDelta < 0 && bodyEnd - 1 > body && AsmPatterns.saveStackAdjustment(code.get(bodyEnd - 1)) == -frameDelta) {
             frame = -frameDelta;
             body++;
             bodyEnd--;
@@ -313,7 +325,7 @@ final class AsmOptimizerCalleeSummaries {
         for (int i = body; i < bodyEnd; i++) {
             var n = code.get(i);
             String op = n.op();
-            if (op.endsWith(":")) continue;
+            if (op.endsWith(":") || n.equals(RET)) continue;
             if (op.equals("call") || op.equals("calr")) {
                 Summary nested = clobberPatterns(n.left());
                 acc = acc.union(nested == null ? ALL : nested);

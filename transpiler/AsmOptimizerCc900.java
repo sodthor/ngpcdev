@@ -52,7 +52,17 @@ final class AsmOptimizerCc900 {
         "selectTier2Instructions",
         "eliminateKnownZeroExtensions",
         "foldPushRegistersAndStack",
-        "foldPushMemory"));
+        "foldPushMemory",
+        "cleanupRegisterValuesAndSaves",
+        "selectFlagDeadMasks",
+        "foldCommutativeAluIntoReg",
+        "foldLoadIntoImmediateCompare",
+        "narrowDeadHighByteStackLoads",
+        "eliminateDeadZeroExtensions[late]",
+        "forwardAvailablePointerCopy[late]",
+        "foldIndirectAluOperand",
+        "eliminateKnownRegisterAssignments[late]",
+        "eliminateRedundantZeroTests"));
 
     /** Passes whose analyses are conservative over unmodelled ops (ldirw/set/res/neg/...) and Q-lane
      *  registers (including QIXH..QIZL). They may run on every translatable cc900 function. */

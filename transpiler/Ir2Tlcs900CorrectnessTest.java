@@ -2174,7 +2174,7 @@ public final class Ir2Tlcs900CorrectnessTest {
             Map.of("Shot", Ir2Tlcs900.computeStructLayout("i8, i8, i8, i8, i8, i8")));
         gepEmitter.slots.put("result", new int[]{0, 4});
         gepEmitter.emitGEP("result", "%struct.Shot, ptr getelementptr (i8, ptr @storage, i32 96), i32 2", Map.of());
-        require(gepEmitter.out.contains("\tlda xhl, _storage") && gepEmitter.out.contains("\tadd xhl, 108")
+        require(gepEmitter.out.contains("\tlda xhl, _storage") && gepEmitter.out.contains("\tadd xhl, 108 " + AsmPatterns.POINTER_SUM_MARKER)
             && gepEmitter.out.stream().noneMatch(line -> line.contains("unhandled")),
             "struct over inline constant GEP exact address");
         checkModule("nested_struct_array_stride", """

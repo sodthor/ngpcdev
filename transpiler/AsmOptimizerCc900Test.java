@@ -162,6 +162,7 @@ public final class AsmOptimizerCc900Test {
             "\tcal\tC9H_mullu\n" +
             "\tld\tXIZ,0x123456\n" +
             "\tld\tQIZH,A\n" +
+            "\tld\t(0x5000),XIZ\n" +
             "\tld\tXIZ,0x123456\n" +
             "\tld\tXHL,0x4000\n" +
             "\tld\t(XHL+:2),WA\n" +

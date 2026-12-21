@@ -59,7 +59,7 @@ public final class AsmOptimizerPointerLifetimeTest {
             }
         }
         var input = fixture("xhl", "de", safeTails().get(0));
-        require(AsmOptimizer.runPasses(input, false).stream().anyMatch(s -> s.contains("(xhl+2)")), "pipeline");
+        require(AsmOptimizer.runPasses(input, false).stream().anyMatch(s -> s.matches("\tld \\(x(hl|wa)\\+2\\), de")), "pipeline");
         var noAbi = new ArrayList<>(input); noAbi.remove(0);
         require(AsmPatterns.foldPrivateDerivedPointers(noAbi).equals(noAbi), "ABI gate");
         for (int offset : new int[]{5, 8, 11}) {
