@@ -62,11 +62,27 @@ final class AsmOptimizerCc900 {
         "forwardAvailablePointerCopy[late]",
         "foldIndirectAluOperand",
         "eliminateKnownRegisterAssignments[late]",
-        "eliminateRedundantZeroTests"));
+        "eliminateRedundantZeroTests",
+        "eliminateIncDecZeroComparisons",
+        "foldAutoUpdateMemory",
+        "foldCorpusIndexedLoads",
+        "foldSafeTailCalls",
+        "removeDeadInstructions",
+        "narrowHighByteLogicalImmediate",
+        "foldCorpusRegisterSwaps",
+        "threadCc900FlagEdges",
+        "reuseCc900IndexedAddresses",
+        "strengthReduceCc900IndexedLoops"));
 
     /** Passes whose analyses are conservative over unmodelled ops (ldirw/set/res/neg/...) and Q-lane
      *  registers (including QIXH..QIZL). They may run on every translatable cc900 function. */
-    static final Set<String> FOREIGN_SAFE_PASSES = Set.copyOf(DEFAULT_PASSES);
+    static final Set<String> FOREIGN_SAFE_PASSES = foreignSafePasses();
+    private static Set<String> foreignSafePasses() {
+        var passes = new LinkedHashSet<>(DEFAULT_PASSES);
+        passes.add("expandCc900IndexedLda");
+        passes.add("foldCc900SiblingAddresses");
+        return Set.copyOf(passes);
+    }
 
     /** Passes that cannot be proven sound here. shortenLocalCalls bounds the call distance from the
      *  lines it can see, but kept-verbatim functions are invisible to it. */
@@ -305,8 +321,9 @@ final class AsmOptimizerCc900 {
             }
             if (op.equals("j")) {
                 String target = ops.isEmpty() ? "" : ops.get(ops.size() - 1);
-                if (!LOCAL_LABEL.matcher(target).matches()) return "jump to non-local-label '" + target + "'";
-                referenced.add(target);
+                if (LOCAL_LABEL.matcher(target).matches()) referenced.add(target);
+                else if (!(ops.size() == 1 && target.matches("_[A-Za-z_][\\w.$]*")))
+                    return "jump to non-local-label '" + target + "'";
             }
             if (op.equals("cal") && ops.size() == 2 && !CONDITIONS.contains(ops.get(0).toLowerCase(Locale.ROOT)))
                 return "unknown call condition";
@@ -364,7 +381,9 @@ final class AsmOptimizerCc900 {
                 else op = "call";
             }
             case "sll" -> { op = "sla"; marker = SLL_MARK; }
-            case "j" -> op = "jr";
+            // JP is already a terminal branch in shared CFG walkers. Unknown external
+            // targets deliberately make liveness/stack proofs fail conservatively.
+            case "j" -> op = ops.size() == 1 && ops.get(0).startsWith("_") ? "jp" : "jr";
             case "ret" -> { if (!ops.isEmpty()) op = "retc"; }
             default -> { }
         }

@@ -80,7 +80,9 @@ final class AsmOptimizerCc900StackAlloc {
             }
             optimizeFunction(out, start, end);
         }
-        return out;
+        var flat = new ArrayList<String>();
+        for (String line : out) flat.addAll(Arrays.asList(line.split("\n")));
+        return flat;
     }
 
     private static void optimizeFunction(List<String> out, int start, int end) {
@@ -576,6 +578,7 @@ final class AsmOptimizerCc900StackAlloc {
                                              Map<String, Integer> labelIdx, List<int[]> backEdges) {
         if (sl.accesses.isEmpty()) return false;
         boolean hasPureWrite = false;
+        boolean hasRegisterRmw = false;
         int weightedCycles = 0;
         int rawBytes = 0;
         int loopRefs = 0;
@@ -588,7 +591,7 @@ final class AsmOptimizerCc900StackAlloc {
                 return false;
             }
             String dummy = a.bits() == 32 ? "xwa1" : (a.bits() == 16 ? "rwa1" : "ra1");
-            if (rewriteSlotAccess(n, out.get(positions.get(a.codeIdx())), dummy, a.bits(), a.memIsLeft()) == null) {
+            if (rewriteSlotAccess(n, out.get(positions.get(a.codeIdx())), dummy, a.bits(), a.memIsLeft(), out, positions.get(a.codeIdx())) == null) {
                 return false;
             }
             boolean inLoop = false;
@@ -596,13 +599,21 @@ final class AsmOptimizerCc900StackAlloc {
                 if (a.codeIdx() >= be[0] && a.codeIdx() <= be[1]) { inLoop = true; break; }
             }
             if (inLoop) loopRefs++;
-            weightedCycles += estimatedSavedCycles(n, a.bits()) * (inLoop ? 4 : 1);
-            rawBytes += estimatedSavedBytes(n, a.bits());
+            boolean rmw = a.memIsLeft() && n.op().matches("add|sub|and|or|xor");
+            hasRegisterRmw |= rmw;
+            // RMW uses legal current-bank ALU + copies, not an unencodable bank destination.
+            weightedCycles += (rmw ? 0 : estimatedSavedCycles(n, a.bits())) * (inLoop ? 4 : 1);
+            rawBytes += rmw ? -5 : estimatedSavedBytes(n, a.bits());
         }
         if (!sl.incoming) {
             if (!hasPureWrite) return false;
             if (!slotDefinedBeforeReads(insts, labelIdx, sl)) return false;
         }
+        // Do not use the legacy hot-loop size-growth allowance for newly expanded
+        // RMW accesses. Copies and every return's restore must pay for themselves.
+        int returns = 0;
+        for (var n : insts) if (n.op().equals("ret")) returns++;
+        if (hasRegisterRmw && rawBytes < 3 * (1 + returns)) return false;
         sl.weightedCycles = weightedCycles;
         sl.rawBytes = rawBytes;
         sl.loopRefs = loopRefs;
@@ -658,7 +669,7 @@ final class AsmOptimizerCc900StackAlloc {
                                        Map<Integer, String> rewrites, List<Preload> preloads) {
         for (SlotAccess a : sl.accesses) {
             rewrites.put(a.codeIdx(),
-                rewriteSlotAccess(insts.get(a.codeIdx()), out.get(positions.get(a.codeIdx())), reg8, 8, a.memIsLeft()));
+                rewriteSlotAccess(insts.get(a.codeIdx()), out.get(positions.get(a.codeIdx())), reg8, 8, a.memIsLeft(), out, positions.get(a.codeIdx())));
         }
         if (sl.incoming) preloads.add(new Preload(sl.pos, 8, reg8));
     }
@@ -671,7 +682,7 @@ final class AsmOptimizerCc900StackAlloc {
             String target = a.bits() == 16 ? reg16 : (a.slotPos() == sl.pos ? lo8 : hi8);
             rewrites.put(a.codeIdx(),
                 rewriteSlotAccess(insts.get(a.codeIdx()), out.get(positions.get(a.codeIdx())),
-                    target, a.bits(), a.memIsLeft()));
+                    target, a.bits(), a.memIsLeft(), out, positions.get(a.codeIdx())));
         }
         if (sl.incoming) preloads.add(new Preload(sl.pos, 16, reg16));
     }
@@ -697,7 +708,7 @@ final class AsmOptimizerCc900StackAlloc {
             }
             rewrites.put(a.codeIdx(),
                 rewriteSlotAccess(insts.get(a.codeIdx()), out.get(positions.get(a.codeIdx())),
-                    target, a.bits(), a.memIsLeft()));
+                    target, a.bits(), a.memIsLeft(), out, positions.get(a.codeIdx())));
         }
         if (sl.incoming) preloads.add(new Preload(sl.pos, 32, bh.x32()));
     }
@@ -775,7 +786,8 @@ final class AsmOptimizerCc900StackAlloc {
     }
 
     private static String rewriteSlotAccess(AsmPatterns.Instruction n, String rawLine,
-                                            String targetReg, int bits, boolean memIsLeft) {
+                                            String targetReg, int bits, boolean memIsLeft,
+                                            List<String> out, int at) {
         String op = n.op();
         if (op.equals("ld")) {
             if (!memIsLeft) return isShortReg(n.left(), bits) ? "ld " + n.left() + ", " + targetReg : null;
@@ -785,6 +797,19 @@ final class AsmOptimizerCc900StackAlloc {
             var imm = AsmOptimizer.parseAsmImmediate(n.right());
             return imm.isPresent() && immFits(imm.getAsLong(), bits)
                 ? "ld " + targetReg + ", " + rawRightOperand(rawLine) : null;
+        }
+        if (memIsLeft && op.matches("add|sub|and|or|xor") && isShortReg(n.right(), bits)) {
+            String source = n.right();
+            if (!op.equals("sub") && AsmPatterns.lanesDeadAfterInFunction(out, at, AsmPatterns.registerBytes(source)))
+                return op + " " + source + ", " + targetReg + "\n\tld " + targetReg + ", " + source;
+            List<String> scratch = bits == 32 ? List.of("xwa", "xbc", "xde", "xhl", "xix", "xiy", "xiz")
+                : bits == 16 ? List.of("wa", "bc", "de", "hl", "ix", "iy", "iz") : List.of("a", "c", "e", "l", "w", "b", "d", "h");
+            for (String reg : scratch)
+                if (Collections.disjoint(AsmPatterns.registerBytes(reg), AsmPatterns.registerBytes(source))
+                        && AsmPatterns.lanesDeadAfterInFunction(out, at, AsmPatterns.registerBytes(reg)))
+                    return "ld " + reg + ", " + targetReg + "\n\t" + op + " " + reg + ", " + source
+                        + "\n\tld " + targetReg + ", " + reg;
+            return null;
         }
         if (op.matches("add|sub|adc|sbc|and|or|xor|cp") && !memIsLeft) {
             return isShortReg(n.left(), bits) ? op + " " + n.left() + ", " + targetReg : null;

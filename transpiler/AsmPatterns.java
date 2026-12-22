@@ -4,12 +4,132 @@ import java.util.regex.*;
 /** Register-role patterns for ordinary TLCS-900 registers (never SP or RFP). */
 final class AsmPatterns {
     static final String BANK_ZERO_ABI = "; register-bank-abi: current=0";
+    // NGPC's standard C-call stack is in RAM. Explicit SP writes override this
+    // entry contract in the compact-stack selector's range analysis.
+    static final String STACK_POINTER_ABI = "; stack-pointer-abi: entry=16384..28672";
     static final String VOID_SCRATCH_ABI = "; function-abi: return=void clobbers=xwa,xhl";
     static final String BYTE_RETURN_ABI  = "; function-abi: return=i8 clobbers=xwa,xhl";
     static final String WORD_RETURN_ABI  = "; function-abi: return=i16 clobbers=xwa,xhl";
     static final String LONG_RETURN_ABI  = "; function-abi: return=i32 clobbers=xwa,xhl";
     private AsmPatterns() {}
     record Instruction(String op, String left, String right) {}
+
+    /** Effects of the ordinary memory forms selected below, not block transfers.
+     * Register lanes include the implicit full-width address update. */
+    record AutoUpdateEffects(String base, int memoryBytes, int delta, boolean pre,
+            boolean memoryRead, boolean memoryWrite, Set<String> reads, Set<String> writes) {}
+    private static final Pattern UPDATE_ADDRESS = Pattern.compile(
+        "\\(\\s*(?:(x(?:wa|bc|de|hl|ix|iy|iz))\\s*\\+|-\\s*(x(?:wa|bc|de|hl|ix|iy|iz)))\\s*\\)");
+    private static final Pattern PLAIN_UPDATE_ADDRESS = Pattern.compile(
+        "\\(\\s*(x(?:wa|bc|de|hl|ix|iy|iz))\\s*(?:\\+\\s*0)?\\s*\\)");
+
+    private static Instruction updateInstruction(String raw) {
+        return parseCore(coreLower(raw).replace('\t', ' '));
+    }
+
+    private static int updateMemoryWidth(Instruction n, boolean store) {
+        if (store) {
+            if (n.op().equals("ld")) return width(n.right()) / 8;
+            if (AsmOptimizer.parseAsmImmediate(n.right()).isPresent()) {
+                if (n.op().equals("ldb")) return 1;
+                if (n.op().equals("ldw")) return 2;
+            }
+            return 0;
+        }
+        return Set.of("ld", "add", "sub", "adc", "sbc", "and", "or", "xor", "cp")
+            .contains(n.op()) ? width(n.left()) / 8 : 0;
+    }
+
+    static AutoUpdateEffects autoUpdateEffects(String raw) {
+        if (!hasAutoUpdateParen(coreLower(raw))) return null;
+        Instruction n = updateInstruction(raw);
+        boolean store = n.left().startsWith("(");
+        Matcher m = UPDATE_ADDRESS.matcher(store ? n.left() : n.right());
+        int size = updateMemoryWidth(n, store);
+        if (size == 0 || !m.matches()) return null;
+        boolean pre = m.group(2) != null;
+        String base = pre ? m.group(2) : m.group(1);
+        Set<String> reads = new HashSet<>(registerBytes(base));
+        Set<String> writes = new HashSet<>(registerBytes(base));
+        if (store) reads.addAll(registerBytes(n.right()));
+        else {
+            if (!n.op().equals("ld")) reads.addAll(registerBytes(n.left()));
+            if (!n.op().equals("cp")) writes.addAll(registerBytes(n.left()));
+        }
+        return new AutoUpdateEffects(base, size, pre ? -size : size, pre,
+            !store, store, Set.copyOf(reads), Set.copyOf(writes));
+    }
+
+    /** Late selection: updates are flag-neutral dword INC/DEC only. Do not
+     * admit auto-update to legacy dataflow passes which infer explicit writes.
+     * Across a small straight-line gap the pointer (including every alias)
+     * must be completely untouched; labels/calls/opaque operations stop us. */
+    static List<String> foldAutoUpdateMemory(List<String> lines) {
+        if (!Boolean.parseBoolean(System.getProperty("ngpc.autoUpdateMemory", "true"))) return lines;
+        List<String> out = new ArrayList<>(lines);
+        boolean protectedFn = false;
+        for (int i = 0; i < out.size(); i++) {
+            String raw = out.get(i);
+            if (raw.startsWith(AsmOptimizer.PROTECTED_BEGIN)) { protectedFn = true; continue; }
+            if (raw.startsWith(AsmOptimizer.PROTECTED_END)) { protectedFn = false; continue; }
+            if (protectedFn) continue;
+            Instruction first = updateInstruction(raw);
+            boolean pre = first.op().equals("dec") && width(first.right()) == 32;
+            String base;
+            int size;
+            if (pre) {
+                base = first.right();
+                long step = AsmOptimizer.parseAsmImmediate(first.left()).orElse(-1);
+                if (step != 1 && step != 2 && step != 4) continue;
+                size = (int) step;
+            } else {
+                boolean store = first.left().startsWith("(");
+                Matcher address = PLAIN_UPDATE_ADDRESS.matcher(store ? first.left() : first.right());
+                size = updateMemoryWidth(first, store);
+                if (size == 0 || !address.matches()) continue;
+                base = address.group(1);
+                if (!Collections.disjoint(registerBytes(base), operandBytes(store ? first.right() : first.left()))) continue;
+            }
+            for (int j = i + 1; j < out.size() && j <= i + 8; j++) {
+                String core = coreLower(out.get(j));
+                if (core.isEmpty()) {
+                    if (out.get(j).startsWith(AsmOptimizer.PROTECTED_BEGIN)
+                            || out.get(j).startsWith(AsmOptimizer.PROTECTED_END)) break;
+                    continue;
+                }
+                Instruction next = updateInstruction(out.get(j));
+                if (pre) {
+                    boolean store = next.left().startsWith("(");
+                    Matcher address = PLAIN_UPDATE_ADDRESS.matcher(store ? next.left() : next.right());
+                    if (address.matches() && address.group(1).equals(base)
+                            && updateMemoryWidth(next, store) == size
+                            && Collections.disjoint(registerBytes(base), operandBytes(store ? next.right() : next.left()))) {
+                        String rewritten = Pattern.compile(PLAIN_UPDATE_ADDRESS.pattern(), Pattern.CASE_INSENSITIVE)
+                            .matcher(stripComment(out.get(j))).replaceFirst("(-" + base + ")");
+                        out.set(j, emit(out.get(j), rewritten));
+                        int before = out.size();
+                        removeInstruction(out, i);
+                        if (out.size() < before) i--;
+                        break;
+                    }
+                } else if (next.op().equals("inc") && next.right().equals(base)
+                        && AsmOptimizer.parseAsmImmediate(next.left()).orElse(-1) == size) {
+                    String rewritten = Pattern.compile(PLAIN_UPDATE_ADDRESS.pattern(), Pattern.CASE_INSENSITIVE)
+                        .matcher(stripComment(raw)).replaceFirst("(" + base + "+)");
+                    out.set(i, emit(raw, rewritten));
+                    removeInstruction(out, j);
+                    break;
+                }
+                if (!dataflowInstruction(next, core) || next.op().matches("pushw?|pop")
+                        // Explicit-bank aliases are not safe when the caller's
+                        // current bank is unknown. Keep all special-register
+                        // gaps conservative, even when they look unrelated.
+                        || PATTERN_DEAD_AFTER_SPECIAL.matcher(core).find()
+                        || !Collections.disjoint(registerBytes(base), operandBytes(core))) break;
+            }
+        }
+        return out;
+    }
 
     private static final Pattern PATTERN_DEAD_AFTER_SPECIAL = Pattern.compile(
         "\\b(?:sr|rfp|f|[rq](?:wa|bc|de|hl|ix|iy|iz|sp|i[xyz][hl]|[wabcdehl])[0-9]*|x(?:wa|bc|de|hl)[0-3])\\b");
@@ -904,6 +1024,16 @@ final class AsmPatterns {
             String lower = coreLower(raw);
             Instruction n = parseCore(lower);
             String op = n.op();
+            AutoUpdateEffects update = lower.indexOf('(') >= 0 && hasAutoUpdateParen(lower)
+                ? autoUpdateEffects(raw) : null;
+            if (update != null) {
+                // This pass now models implicit pointer writes. Other dataflow
+                // consumers still reject auto-update until similarly converted.
+                known.entrySet().removeIf(e -> !Collections.disjoint(registerBytes(e.getKey()), update.writes())
+                    || e.getValue().startsWith("reg:") && !Collections.disjoint(
+                        registerBytes(e.getValue().substring(4)), update.writes()));
+                out.add(raw); continue;
+            }
             // A conditional jump does not modify registers on fallthrough.
             // Its destination label still clears all facts when encountered.
             if ((op.equals("jr") || op.equals("jrl") || op.equals("jp")) && REPEATED_ZERO_COND_SET.contains(n.left())) {
@@ -4433,6 +4563,76 @@ final class AsmPatterns {
     private static int nextInstruction(List<String> lines, int from, int end) {
         for (int j = from; j < end; j++) if (!coreLower(lines.get(j)).isEmpty()) return j;
         return -1;
+    }
+
+    static List<String> expandCc900IndexedLda(List<String> lines) {
+        var out = workingCopy(lines);
+        if (!lines.contains(PARTIAL_MODULE_MARKER) || !lines.contains(BANK_ZERO_ABI)) return out;
+        var ranges = AsmOptimizerIndexRanges.signedIndices(lines);
+        Pattern address = Pattern.compile("\\(?((?:x)(?:wa|bc|de|hl|ix|iy|iz))\\+((?:wa|bc|de|hl|ix|iy|iz))\\)?");
+        for (int i = out.size()-1; i >= 0; i--) {
+            Instruction n = parsedAt(out, i);
+            if (!n.op().equals("lda") || !n.left().matches("x(?:wa|bc|de|hl|ix|iy|iz)")) continue;
+            var match = address.matcher(n.right());
+            if (!match.matches()) continue;
+            String base = match.group(1), index = "x" + match.group(2), dest = n.left();
+            if (!Collections.disjoint(registerBytes(dest), registerBytes(index))) continue;
+            boolean signed = ranges.get(i).contains(index);
+            int start = functionStart(out, i), end = functionEnd(out, i);
+            if (!signed || start < 0 || !flagsDeadAlongSuccessors(out, i)
+                    || !usedOnlyAsAddress(out, i+1, end, dest, functionLabels(out, start, end))) continue;
+            out.set(i, emit(out.get(i), "add " + dest + ", " + index));
+            if (!dest.equals(base)) out.add(i, "\tld " + dest + ", " + base);
+        }
+        return out;
+    }
+
+    /** Reuse a sibling pointer on a straight-line fallthrough, including conditional exits. */
+    static List<String> foldCc900SiblingAddresses(List<String> lines) {
+        var out = workingCopy(lines);
+        if (!lines.contains(PARTIAL_MODULE_MARKER) || !lines.contains(BANK_ZERO_ABI)) return out;
+        Pattern address = Pattern.compile("\\(?((?:x)(?:wa|bc|de|hl|ix|iy|iz))([+-]\\d+)?\\)?");
+        for (int i=out.size()-1;i>=0;i--) {
+            Instruction seed=parsedAt(out,i);var first=address.matcher(seed.right());
+            if(!seed.op().equals("lda") || !seed.left().matches("x(?:wa|bc|de|hl|ix|iy|iz)") || !first.matches())continue;
+            String base=seed.left(),origin=first.group(1);
+            if(base.equals(origin))continue;
+            long offset=first.group(2)==null?0:Long.parseLong(first.group(2));
+            var preserved=new HashSet<>(registerBytes(base));preserved.addAll(registerBytes(origin));
+            for(int j=i+1;j<out.size() && j<i+32;j++) {
+                String c=coreLower(out.get(j));Instruction n=parsedAt(out,j);
+                if(c.isEmpty())continue;
+                if(c.endsWith(":") || out.get(j).startsWith(";@") || hasUnstableBankOp(c))break;
+                var sibling=address.matcher(n.right());
+                if(n.op().equals("lda") && sibling.matches() && sibling.group(1).equals(origin)
+                        && n.left().matches("x(?:wa|bc|de|hl|ix|iy|iz)")
+                        && Collections.disjoint(registerBytes(n.left()),preserved)) {
+                    int use=nextNonBlankInBlock(out,j);if(use<0)break;
+                    Instruction memory=parsedAt(out,use);String temp=n.left();
+                    Pattern operand=Pattern.compile("\\("+Pattern.quote(temp)+"([+-]\\d+)?\\)");
+                    var left=operand.matcher(memory.left());var right=operand.matcher(memory.right());
+                    boolean onLeft=left.matches(),onRight=right.matches();
+                    if(onLeft==onRight || !memory.op().matches("ld|ldb|ldw|cp|cpb|cpw|incb|decb|incw|decw|inc|dec")
+                            || !Collections.disjoint(operandBytes(onLeft?memory.right():memory.left()),registerBytes(temp))
+                            || !lanesDeadAfterInFunction(out,use,registerBytes(temp)))break;
+                    long nextOffset=sibling.group(2)==null?0:Long.parseLong(sibling.group(2));
+                    String displacement=(onLeft?left:right).group(1);
+                    long delta=nextOffset-offset+(displacement==null?0:Long.parseLong(displacement));
+                    if(delta < -128 || delta > 127)break;
+                    String replacement="("+base+(delta==0?"":delta>0?"+"+delta:Long.toString(delta))+")";
+                    out.set(use,emit(out.get(use),memory.op()+" "+(onLeft?replacement:memory.left())+", "+(onRight?replacement:memory.right())));
+                    removeInstruction(out,j);break;
+                }
+                if(n.op().matches("jr|jrl|jp") && !n.right().isEmpty())continue;
+                if(hasAutoUpdateParen(c))break;
+                if(n.op().matches("cpb|cpw"))continue;
+                if(!dataflowInstruction(n,c) || n.op().matches("pushw?|pop|mul|muls|div|divs|call|callc|callh|calr|ret|djnz"))break;
+                if(autoUpdateEffects(out.get(j))!=null)break;
+                String dest=n.op().matches("inc|dec|incb|decb|incw|decw|sla|sra|srl|sll|scc")?n.right():n.left();
+                if(!n.op().matches("cp|cpb|cpw|bit") && !Collections.disjoint(registerBytes(dest),preserved))break;
+            }
+        }
+        return out;
     }
 
     /** Two register-home rewrites the code generator never selects:
@@ -8061,6 +8261,41 @@ final class AsmPatterns {
 
     // INC/DEC on registers are flag-neutral; unlike ADD XSP, they need no
     // dead-status proof when relocating the stack. Only legal 1..8 counts.
+    /** Late SP-only encoding selection. LDA and wide INC/DEC are flag-neutral;
+     * ADD/SUB may change only when their flags are proven unused. */
+    static List<String> selectCompactStackAdjustments(List<String> lines) {
+        return AsmOptimizerStackAdjustments.select(lines);
+    }
+
+    static String compactStackEncoding(long delta) {
+        if (Math.abs(delta) <= 8) return (delta > 0 ? "inc " : "dec ") + Math.abs(delta) + ", xsp";
+        return "lda xsp, xsp" + (delta > 0 ? "+" : "") + delta;
+    }
+
+    static Long compactStackDelta(Instruction n) {
+        if (n.op().matches("add|sub") && n.left().equals("xsp")) {
+            var immediate = AsmOptimizer.parseAsmImmediate(n.right());
+            if (immediate.isEmpty()) return null;
+            long value = immediate.getAsLong();
+            if (value < Integer.MIN_VALUE || value > 0xffffffffL) return null;
+            return (long)(int)(n.op().equals("sub") ? -value : value);
+        }
+        if (n.op().matches("inc|dec") && n.right().equals("xsp")) {
+            long value = AsmOptimizer.parseAsmImmediate(n.left()).orElse(-1);
+            return value >= 1 && value <= 8 ? (n.op().equals("dec") ? -value : value) : null;
+        }
+        if (n.op().equals("lda") && n.left().equals("xsp")) {
+            String expression = n.right();
+            if (expression.startsWith("(") && expression.endsWith(")"))
+                expression = expression.substring(1, expression.length() - 1);
+            if (!expression.startsWith("xsp+") && !expression.startsWith("xsp-")) return null;
+            long value = AsmOptimizer.parseAsmImmediate(expression.substring(4)).orElse(-1);
+            if (value < 0 || value > (expression.charAt(3) == '-' ? 32768 : 32767)) return null;
+            return expression.charAt(3) == '-' ? -value : value;
+        }
+        return null;
+    }
+
     static int saveStackAdjustment(Instruction n) {
         if (n.op().equals("add") && n.left().equals("xsp") && n.right().matches("-?\\d+")) {
             OptionalLong amount = AsmOptimizer.parseAsmImmediate(n.right());
@@ -9472,6 +9707,32 @@ final class AsmPatterns {
      *  (and register copies, so `ld a,b; or a,a` matches an earlier test of b). Only
      *  flag-preserving moves, pushes and jumps keep facts; everything else kills them.
      *  A copy feeding a removed test is deleted when its destination becomes dead. */
+    static List<String> eliminateIncDecZeroComparisons(List<String> lines) {
+        var out = workingCopy(lines);
+        for (int i = out.size() - 1; i >= 0; i--) {
+            Instruction update = parsedAt(out, i);
+            if (!update.op().matches("inc|dec|incb|decb")) continue;
+            long count = AsmOptimizer.parseAsmImmediate(update.left()).orElse(-1);
+            if (count < 1 || count > 8) continue;
+            String operand = update.right();
+            boolean memory = operand.startsWith("(") && operand.endsWith(")");
+            // Unsuffixed memory INC/DEC defaults to byte; wide registers do not set Z.
+            if (!memory && width(operand) != 8) continue;
+            // Auto-update addressing changes the address between the two accesses.
+            if (memory && (operand.contains("++") || operand.contains("--")
+                    || operand.matches(".*[+-]\\).*") || operand.matches("\\([+-].*"))) continue;
+            int testAt = nextNonBlankInBlock(out, i);
+            if (testAt < 0) continue;
+            Instruction test = parsedAt(out, testAt);
+            if (!(test.op().equals("cp") || memory && test.op().equals("cpb"))
+                    || !test.left().equals(operand)
+                    || AsmOptimizer.parseAsmImmediate(test.right()).orElse(-1) != 0
+                    || !onlyZeroFlagConsumed(out, testAt)) continue;
+            removeInstruction(out, testAt);
+        }
+        return out;
+    }
+
     static List<String> eliminateRedundantZeroTests(List<String> lines) {
         List<String> out = workingCopy(lines);
         if (!lines.contains(BANK_ZERO_ABI)) return out;

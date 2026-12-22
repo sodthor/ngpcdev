@@ -12023,6 +12023,7 @@ public class Ir2Tlcs900 {
                 out.add("; experimental-loop-register-allocation");
             out.add("\tcpu\t93C141");
             out.add(AsmPatterns.BANK_ZERO_ABI);
+            out.add(AsmPatterns.STACK_POINTER_ABI);
             out.add("\tmaxmode\ton");
             out.add("\tinclude\t\"stddef96.inc\"");
             out.add("\tinclude\t\"HARDWARE.INC\"");

@@ -47,6 +47,7 @@ public final class AsmOptimizerGenericTest {
         return values;
     }
     public static void main(String[] args) throws Exception {
+        AsmOptimizerAutoUpdateTest.main(new String[0]);
         AsmOptimizerRegisterLivenessTest.stackSourceChecks(false);
         AsmOptimizerUnreadCallFrameTest.main(new String[0]);
         AsmOptimizerLatePointerReloadTest.main(new String[0]);

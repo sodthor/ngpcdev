@@ -191,10 +191,13 @@ Java main class when invoking Java directly.)
 | `ngpc.smallBlockCopies` | `true` | Nonvolatile constant 6–32-byte memcpy lowering. |
 | `ngpc.wordBlockCopies` | `true` | Use LDIRW for even small-copy lengths, BC = bytes/2. |
 | `ngpc.availableStackReloads` | `true` | Remove proven repeated private-stack reads. |
+| `ngpc.compactStackAdjustments` | `true` | Final flag-safe SP encoding selection: INC/DEC for small adjustments, LDA only with a proven 24-bit result. |
 | `ngpc.forwardStackStores` | `true` | Forward a private-stack store to a later straight-line reload through a free register. |
 | `ngpc.rotateLoopBackedges` | `true` | Turn `jr cc, exit; jr head` loop latches into one taken conditional back edge. |
 | `ngpc.comparisonChains` | `true` | Lower AND/OR trees of three or more single-use comparisons as compare-and-branch chains. |
-| `ngpc.sinkConstantGeps` | `true` | Sink single-use constant-offset GEPs to their load/store so they need no home. |
+| `ngpc.sinkConstantGeps` | `true` | Sink single-use constant-offset GEPs (and constant-base GEPs whose index stays live) to their load/store so they need no home. |
+| `ngpc.selectConditionalOp` | `true` | Rewrite `select c, x, (x op K)` (op = or/xor/add) as `x op (select c, 0, K)` so neither arm needs a home across the branch. |
+| `ngpc.callerDeadSaves` | `true` | Drop a callee save when the function is only called directly and the register is dead after every call site (needs readable `include` files). |
 | `ngpc.byteResidentAlu` | `true` | Use 8-bit register/stack ALU operands instead of 16-bit HL round trips for byte ops. |
 | `ngpc.packedShiftedBytes` | `true` | Select byte lanes for `(X << 8) or (Y & 255)` word packing. |
 | `ngpc.packedByteLaneLoads` | `true` | Load packed high/low bytes directly instead of through H. |

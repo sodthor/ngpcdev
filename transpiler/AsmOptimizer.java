@@ -105,7 +105,8 @@ public class AsmOptimizer {
         var out = new ArrayList<String>();
         for (String line : lines) {
             String trimmed = line.stripLeading();
-            if (trimmed.startsWith("; register-bank-abi:") || trimmed.startsWith("; function-abi:")
+            if (trimmed.startsWith("; register-bank-abi:") || trimmed.startsWith("; stack-pointer-abi:")
+                    || trimmed.startsWith("; function-abi:")
                     || trimmed.equals("; experimental-loop-register-allocation")
                     || trimmed.startsWith(PROTECTED_BEGIN) || trimmed.startsWith(PROTECTED_END)
                     || trimmed.startsWith("; struct-padding")) {
@@ -206,6 +207,10 @@ public class AsmOptimizer {
             new Pass("fuseZeroExtendedByteLoads", AsmOptimizer::fuseZeroExtendedByteLoads, false, true),
             new Pass("foldDirectLoadCopies", AsmOptimizer::foldDirectLoadCopies, true, true),
             new Pass("foldSavedByteAddress", AsmOptimizer::foldSavedByteAddress, true, true),
+            new Pass("foldCorpusIndexedLoads", AsmOptimizer::foldCorpusIndexedLoads, true, true),
+            new Pass("foldSafeTailCalls", AsmOptimizerControlFlow::foldTailCalls, true),
+            new Pass("removeDeadInstructions", AsmOptimizerControlFlow::removeDeadInstructions, true, true),
+            new Pass("foldCorpusRegisterSwaps", AsmOptimizer::foldCorpusRegisterSwaps, true, true),
             new Pass("cleanupRegisterValuesAndSaves", AsmPatterns::cleanupRegisterValuesAndSaves, true),
             new Pass("removeUnusedIndexSaves", AsmOptimizer::removeUnusedIndexSaves, true),
             new Pass("promoteAllocatedFrameSlots", AsmOptimizer::promoteAllocatedFrameSlots, true),
@@ -302,6 +307,12 @@ public class AsmOptimizer {
             // Banked byte homes that no scratch register could take move to Q byte lanes of an already saved register.
             new Pass("allocateFreeQLanes", AsmOptimizerQAllocation::runLanes, true),
             new Pass("promoteCc900StackSlots", AsmOptimizerCc900StackAlloc::run, true, true),
+            new Pass("eliminateIncDecZeroComparisons", AsmPatterns::eliminateIncDecZeroComparisons, true),
+            new Pass("expandCc900IndexedLda", AsmPatterns::expandCc900IndexedLda, true),
+            new Pass("foldCc900SiblingAddresses", AsmPatterns::foldCc900SiblingAddresses, true),
+            new Pass("threadCc900FlagEdges", AsmOptimizerCc900Passes::threadFlags, true),
+            new Pass("reuseCc900IndexedAddresses", AsmOptimizerCc900Passes::reuseAddresses, true),
+            new Pass("strengthReduceCc900IndexedLoops", AsmOptimizerCc900Passes::reduceLoops, true),
             new Pass("foldLoadIntoImmediateCompare[q-lanes]", AsmPatterns::foldLoadIntoImmediateCompare, true),
             new Pass("forwardOrdinaryBankCopySources[late]", AsmPatterns::forwardOrdinaryBankCopySources, true, true),
             new Pass("eliminateAvailableRegisterCopies[late]", AsmPatterns::eliminateAvailableRegisterCopies, true, true),
@@ -349,7 +360,15 @@ public class AsmOptimizer {
             new Pass("foldCountedLoops", AsmPatterns::foldCountedLoops, true),
             new Pass("foldAddSubToIncDec[final]", linesForPass -> foldAddSubToIncDec(linesForPass, true, true), true),
             new Pass("mergeDuplicateReturnTails", AsmPatterns::mergeDuplicateReturnTails, true),
-            new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls)
+            new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls),
+            // Final encoding selection: do not hide canonical ADD frame adjustments
+            // from earlier frame, allocation and save-removal analyses.
+            new Pass("selectCompactStackAdjustments", AsmPatterns::selectCompactStackAdjustments, true),
+            // Last: implicit pointer writes remain barriers to legacy passes.
+            new Pass("foldAutoUpdateMemory", AsmPatterns::foldAutoUpdateMemory, true),
+            // Encoding-only narrowing must not hide word masks from EXTZ,
+            // register-value, copy forwarding and dead-extension cleanup.
+            new Pass("narrowHighByteLogicalImmediate", AsmOptimizer::narrowHighByteLogicalImmediate, true, true)
         );
 
         if (onlyPasses != null) {
@@ -4263,6 +4282,119 @@ public class AsmOptimizer {
             }
             out.add(i, load.group(1) + "ld " + wideRegister + ", 0");
             i++;
+        }
+        return out;
+    }
+
+    /** Narrow word logical masks affecting one byte only; flags must be dead.
+     * OR/XOR leave a zero-mask byte unchanged; AND leaves an FF-mask byte unchanged. */
+    static List<String> narrowHighByteLogicalImmediate(List<String> lines) {
+        List<String> out = new ArrayList<>(lines);
+        Pattern p = Pattern.compile("(or|xor|and) (wa|bc|de|hl), ([^,\\s]+)");
+        for (int i = 0; i < out.size(); i++) {
+            Matcher m = p.matcher(AsmPatterns.stripComment(out.get(i)));
+            if (!m.matches()) continue;
+            var value = parseAsmImmediate(m.group(3));
+            if (value.isEmpty() || value.getAsLong() < 0 || value.getAsLong() > 65535
+                    || !flagsDeadAfterInstruction(out, i)) continue;
+            int mask = (int) value.getAsLong(), low = mask & 255, highMask = mask >>> 8;
+            int neutral = m.group(1).equals("and") ? 255 : 0;
+            boolean highByte;
+            if (low == neutral && highMask != neutral) highByte = true;
+            else if (highMask == neutral && low != neutral) highByte = false;
+            else continue; // Entirely neutral masks still set flags; leave to a separate pass.
+            String high = switch (m.group(2)) {
+                case "wa" -> "w"; case "bc" -> "b"; case "de" -> "d"; default -> "h";
+            };
+            String lowReg = switch (m.group(2)) {
+                case "wa" -> "a"; case "bc" -> "c"; case "de" -> "e"; default -> "l";
+            };
+            String raw = out.get(i);
+            int comment = raw.indexOf(';');
+            out.set(i, raw.substring(0, raw.length() - raw.stripLeading().length())
+                    + m.group(1) + " " + (highByte ? high : lowReg) + ", " + (highByte ? highMask : low)
+                    + (comment < 0 ? "" : " " + raw.substring(comment)));
+        }
+        return out;
+    }
+
+    /** EX word-register form: require an immediate full overwrite of the scratch
+     * word, so no ABI or cross-block scratch liveness assumption is necessary. */
+    static List<String> foldCorpusRegisterSwaps(List<String> lines) {
+        List<String> out = new ArrayList<>(lines);
+        Pattern copy = Pattern.compile("ld (wa|bc|de|hl), (wa|bc|de|hl)");
+        for (int i = 0; i + 3 < out.size(); i++) {
+            Matcher a = copy.matcher(AsmPatterns.stripComment(out.get(i)));
+            Matcher b = copy.matcher(AsmPatterns.stripComment(out.get(i + 1)));
+            Matcher c = copy.matcher(AsmPatterns.stripComment(out.get(i + 2)));
+            if (!a.matches() || !b.matches() || !c.matches()) continue;
+            String temp = a.group(1), left = a.group(2), right = b.group(2);
+            if (temp.equals(left) || temp.equals(right) || left.equals(right)
+                    || !b.group(1).equals(left) || !c.group(1).equals(right)
+                    || !c.group(2).equals(temp)) continue;
+            String kill = AsmPatterns.stripComment(out.get(i + 3));
+            String prefix = "ld " + temp + ", ";
+            if (!kill.startsWith(prefix) || parseAsmImmediate(kill.substring(prefix.length())).isEmpty()) continue;
+            // Retain all comments; leave comment-only lines for the usual cleanup.
+            for (int j = 0; j < 3; j++) {
+                String raw = out.get(i + j);
+                int comment = raw.indexOf(';');
+                String indent = raw.substring(0, raw.length() - raw.stripLeading().length());
+                out.set(i + j, indent + (j == 1 ? "ex " + left + ", " + right : "")
+                        + (comment < 0 ? "" : (j == 1 ? " " : "") + raw.substring(comment)));
+            }
+        }
+        return out;
+    }
+
+    /** Fold an address calculation consumed by a load that completely overwrites
+     * its temporary. Corpus examples include ld xiz,(xiz+0x6000) and (xiz+w).
+     * No pointer liveness assumption, unsigned-index conversion, or memory
+     * reordering is involved. Labels and intervening instructions are barriers. */
+    static List<String> foldCorpusIndexedLoads(List<String> lines) {
+        List<String> out = new ArrayList<>(lines);
+        String reg = "x(?:wa|bc|de|hl|ix|iy|iz)";
+        Pattern address = Pattern.compile("lda (" + reg + "), \\((" + reg
+                + ")(?:([+-])([^()\\s]+))?\\)");
+        Pattern add = Pattern.compile("add (" + reg + "), ([^,\\s]+)");
+        for (int i = 0; i + 1 < out.size(); i++) {
+            String first = AsmPatterns.stripComment(out.get(i));
+            String next = AsmPatterns.stripComment(out.get(i + 1));
+            Matcher a = address.matcher(first), b = add.matcher(first);
+            String dst, base, offset;
+            if (a.matches()) {
+                dst = a.group(1); base = a.group(2);
+                offset = a.group(3) == null ? "" : a.group(3) + a.group(4);
+                if (!offset.isEmpty()) {
+                    var immediate = parseAsmImmediate(offset.substring(1));
+                    if (immediate.isPresent()) {
+                        long value = immediate.getAsLong();
+                        if (offset.startsWith("-")) value = -value;
+                        if (value < -32768 || value > 32767) continue;
+                    } else if (!offset.startsWith("+")
+                            || !offset.substring(1).matches("(?:[wabcdehl]|wa|bc|de|hl|ix|iy|iz)")) continue;
+                }
+            } else if (b.matches()) {
+                dst = base = b.group(1);
+                var immediate = parseAsmImmediate(b.group(2));
+                if (immediate.isEmpty() || immediate.getAsLong() < -32768
+                        || immediate.getAsLong() > 32767
+                        || !flagsDeadAfterInstruction(out, i + 1)) continue;
+                offset = immediate.getAsLong() < 0 ? Long.toString(immediate.getAsLong())
+                        : "+" + immediate.getAsLong();
+            } else continue;
+            if (!next.equals("ld " + dst + ", (" + dst + ")")
+                    && !next.equals("ld " + dst + ", (" + dst + "+0)")) continue;
+            String raw = out.get(i + 1);
+            int comment = raw.indexOf(';');
+            String indent = raw.substring(0, raw.length() - raw.stripLeading().length());
+            out.set(i + 1, indent + "ld " + dst + ", (" + base + offset + ")"
+                    + (comment < 0 ? "" : " " + raw.substring(comment)));
+            raw = out.get(i);
+            comment = raw.indexOf(';');
+            if (comment >= 0) out.set(i, raw.substring(0, raw.length() - raw.stripLeading().length())
+                    + raw.substring(comment));
+            else { out.remove(i); i--; }
         }
         return out;
     }
