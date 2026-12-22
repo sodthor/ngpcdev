@@ -17,8 +17,10 @@ translates back. Anything it cannot model is passed through untouched.
 java -cp <classes> AsmOptimizer --dialect cc900 [--passes a,b|none] [-v] in.asm [out.asm] [--pre-opt-output pre.asm]
 ```
 
-- No `--passes`: `AsmOptimizerCc900.DEFAULT_PASSES` — thirty-one passes reviewed across all eight cc900 projects in
-  this repo: the original 7 (`eliminateRedundantRegReload`, `foldPushImmediate`, `foldDirectLoadCopies`,
+- No `--passes`: `AsmOptimizerCc900.DEFAULT_PASSES` — thirty-five passes. The earlier thirty-one below
+  are joined by `foldAutoUpdateMemory`, `threadCc900FlagEdges`, `reuseCc900IndexedAddresses` and
+  `strengthReduceCc900IndexedLoops`; see [CC900_IMPLEMENTATION.md](CC900_IMPLEMENTATION.md) for current validation.
+  The original 7 (`eliminateRedundantRegReload`, `foldPushImmediate`, `foldDirectLoadCopies`,
   `foldComputedRegisterCopies`, `foldByteLoadsToHighLanes`, `mergeConsecutiveImmediateOps`,
   `foldAddSubToIncDec[cfg]`), 13 bank-0 dataflow/peephole passes (`narrowDeadUpperImmediateLoads`,
   `forwardAvailableStackStores[late]`, `foldDeadLoadRegisterCopy[pre-q]`, `eliminateDeadPrivateStackStores[late]`,
@@ -77,7 +79,7 @@ parts, `ixh/ixl`…), and local labels `Ln`.
 
 A second step additionally accepts q-lane registers (`qa`, `qizh`, …) and extra non-branch compiler forms
 (`ldirw ldiw ldib set res neg cpl divs addb subb andb andw orb orw xorb xorw sraw`), and runs
-`FOREIGN_SAFE_PASSES` (all twenty-one default passes). Because `checkSupported()` guarantees every translated
+`FOREIGN_SAFE_PASSES` (the current defaults). Because `checkSupported()` guarantees every translated
 function is free of banked registers and bank switches, `AsmOptimizerCc900` injects `BANK_ZERO_ABI` together
 with `PARTIAL_MODULE_MARKER` (`; cc900-partial-module`, which disables closed-world caller proofs across
 separate `.c` translation units). Every pass treats unmodelled ops, Q-lane registers (including `qixh..qizl`),
@@ -110,7 +112,9 @@ with figures quoted before that date.
 
 Kept verbatim, byte for byte and in order: data and other sections, directives, inline-assembly functions
 (space-indented or upper-case instructions), interrupt handlers (`reti`), `jp`/`jr`/`djnz`/`nop`/`swi`/`ldf`,
-banked registers, indirect or non-local jumps. Verbatim runs appear to the optimizer as one
+banked registers, computed or conditional non-local jumps. Unconditional direct `j _callee` tails
+are now modeled as terminal `jp` and re-emitted as `j`; unresolved targets keep analyses conservative.
+Verbatim runs appear to the optimizer as one
 `;@cc900-block N` comment each.
 
 | cc900 | optimizer dialect | back |
@@ -124,6 +128,10 @@ banked registers, indirect or non-local jumps. Verbatim runs appear to the optim
 | `_Foo`, `S1` | lower-case reversible aliases (`asm900` symbols are case sensitive) | original |
 
 ## Passes
+
+For the latest cc900-specific address, CFG, tail-jump and RMW additions, see
+[CC900_IMPLEMENTATION.md](CC900_IMPLEMENTATION.md). Historical counts and measurements below
+refer to earlier optimizer revisions.
 
 Run individually on all translatable functions of PDROMS3, the only passes that change anything are:
 

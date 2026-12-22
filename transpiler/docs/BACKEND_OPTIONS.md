@@ -30,6 +30,12 @@ The defaults enable every option that is sound and useful on the six ROMs. The
 table with purposes is in README.MD; `test_backend_options.py` checks that it
 matches the Java sources.
 
+`ngpc.compactStackAdjustments=true` enables final SP encoding selection. It keeps
+earlier frame-analysis forms intact, requires dead arithmetic flags, and uses
+`LDA` only when the resulting SP is proven to fit 24 bits. The LLVM generator
+emits the standard NGPC C-stack entry contract; explicit SP writes and unknown
+instructions invalidate inferred ranges. See `COMPACT_STACK_ADJUSTMENTS.md`.
+
 ## Evaluation of the options that stay off (all six ROMs, current backend)
 
 Each option was built alone on top of the makefile defaults (clang-22, each
