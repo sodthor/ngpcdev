@@ -246,17 +246,17 @@ public class Cpu {
                 int sub  = fetch8() & 0xFF;
                 int pair = (sub - 0xE0) >> 2;
                 int inc  = 1 << (sub & 3);          // zz: 0->1, 1->2, 2->4
-                int v    = (reg.getDword32(pair) - inc) & 0xFFFFFF;
+                int v    = reg.getDword32(pair) - inc;
                 reg.setDword32(pair, v);
-                return v;
+                return v & 0xFFFFFF;
             }
             case 21: {                             // (Rn+) post-increment
                 int sub  = fetch8() & 0xFF;
                 int pair = (sub - 0xE0) >> 2;
                 int inc  = 1 << (sub & 3);
-                int v    = reg.getDword32(pair) & 0xFFFFFF;
-                reg.setDword32(pair, (v + inc) & 0xFFFFFF);
-                return v;
+                int v    = reg.getDword32(pair);
+                reg.setDword32(pair, v + inc);
+                return v & 0xFFFFFF;
             }
             case 19: {                             // extended: (Rn+d16) or (base+index)
                 // Sub-byte 0xE1 + pair*4 (E1=WA E5=BC E9=DE ED=HL F1=IX F5=IY F9=IZ FD=SP)
