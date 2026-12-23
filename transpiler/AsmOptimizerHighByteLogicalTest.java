@@ -30,6 +30,16 @@ public final class AsmOptimizerHighByteLogicalTest {
             var live = List.of(input.get(0), "\tpush f");
             if (!AsmOptimizer.narrowHighByteLogicalImmediate(live).equals(live)) throw new AssertionError("flags");
         }
+        var index = List.of("\tand iz, 0x1fff", "\tor iz, 0x4000", "\tpop sr");
+        if (!AsmOptimizer.narrowHighByteLogicalImmediate(index).equals(
+                List.of("\tand izh, 31", "\tor izh, 64", "\tpop sr"))) throw new AssertionError("index byte masks");
+        var block = List.of("\tor iz, 0x4000", "\textz xiz", "\tld xde, xiz",
+                "\tldir (xde+), (xhl+)", "\tpop xde", "\tpop xhl", "\tadd hl, wa");
+        if (!AsmOptimizer.narrowHighByteLogicalImmediate(block).get(0).equals("\tor izh, 64"))
+            throw new AssertionError("block move does not read flags");
+        var blockLive = new java.util.ArrayList<>(block); blockLive.set(6,"\tjr z, .Lend");
+        if (!AsmOptimizer.narrowHighByteLogicalImmediate(blockLive).equals(blockLive))
+            throw new AssertionError("block move is not a full flag kill");
         for (int wa = 0; wa < 65536; wa++) {
             if ((wa & 0x18ff) != ((wa & 255) | (((wa >>> 8) & 24) << 8))
                     || (wa & 0xff18) != ((wa & 0xff00) | ((wa & 255) & 24))

@@ -66,6 +66,7 @@ final class AsmPatterns {
      * must be completely untouched; labels/calls/opaque operations stop us. */
     static List<String> foldAutoUpdateMemory(List<String> lines) {
         if (!Boolean.parseBoolean(System.getProperty("ngpc.autoUpdateMemory", "true"))) return lines;
+        int maxGap = Math.max(0, Math.min(256, Integer.getInteger("ngpc.autoUpdateMaxGap", 32)));
         List<String> out = new ArrayList<>(lines);
         boolean protectedFn = false;
         for (int i = 0; i < out.size(); i++) {
@@ -90,7 +91,8 @@ final class AsmPatterns {
                 base = address.group(1);
                 if (!Collections.disjoint(registerBytes(base), operandBytes(store ? first.right() : first.left()))) continue;
             }
-            for (int j = i + 1; j < out.size() && j <= i + 8; j++) {
+            int gap = 0;
+            for (int j = i + 1; j < out.size(); j++) {
                 String core = coreLower(out.get(j));
                 if (core.isEmpty()) {
                     if (out.get(j).startsWith(AsmOptimizer.PROTECTED_BEGIN)
@@ -125,7 +127,8 @@ final class AsmPatterns {
                         // current bank is unknown. Keep all special-register
                         // gaps conservative, even when they look unrelated.
                         || PATTERN_DEAD_AFTER_SPECIAL.matcher(core).find()
-                        || !Collections.disjoint(registerBytes(base), operandBytes(core))) break;
+                         || !Collections.disjoint(registerBytes(base), operandBytes(core))) break;
+                if (++gap > maxGap) break;
             }
         }
         return out;
@@ -5370,8 +5373,18 @@ final class AsmPatterns {
     /** Narrow a local save only when its upper word is untouched and changing
      * stack depth cannot affect any instruction in the window. */
     static List<String> narrowLocalRegisterSaves(List<String> lines) {
+        return narrowLocalRegisterSaves(lines, true);
+    }
+
+    /** Same local proof without assuming a compiler register-bank ABI. Explicit
+     * bank aliases and bank/status changes are barriers in this mode. */
+    static List<String> narrowRuntimeRegisterSaves(List<String> lines) {
+        return narrowLocalRegisterSaves(lines, false);
+    }
+
+    private static List<String> narrowLocalRegisterSaves(List<String> lines, boolean requireBankZero) {
         var out = workingCopy(lines);
-        if (!lines.contains(BANK_ZERO_ABI)) return out;
+        if (requireBankZero && !lines.contains(BANK_ZERO_ABI)) return out;
         for (int i = 0; i < out.size(); i++) {
             Instruction save = parsedAt(out, i);
             if (!save.op().equals("push") || !save.left().matches("x(?:wa|bc|de|hl|ix|iy|iz)")) continue;
@@ -5387,6 +5400,7 @@ final class AsmPatterns {
                     break;
                 }
                 if (core.matches(".*\\b(?:xsp|sp|sr|rfp|f)\\b.*")
+                        || !requireBankZero && core.matches(".*\\b(?:[rqx]?(?:wa|bc|de|hl)|[rq]?[wabcdehl])[0-3]\\b.*")
                         || !Collections.disjoint(operandBytes(core), upper)) break;
                 // Block transfers implicitly update full pointers and only word BC.
                 if (n.op().matches("ldirw?|lddrw?")) {

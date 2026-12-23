@@ -11,9 +11,13 @@ final class AsmOptimizerControlFlow {
             "add", "sub", "and", "or", "xor", "cp", "inc", "dec", "extz", "exts",
             "sla", "sll", "sra", "srl", "bit", "set", "res", "neg", "cpl", "ex",
             "mul", "muls", "div", "divs", "nop", "push", "pushw", "pop", "scc",
-            "adc", "sbc", "rl", "rr", "rlc", "rrc", "call", "calr", "jr", "jrl", "jp", "ret");
+            "adc", "sbc", "rl", "rr", "rlc", "rrc", "call", "calr", "jr", "jrl", "jp", "ret", "reti",
+            "cpb", "cpw", "addb", "addw", "subb", "subw", "andb", "andw", "orb", "orw", "xorb", "xorw",
+            "incb", "incw", "decb", "decw", "ldir", "ldirw", "lddr", "lddrw");
 
-    private static String code(String line) { return AsmPatterns.stripComment(line); }
+    private static String code(String line) {
+        return AsmPatterns.stripComment(line).replaceAll("\\s+", " ").replaceAll("\\s*,\\s*", ", ");
+    }
     private static String op(String core) { return core.split(" ", 2)[0]; }
     private static String commentOnly(String raw) {
         int c = raw.indexOf(';');
@@ -34,7 +38,7 @@ final class AsmOptimizerControlFlow {
             if (core.isEmpty()) continue;
             if (core.equals("ret")) return true;
             String mnemonic = op(core);
-            if (!ORDINARY.contains(mnemonic) || mnemonic.matches("push|pushw|pop|call|calr|jr|jrl|jp")
+            if (!ORDINARY.contains(mnemonic) || mnemonic.matches("push|pushw|pop|call|calr|jr|jrl|jp|reti")
                     || Pattern.compile("\\b(?:xsp|sp|sr|f|pc)\\b").matcher(core).find()
                     || Pattern.compile("\\b(?:[rq]?x?(?:wa|bc|de|hl)[0-3])\\b").matcher(core).find()) return false;
         }
@@ -45,10 +49,10 @@ final class AsmOptimizerControlFlow {
         List<String> out = new ArrayList<>(lines);
         for (int i = 0; i < out.size(); i++) {
             Matcher call = CALL.matcher(code(out.get(i)));
-            if (!call.matches() || !safeLeaf(out, call.group(1))) continue;
+            if (!call.matches()) continue;
             int ret = i + 1;
             while (ret < out.size() && code(out.get(ret)).isEmpty()) ret++;
-            if (ret == out.size() || !code(out.get(ret)).equals("ret")) continue;
+            if (ret == out.size() || !code(out.get(ret)).equals("ret") || !safeLeaf(out, call.group(1))) continue;
             String raw = out.get(i);
             int c = raw.indexOf(';');
             out.set(i, raw.substring(0, raw.length() - raw.stripLeading().length())
@@ -76,7 +80,7 @@ final class AsmOptimizerControlFlow {
                 continue;
             }
             out.add(raw);
-            dead = core.equals("ret") || core.matches("(?:jp|jr|jrl) " + SYMBOL);
+            dead = core.equals("ret") || core.equals("reti") || core.matches("(?:jp|jr|jrl) " + SYMBOL);
         }
         return out;
     }

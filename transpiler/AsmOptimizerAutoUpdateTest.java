@@ -53,6 +53,31 @@ public final class AsmOptimizerAutoUpdateTest {
         }
         var gap = fold(body("ld wa, (xix)", "add wa, 7", "ld (xiy), wa", "inc 2, xix"));
         require(gap.get(2).contains("(xix+)"), "streaming gap");
+        var delayed = body("ld (xiy), xbc", "inc 4, xiy");
+        for (int n = 0; n < 16; n++) {
+            delayed.add(3, "\tld a, 7");
+            delayed.add(3, "; delayed update comment");
+        }
+        var delayedOut = fold(delayed);
+        require(delayedOut.contains("\tld (xiy+), xbc") && !delayedOut.contains("\tinc 4, xiy"), "delayed long store");
+        var cc900 = new ArrayList<>(List.of("\tmodule test", "f_code section code large align=1,1",
+                "\tpublic _f", "_f:", "\tld\t(xiy),xbc"));
+        for (int n = 0; n < 16; n++) cc900.add("\tld\ta,7");
+        cc900.addAll(List.of("\tinc\t4,xiy", "\tret"));
+        var ccOut = AsmOptimizerCc900.transform(cc900, Set.of("foldAutoUpdateMemory"), false).lines();
+        require(ccOut.contains("\tld\t(XIY+),XBC"), "cc900 delayed long store");
+        var tooFar = body("ld (xiy), xbc", "inc 4, xiy");
+        for (int n = 0; n < 34; n++) tooFar.add(3, "\tld a, 7");
+        require(fold(tooFar).equals(tooFar), "bounded gap");
+        String oldGap = System.getProperty("ngpc.autoUpdateMaxGap");
+        try {
+            System.setProperty("ngpc.autoUpdateMaxGap", "0");
+            require(fold(body("ld (xiy), xbc", "ld a, 7", "inc 4, xiy"))
+                    .equals(body("ld (xiy), xbc", "ld a, 7", "inc 4, xiy")), "configurable gap");
+        } finally {
+            if (oldGap == null) System.clearProperty("ngpc.autoUpdateMaxGap");
+            else System.setProperty("ngpc.autoUpdateMaxGap", oldGap);
+        }
         require(fold(body("dec 2, xix", "add wa, 7", "ld wa, (xix)")).get(3).contains("(-xix)"), "pre gap");
         for (String hazard : List.of("ld ix, 0", "ld qix, 0", "ld a, ixl", "ld xwa, xix", "ld (xix+2), wa",
                 ".Lentry:", "jr Z, .Lentry", "call _opaque", "calr _opaque", "djnz bc, .Lentry",
@@ -126,6 +151,14 @@ public final class AsmOptimizerAutoUpdateTest {
     }
     private static void assembled() throws Exception {
         Path dir = Files.createTempDirectory("auto-update-"); int executions = 0;
+        var delayed = body("ld (xiy), xbc", "inc 4, xiy");
+        for (int n = 0; n < 16; n++) delayed.add(3, "\tld a, 7");
+        byte[] delayedBefore = assemble(dir, "delayed-before", delayed);
+        byte[] delayedAfter = assemble(dir, "delayed-after", fold(delayed));
+        for (int seed = 0; seed < 32; seed++) {
+            Result before = execute(delayedBefore, seed, 5, 0x4008), after = execute(delayedAfter, seed, 5, 0x4008);
+            require(before.state().equals(after.state()) && after.cycles() < before.cycles(), "delayed store execution");
+        }
         String[] bases = {"xwa", "xbc", "xde", "xhl", "xix", "xiy", "xiz"};
         for (int base = 0; base < bases.length; base++) for (String data : base == 0
                 ? List.of("c", "bc", "xbc") : List.of("a", "wa", "xwa")) {

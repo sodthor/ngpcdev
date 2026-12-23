@@ -44,6 +44,10 @@ public class AsmOptimizer {
         if (outputPath == null) outputPath = inputPath;
 
         if (dialect != null) {
+            if ("asm900-runtime".equals(dialect)) {
+                AsmOptimizerRuntime.run(inputPath, outputPath, verbose, dryRun);
+                return;
+            }
             if (!"cc900".equals(dialect)) { System.err.println("Unknown dialect: " + dialect); System.exit(1); }
             AsmOptimizerCc900.run(inputPath, outputPath, passList, verbose, dryRun, preOptOutput);
             return;
@@ -357,7 +361,6 @@ public class AsmOptimizer {
             // update, DJNZ. See docs/CC900_OPTIMIZATION.md ("Instruction forms").
             new Pass("foldPushMemory", AsmPatterns::foldPushMemory, true),
             new Pass("foldSingleBitMemory", AsmPatterns::foldSingleBitMemory, true),
-            new Pass("foldCountedLoops", AsmPatterns::foldCountedLoops, true),
             new Pass("foldAddSubToIncDec[final]", linesForPass -> foldAddSubToIncDec(linesForPass, true, true), true),
             new Pass("mergeDuplicateReturnTails", AsmPatterns::mergeDuplicateReturnTails, true),
             new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls),
@@ -365,10 +368,18 @@ public class AsmOptimizer {
             // from earlier frame, allocation and save-removal analyses.
             new Pass("selectCompactStackAdjustments", AsmPatterns::selectCompactStackAdjustments, true),
             // Last: implicit pointer writes remain barriers to legacy passes.
-            new Pass("foldAutoUpdateMemory", AsmPatterns::foldAutoUpdateMemory, true),
+            new Pass("foldRangeProvenRamMasks", AsmOptimizerUpperWord::foldRangeMasks, true, true),
             // Encoding-only narrowing must not hide word masks from EXTZ,
             // register-value, copy forwarding and dead-extension cleanup.
-            new Pass("narrowHighByteLogicalImmediate", AsmOptimizer::narrowHighByteLogicalImmediate, true, true)
+            new Pass("narrowHighByteLogicalImmediate", AsmOptimizer::narrowHighByteLogicalImmediate, true, true),
+            new Pass("selectUpperWordImmediates", AsmOptimizerUpperWord::select, true, true),
+            new Pass("foldMappedCopyDestination", AsmOptimizer::foldMappedCopyDestination, true, true),
+            new Pass("foldAdjustedWordPush", AsmOptimizer::foldAdjustedWordPush, true, true),
+            new Pass("foldBlockCopySetup", AsmOptimizerBlockCopy::fold, true),
+            new Pass("narrowLocalRegisterSaves[final]", AsmPatterns::narrowLocalRegisterSaves, true, true),
+            new Pass("threadConditionalJumpTrampolines", AsmOptimizerJumpThreading::fold, true),
+            new Pass("foldAutoUpdateMemory", AsmPatterns::foldAutoUpdateMemory, true),
+            new Pass("foldCountedLoops", AsmOptimizerCountedLoops::fold, true)
         );
 
         if (onlyPasses != null) {
@@ -4290,13 +4301,13 @@ public class AsmOptimizer {
      * OR/XOR leave a zero-mask byte unchanged; AND leaves an FF-mask byte unchanged. */
     static List<String> narrowHighByteLogicalImmediate(List<String> lines) {
         List<String> out = new ArrayList<>(lines);
-        Pattern p = Pattern.compile("(or|xor|and) (wa|bc|de|hl), ([^,\\s]+)");
+        Pattern p = Pattern.compile("(or|xor|and) (wa|bc|de|hl|ix|iy|iz), ([^,\\s]+)");
         for (int i = 0; i < out.size(); i++) {
             Matcher m = p.matcher(AsmPatterns.stripComment(out.get(i)));
             if (!m.matches()) continue;
             var value = parseAsmImmediate(m.group(3));
             if (value.isEmpty() || value.getAsLong() < 0 || value.getAsLong() > 65535
-                    || !flagsDeadAfterInstruction(out, i)) continue;
+                    || !AsmOptimizerUpperWord.flagsDiscarded(out, i)) continue;
             int mask = (int) value.getAsLong(), low = mask & 255, highMask = mask >>> 8;
             int neutral = m.group(1).equals("and") ? 255 : 0;
             boolean highByte;
@@ -4304,16 +4315,66 @@ public class AsmOptimizer {
             else if (highMask == neutral && low != neutral) highByte = false;
             else continue; // Entirely neutral masks still set flags; leave to a separate pass.
             String high = switch (m.group(2)) {
-                case "wa" -> "w"; case "bc" -> "b"; case "de" -> "d"; default -> "h";
+                case "wa" -> "w"; case "bc" -> "b"; case "de" -> "d"; case "hl" -> "h";
+                default -> m.group(2) + "h";
             };
             String lowReg = switch (m.group(2)) {
-                case "wa" -> "a"; case "bc" -> "c"; case "de" -> "e"; default -> "l";
+                case "wa" -> "a"; case "bc" -> "c"; case "de" -> "e"; case "hl" -> "l";
+                default -> m.group(2) + "l";
             };
             String raw = out.get(i);
             int comment = raw.indexOf(';');
             out.set(i, raw.substring(0, raw.length() - raw.stripLeading().length())
                     + m.group(1) + " " + (highByte ? high : lowReg) + ", " + (highByte ? highMask : low)
                     + (comment < 0 ? "" : " " + raw.substring(comment)));
+        }
+        return out;
+    }
+
+    /** Compute the word saved in a dword push before pushing it instead of
+     * patching the stack. Requires the original temporary word to be dead. */
+    static List<String> foldAdjustedWordPush(List<String> lines) {
+        List<String> out = new ArrayList<>(lines);
+        for (int i = 0; i + 4 < out.size(); i++) {
+            String[] pattern = {"push xbc", "ld iz, bc", "sub iz, wa", "ld (xsp), iz", "ld bc, wa"};
+            boolean matches = true;
+            for (int j = 0; j < 5; j++) matches &= AsmPatterns.stripComment(out.get(i+j)).equals(pattern[j]);
+            if (!matches || !loadTemporaryDeadAfter(out, i + 4, "iz")) continue;
+            String[] replacement = {"sub bc, wa", "push xbc", null, null, "ld bc, wa"};
+            List<String> changed = new ArrayList<>();
+            for (int j = 0; j < 5; j++) {
+                String raw = out.get(i+j); int c=raw.indexOf(';');
+                String indent=raw.substring(0,raw.length()-raw.stripLeading().length());
+                if (replacement[j]!=null) changed.add(indent+replacement[j]+(c<0?"":" "+raw.substring(c)));
+                else if(c>=0)changed.add(indent+raw.substring(c));
+            }
+            out.subList(i,i+5).clear();out.addAll(i,changed);
+        }
+        return out;
+    }
+
+    /** Redirect the mapped destination through DE directly only if XIZ is dead. */
+    static List<String> foldMappedCopyDestination(List<String> lines) {
+        List<String> out = new ArrayList<>(lines);
+        for (int i = 0; i + 4 < out.size(); i++) {
+            if (!AsmPatterns.stripComment(out.get(i)).equals("ld iz, de")) continue;
+            Matcher a = Pattern.compile("and iz, (\\S+)").matcher(AsmPatterns.stripComment(out.get(i + 1)));
+            Matcher b = Pattern.compile("or iz, (\\S+)").matcher(AsmPatterns.stripComment(out.get(i + 2)));
+            if (!a.matches() || !b.matches() || parseAsmImmediate(a.group(1)).orElse(-1) != 0x1fff
+                    || parseAsmImmediate(b.group(1)).orElse(-1) != 0x4000
+                    || !AsmPatterns.stripComment(out.get(i + 3)).equals("extz xiz")
+                    || !AsmPatterns.stripComment(out.get(i + 4)).equals("ld xde, xiz")
+                    || !AsmOptimizerUpperWord.flagsDiscarded(out, i + 4)
+                    || !loadTemporaryDeadAfter(out, i + 4, "xiz")) continue;
+            String[] replacement = {null, "and d, 31", "or d, 64", "extz xde", null};
+            List<String> changed = new ArrayList<>();
+            for (int j = 0; j < 5; j++) {
+                String raw = out.get(i + j); int c = raw.indexOf(';');
+                String indent = raw.substring(0, raw.length() - raw.stripLeading().length());
+                if (replacement[j] != null) changed.add(indent + replacement[j] + (c < 0 ? "" : " " + raw.substring(c)));
+                else if (c >= 0) changed.add(indent + raw.substring(c));
+            }
+            out.subList(i, i + 5).clear(); out.addAll(i, changed);
         }
         return out;
     }
