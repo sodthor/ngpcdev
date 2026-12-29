@@ -8147,20 +8147,36 @@ final class AsmPatterns {
         return true;
     }
 
+    private static final int FL_C = 1, FL_N = 2, FL_V = 4, FL_H = 8, FL_Z = 16, FL_S = 32, FL_ALL = 63;
+
+    private static int condFlagReads(String cc) {
+        return switch (cc) {
+            case "z", "nz", "eq", "ne" -> FL_Z;
+            case "c", "nc", "ult", "uge" -> FL_C;
+            case "m", "mi", "p", "pl" -> FL_S;
+            case "ov", "nov", "pe", "po" -> FL_V;
+            case "ule", "ugt" -> FL_C | FL_Z;
+            case "lt", "ge" -> FL_S | FL_V;
+            case "le", "gt" -> FL_S | FL_V | FL_Z;
+            case "t", "f" -> 0;
+            default -> FL_ALL;
+        };
+    }
+
     private static boolean returnFlagsDeadAtCallers(List<String> lines, String function) {
         return returnFlagsDeadAtCallers(lines, function, false);
     }
 
     static boolean returnFlagsDeadAtCallers(List<String> lines, String function, boolean followCalls) {
-        return returnFlagsDeadAtCallers(lines, function, followCalls, false, new HashSet<>());
+        return returnFlagsDeadAtCallers(lines, function, followCalls, false, new HashSet<>(), FL_ALL);
     }
 
     static boolean returnFlagsDeadAtCallers(List<String> lines, String function, boolean followCalls, boolean allowImmShifts) {
-        return returnFlagsDeadAtCallers(lines, function, followCalls, allowImmShifts, new HashSet<>());
+        return returnFlagsDeadAtCallers(lines, function, followCalls, allowImmShifts, new HashSet<>(), FL_ALL);
     }
 
     private static boolean returnFlagsDeadAtCallers(List<String> lines, String function,
-            boolean followCalls, boolean allowImmShifts, Set<String> visitingCallers) {
+            boolean followCalls, boolean allowImmShifts, Set<String> visitingCallers, int liveMask) {
         if (isPartialModule(lines)) return false;
         String funcLower = function.toLowerCase(Locale.ROOT);
         if (visitingCallers.size() >= 8 || !visitingCallers.add(funcLower)) return false;
@@ -8175,7 +8191,7 @@ final class AsmPatterns {
                     Instruction n = parseCore(core);
                     if (!(n.op().equals("call") || n.op().equals("calr")) || !n.left().equals(funcLower)
                             || !(flagsDeadAlongSuccessors(lines, i)
-                                || followCalls && saveFlagsKilledBeforeRead(lines, i + 1, new HashSet<>(), visitingCallers, allowImmShifts))) return false;
+                                || followCalls && flagsSurviving(lines, i + 1, liveMask, new HashSet<>(), visitingCallers, allowImmShifts) == 0)) return false;
                     called = true;
                 }
                 return called;
@@ -8188,7 +8204,7 @@ final class AsmPatterns {
                 Instruction n = parseCore(core);
                 if (!(n.op().equals("call") || n.op().equals("calr")) || !n.left().equals(funcLower)
                         || !(flagsDeadAlongSuccessors(lines, i)
-                            || followCalls && saveFlagsKilledBeforeRead(lines, i + 1, new HashSet<>(), visitingCallers, allowImmShifts))) return false;
+                            || followCalls && flagsSurviving(lines, i + 1, liveMask, new HashSet<>(), visitingCallers, allowImmShifts) == 0)) return false;
                 called = true;
             }
             return called;
@@ -8199,78 +8215,159 @@ final class AsmPatterns {
 
     /** Save-removal-only status proof. A known direct callee must overwrite
      * incoming arithmetic flags before any read, on every traversed path.
-     * Unknown/recursive calls, status/bank operations, partial flag writers,
-     * alternate entries and unresolved branches are not summaries. */
+     * Unknown/recursive calls, status/bank operations, alternate entries and
+     * unresolved branches are not summaries. */
     static boolean saveFlagsKilledBeforeRead(List<String> lines, int first, Set<String> visiting) {
-        return saveFlagsKilledBeforeRead(lines, first, visiting, null, false);
+        return flagsSurviving(lines, first, FL_ALL, visiting, null, false) == 0;
     }
 
     /** Whole-module flag-kill proof following both direct callees and direct callers on RET. */
     static boolean saveFlagsKilledBeforeReadFull(List<String> lines, int first) {
-        return saveFlagsKilledBeforeRead(lines, first, new HashSet<>(), new HashSet<>(), true);
+        return flagsSurviving(lines, first, FL_ALL, new HashSet<>(), new HashSet<>(), true) == 0;
     }
 
-    private static boolean saveFlagsKilledBeforeRead(List<String> lines, int first,
+    /**
+     * Exact 6-bit per-flag CFG liveness analysis starting at {@code first} with {@code liveInit}.
+     * Returns {@code -1} if any live flag may be read (or an unknown/unresolvable op is hit),
+     * {@code 0} if all live flags are killed before any read on every path, or the bitmask of
+     * incoming flags that may survive to {@code ret} when summarizing a callee ({@code visitingCallers == null}).
+     */
+    private static int flagsSurviving(List<String> lines, int first, int liveInit,
             Set<String> visiting, Set<String> visitingCallers, boolean allowImmShifts) {
+        if (liveInit == 0) return 0;
         int begin = first - 1;
         while (begin >= 0 && !parsedAt(lines, begin).op().matches("_[\\w.$]+:")) begin--;
-        if (begin < 0) return false;
+        if (begin < 0) return -1;
         int end = begin + 1;
         while (end < lines.size() && !parsedAt(lines, end).op().matches("_[\\w.$]+:")
                 && !lines.get(end).startsWith(AsmOptimizer.PROTECTED_END)
                 && !parsedAt(lines, end).op().equals("end")) end++;
         Map<String, Integer> labels = new HashMap<>();
         for (int i = begin + 1; i < end; i++) if (parsedAt(lines, i).op().endsWith(":"))
-            if (labels.put(parsedAt(lines, i).op().replaceFirst(":$", ""), i) != null) return false;
+            if (labels.put(parsedAt(lines, i).op().replaceFirst(":$", ""), i) != null) return -1;
+        String enclosing = parsedAt(lines, begin).op().replaceFirst(":$", "");
+        ArrayDeque<int[]> work = new ArrayDeque<>();
         Set<Integer> seen = new HashSet<>();
-        for (int i = first; i < end && seen.add(i);) {
+        work.add(new int[]{first, liveInit});
+        int survivedAtRet = 0;
+        while (!work.isEmpty()) {
+            int[] state = work.removeFirst();
+            int i = state[0], live = state[1];
+            if (live == 0) continue;
+            if (i >= end || seen.size() > 2000) return -1;
+            if (!seen.add((i << 6) | live)) continue;
             String core = lines.get(i).split(";", 2)[0].strip().toLowerCase(Locale.ROOT);
             Instruction n = parsedAt(lines, i);
-            if (core.isEmpty() || core.startsWith(".") && core.endsWith(":")) { i++; continue; }
+            if (core.isEmpty() || (core.endsWith(":") && !isGlobalLabelRaw(lines.get(i)))) {
+                work.add(new int[]{i + 1, live});
+                continue;
+            }
             if ((n.op().equals("call") || n.op().equals("calr")) && n.right().isEmpty()) {
                 String target = n.left();
-                if (!target.matches("_[\\w.$]+") || visiting.size() >= 32 || !visiting.add(target)) return false;
+                if (!target.matches("_[\\w.$]+") || visiting.size() >= 32 || !visiting.add(target)) return -1;
                 int entry = -1;
                 if (lines instanceof TrackedLines tl) {
                     int cfi = tl.cache().findCalleeFuncIndex(target);
                     if (cfi >= 0) entry = tl.cache().funcStarts[cfi];
                 } else {
                     for (int j = 0; j < lines.size(); j++) if (parsedAt(lines, j).op().equals(target + ":")) {
-                        if (entry >= 0) return false;
+                        if (entry >= 0) { entry = -1; break; }
                         entry = j;
                     }
                 }
-                // Once all incoming flags are killed, subsequent instructions
-                // cannot observe the relocated caller's old status.
-                boolean killed = entry >= 0 && saveFlagsKilledBeforeRead(lines, entry + 1, visiting, null, allowImmShifts);
+                int rem = entry >= 0 ? flagsSurviving(lines, entry + 1, live, visiting, null, allowImmShifts) : -1;
                 visiting.remove(target);
-                return killed;
+                if (rem < 0) return -1;
+                if (rem > 0) {
+                    if (!allowImmShifts) return -1;
+                    work.add(new int[]{i + 1, rem});
+                }
+                continue;
             }
-            if (n.op().matches("jr|jrl|jp") && n.right().isEmpty()) {
-                Integer target = labels.get(n.left());
-                if (target == null) return false;
-                i = target; continue;
+            if (n.op().matches("jr|jrl|jp")) {
+                if (n.right().isEmpty()) {
+                    Integer target = labels.get(n.left());
+                    if (target == null) return -1;
+                    work.add(new int[]{target, live});
+                    continue;
+                }
+                if (!allowImmShifts || (live & condFlagReads(n.left())) != 0) return -1;
+                Integer target = labels.get(n.right());
+                if (target == null) return -1;
+                work.add(new int[]{target, live});
+                work.add(new int[]{i + 1, live});
+                continue;
             }
-            if (n.op().equals("ret") && visiting.isEmpty() && visitingCallers != null) {
-                String enclosing = parsedAt(lines, begin).op().replaceFirst(":$", "");
-                return isGlobalName(enclosing)
-                    && returnFlagsDeadAtCallers(lines, enclosing, true, allowImmShifts, visitingCallers);
+            if (n.op().equals("djnz")) {
+                if (!allowImmShifts) return -1;
+                String tgt = n.right().isEmpty() ? n.left() : n.right();
+                Integer target = labels.get(tgt);
+                if (target == null) return -1;
+                work.add(new int[]{target, live});
+                work.add(new int[]{i + 1, live});
+                continue;
+            }
+            if (n.op().equals("ret")) {
+                if (!n.left().isEmpty()) {
+                    if (!allowImmShifts || (live & condFlagReads(n.left())) != 0) return -1;
+                    work.add(new int[]{i + 1, live});
+                }
+                if (visitingCallers == null) {
+                    survivedAtRet |= live;
+                    continue;
+                }
+                if (!visiting.isEmpty() || !isGlobalName(enclosing)
+                        || !returnFlagsDeadAtCallers(lines, enclosing, true, allowImmShifts, visitingCallers, live)) return -1;
+                continue;
+            }
+            if (allowImmShifts && (n.op().equals("rcf") || n.op().equals("scf"))) {
+                work.add(new int[]{i + 1, live & ~(FL_C | FL_H | FL_N)});
+                continue;
+            }
+            if (allowImmShifts && n.op().matches("(?:ldi|ldir|ldd|lddr)[bw]?")) {
+                if ((core.indexOf('s') >= 0 || core.indexOf('f') >= 0) && hasSpecialToken(core, true)) return -1;
+                work.add(new int[]{i + 1, live & ~(FL_V | FL_H | FL_N)});
+                continue;
             }
             Instruction eff = memoryImmediateEffect(n);
-            if (!dataflowInstruction(eff, core)) return false;
+            if (!dataflowInstruction(eff, core)) return -1;
+            if (allowImmShifts && n.op().equals("bit")) {
+                work.add(new int[]{i + 1, live & ~(FL_Z | FL_H | FL_N)});
+                continue;
+            }
             if (eff.op().matches("cp|add|sub|and|or|xor") && (width(eff.left()) >= 8 || !eff.op().equals(n.op()))
-                    || n.op().equals("add") && n.left().equals("xsp") && saveStackAdjustment(n) != 0) return true;
-            if (eff.op().matches("ld|lda|extz|nop")
+                    || n.op().matches("add|sub") && n.left().equals("xsp") && saveStackAdjustment(n) != 0) {
+                continue; // all 6 flags overwritten
+            }
+            if (allowImmShifts && n.op().matches("sla|sll|sra|srl") && !registerBytes(n.right()).isEmpty()
+                    && AsmOptimizer.parseAsmImmediate(n.left()).stream().anyMatch(v -> v >= 1 && v <= 16)) {
+                int w = width(n.right());
+                int killed = (w == 8 || w == 16) ? FL_ALL : (FL_S | FL_Z | FL_H | FL_N | FL_C);
+                int nextLive = live & ~killed;
+                if (nextLive != 0) work.add(new int[]{i + 1, nextLive});
+                continue;
+            }
+            if (n.op().matches("inc|dec") && n.left().matches("[1-8]")
+                    && (!registerBytes(n.right()).isEmpty() || n.right().equals("xsp"))) {
+                int nextLive = width(n.right()) == 8 ? (live & FL_C) : live;
+                if (nextLive != 0) work.add(new int[]{i + 1, nextLive});
+                continue;
+            }
+            if (allowImmShifts && n.op().matches("inc[bw]|dec[bw]") && n.left().matches("[1-8]")) {
+                int nextLive = live & FL_C;
+                if (nextLive != 0) work.add(new int[]{i + 1, nextLive});
+                continue;
+            }
+            if (eff.op().matches("ld|lda|extz|exts|nop")
                     || n.op().matches("mul|muls") && !registerBytes(n.left()).isEmpty()
                     || n.op().matches("push|pop") && !registerBytes(n.left()).isEmpty()
-                    || n.op().equals("pushw") && AsmOptimizer.parseAsmImmediate(n.left()).isPresent()
-                    || n.op().matches("inc|dec") && (!registerBytes(n.right()).isEmpty() || n.right().equals("xsp"))
-                        && n.left().matches("[1-8]")
-                    || allowImmShifts && n.op().matches("sla|sra|srl") && !registerBytes(n.right()).isEmpty()
-                        && AsmOptimizer.parseAsmImmediate(n.left()).stream().anyMatch(v -> v >= 1 && v <= 16)) { i++; continue; }
-            return false;
+                    || n.op().equals("pushw") && AsmOptimizer.parseAsmImmediate(n.left()).isPresent()) {
+                work.add(new int[]{i + 1, live});
+                continue;
+            }
+            return -1;
         }
-        return false;
+        return survivedAtRet;
     }
 
     // INC/DEC on registers are flag-neutral; unlike ADD XSP, they need no
@@ -8621,6 +8718,20 @@ final class AsmPatterns {
                             aluIdx = k;
                             alu = cand;
                         }
+                    }
+                }
+            } else if (next.op().matches("sla|sll|srl|sra") && next.left().matches("\\d+")
+                    && next.right().matches(bits == 8 ? "[wabcdehl]" : "wa|bc|de|hl")
+                    && Collections.disjoint(registerBytes(next.right()), rLanes)
+                    && Collections.disjoint(registerBytes(next.right()), memLanes)) {
+                // A register shift between the load and its ALU use touches neither the loaded register nor memory.
+                int k = nextNonBlankInBlock(out, j);
+                if (k >= 0) {
+                    Instruction cand = parsedAt(out, k);
+                    if (cand.op().matches("add|sub|and|or|xor|cp")
+                            && cand.left().equals(next.right()) && cand.right().equals(r)) {
+                        aluIdx = k;
+                        alu = cand;
                     }
                 }
             }

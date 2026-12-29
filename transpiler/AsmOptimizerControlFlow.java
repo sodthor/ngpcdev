@@ -5,7 +5,7 @@ import java.util.regex.*;
 final class AsmOptimizerControlFlow {
     private static final String SYMBOL = "[A-Za-z_.$][\\w.$]*";
     private static final Pattern LABEL = Pattern.compile(SYMBOL + ":");
-    private static final Pattern CALL = Pattern.compile("call (" + SYMBOL + ")");
+    private static final Pattern CALL = Pattern.compile("(call|calr|callh) ([^,;]+)");
     // Deliberately omit conditional control flow, bank switches and opaque ops.
     private static final Set<String> ORDINARY = Set.of("ld", "lda", "ldb", "ldw",
             "add", "sub", "and", "or", "xor", "cp", "inc", "dec", "extz", "exts",
@@ -45,23 +45,254 @@ final class AsmOptimizerControlFlow {
         return false;
     }
 
-    static List<String> foldTailCalls(List<String> lines) {
+    /** True iff a local callee {@code target} visibly consumes or inspects its own return address
+     *  on the stack (e.g. cooperative coroutine yields like {@code pop xiz; ...; ret}, {@code ex (xsp), hl}
+     *  at stack depth 0, or {@code retd}). Tail-folding a call to such a callee would corrupt the stack! */
+    private static boolean calleeConsumesReturnAddress(List<String> lines, Map<String, Integer> labels,
+                                                       Set<String> duplicates, String target) {
+        Integer start = labels.get(target);
+        if (start == null || duplicates.contains(target)) return false;
+        ArrayDeque<int[]> work = new ArrayDeque<>();
+        Set<Long> seen = new HashSet<>();
+        work.add(new int[]{start + 1, 0});
+        while (!work.isEmpty()) {
+            int[] st = work.removeFirst();
+            int i = st[0], depth = st[1];
+            if (i >= lines.size() || seen.size() > 600) return false;
+            if (!seen.add((((long) i) << 5) | depth)) continue;
+            String raw = lines.get(i);
+            if (raw.startsWith(";@cc900-block")) continue;
+            String c = code(raw);
+            if (c.isEmpty() || LABEL.matcher(c).matches()) { work.add(new int[]{i + 1, depth}); continue; }
+            String cl = c.toLowerCase(Locale.ROOT);
+            if (cl.startsWith("retd ")) return true;
+            if (cl.equals("ret") || cl.equals("reti")) continue;
+            if (depth == 0 && (cl.contains("(xsp") || cl.contains("(sp") || cl.matches("(?:inc|dec|add|sub|lda) .*\\bx?sp\\b.*"))) {
+                return true;
+            }
+            if (cl.startsWith("push ") || cl.startsWith("pushw ")) {
+                if (depth < 16) work.add(new int[]{i + 1, depth + 1});
+                continue;
+            }
+            if (cl.startsWith("pop ")) {
+                if (depth == 0) return true; // pops caller's return address!
+                work.add(new int[]{i + 1, depth - 1});
+                continue;
+            }
+            Matcher uj = UNCOND_BRANCH.matcher(c);
+            if (uj.matches()) {
+                String dst = uj.group(2);
+                if (AsmPatterns.registerBytes(dst.toLowerCase(Locale.ROOT)).isEmpty()) {
+                    Integer di = labels.get(dst);
+                    if (di != null && !duplicates.contains(dst)) work.add(new int[]{di, depth});
+                }
+                continue;
+            }
+            Matcher cj = COND_BRANCH.matcher(c);
+            if (cj.matches()) {
+                String dst = cj.group(3);
+                Integer di = labels.get(dst);
+                if (di != null && !duplicates.contains(dst)) work.add(new int[]{di, depth});
+                work.add(new int[]{i + 1, depth});
+                continue;
+            }
+            if (cl.startsWith("djnz ")) {
+                int comma = c.indexOf(',');
+                if (comma > 0) {
+                    String dst = c.substring(comma + 1).strip();
+                    Integer di = labels.get(dst);
+                    if (di != null && !duplicates.contains(dst)) work.add(new int[]{di, depth});
+                }
+                work.add(new int[]{i + 1, depth});
+                continue;
+            }
+            work.add(new int[]{i + 1, depth});
+        }
+        return false;
+    }
+
+    static List<String> foldTailCalls(List<String> lines) { return foldTailCalls(lines, false); }
+
+    static List<String> foldTailCalls(List<String> lines, boolean allowLabeledRet) {
         List<String> out = new ArrayList<>(lines);
+        // Default policy assumes an ordinary tail-call ABI, while still refusing to tail-fold
+        // into local callees that visibly pop or inspect their own return address on the stack.
+        // Strict mode retains the previous local-leaf proof requirement.
+        boolean strict = Boolean.getBoolean("ngpc.strictTailCalls");
+        Map<String, Integer> labels = null;
+        Set<String> duplicates = null;
+        Map<String, Boolean> consumesRetCache = null;
         for (int i = 0; i < out.size(); i++) {
             Matcher call = CALL.matcher(code(out.get(i)));
             if (!call.matches()) continue;
             int ret = i + 1;
-            while (ret < out.size() && code(out.get(ret)).isEmpty()) ret++;
-            if (ret == out.size() || !code(out.get(ret)).equals("ret") || !safeLeaf(out, call.group(1))) continue;
+            boolean crossedLabel = false;
+            while (ret < out.size()) {
+                String c = code(out.get(ret));
+                if (c.isEmpty()) { ret++; continue; }
+                if (allowLabeledRet && LABEL.matcher(c).matches()) { crossedLabel = true; ret++; continue; }
+                break;
+            }
+            if (ret == out.size() || !code(out.get(ret)).equals("ret")
+                    || strict && !safeLeaf(out, call.group(2))) continue;
+            if (!strict) {
+                String tgt = call.group(2);
+                if (labels == null) {
+                    labels = new HashMap<>();
+                    duplicates = new HashSet<>();
+                    consumesRetCache = new HashMap<>();
+                    for (int k = 0; k < out.size(); k++) {
+                        String ck = code(out.get(k));
+                        if (LABEL.matcher(ck).matches()) {
+                            String name = ck.substring(0, ck.length() - 1);
+                            if (labels.put(name, k) != null) duplicates.add(name);
+                        }
+                    }
+                }
+                final Map<String, Integer> lblMap = labels;
+                final Set<String> dupSet = duplicates;
+                if (consumesRetCache.computeIfAbsent(tgt,
+                        t -> calleeConsumesReturnAddress(out, lblMap, dupSet, t))) continue;
+            }
             String raw = out.get(i);
             int c = raw.indexOf(';');
             out.set(i, raw.substring(0, raw.length() - raw.stripLeading().length())
-                    + "jp " + call.group(1) + (c < 0 ? "" : " " + raw.substring(c)));
-            String comment = commentOnly(out.get(ret));
-            if (comment == null) out.remove(ret); else out.set(ret, comment);
+                    + (call.group(1).equals("calr") ? "jrl " : "jp ") + call.group(2)
+                    + (c < 0 ? "" : " " + raw.substring(c)));
+            if (!crossedLabel) {
+                String comment = commentOnly(out.get(ret));
+                if (comment == null) { out.remove(ret); labels = null; } else out.set(ret, comment);
+            }
         }
         return out;
     }
+
+    private static final String INVERTIBLE_COND = "z|nz|c|nc|eq|ne|lt|le|gt|ge|ult|ule|ugt|uge|ov|nov|mi|pl|p|m|pe|po";
+    private static final Pattern COND_BRANCH = Pattern.compile("(jr|jrl|jp) (" + INVERTIBLE_COND + "), (" + SYMBOL + ")");
+    private static final Pattern UNCOND_BRANCH = Pattern.compile("(jr|jrl|jp) (" + SYMBOL + ")");
+    private static final Pattern UNCOND_JP = Pattern.compile("jp " + SYMBOL);
+
+    private static String invertCond(String cc) {
+        return switch (cc) {
+            case "z" -> "nz"; case "nz" -> "z";
+            case "eq" -> "ne"; case "ne" -> "eq";
+            case "c" -> "nc"; case "nc" -> "c";
+            case "ult" -> "uge"; case "uge" -> "ult";
+            case "ule" -> "ugt"; case "ugt" -> "ule";
+            case "lt" -> "ge"; case "ge" -> "lt";
+            case "le" -> "gt"; case "gt" -> "le";
+            case "ov" -> "nov"; case "nov" -> "ov";
+            case "pe" -> "po"; case "po" -> "pe";
+            case "mi" -> "pl"; case "pl" -> "mi";
+            case "m" -> "p"; case "p" -> "m";
+            default -> null;
+        };
+    }
+
+    private static boolean inUnlabeledJpTable(List<String> lines, int index) {
+        String c = code(lines.get(index));
+        if (!UNCOND_JP.matcher(c).matches()) return false;
+        for (int k = index - 1; k >= 0; k--) {
+            String p = code(lines.get(k));
+            if (p.isEmpty()) continue;
+            if (UNCOND_JP.matcher(p).matches()) return true;
+            break;
+        }
+        for (int k = index + 1; k < lines.size(); k++) {
+            String n = code(lines.get(k));
+            if (n.isEmpty()) continue;
+            if (UNCOND_JP.matcher(n).matches()) return true;
+            break;
+        }
+        return false;
+    }
+
+    /** Replace branches to a bare {@code ret} label with {@code ret} (or {@code ret cc}
+     *  when {@code allowConditionalRet} is enabled). Never deletes labels. */
+    static List<String> foldBranchesToRet(List<String> lines, boolean allowConditionalRet) {
+        Map<String, Integer> labels = new HashMap<>();
+        Set<String> duplicates = new HashSet<>();
+        for (int i = 0; i < lines.size(); i++) {
+            String c = code(lines.get(i));
+            if (LABEL.matcher(c).matches()) {
+                String name = c.substring(0, c.length() - 1);
+                if (labels.put(name, i) != null) duplicates.add(name);
+            }
+        }
+        Set<String> bareRet = new HashSet<>();
+        for (var e : labels.entrySet()) {
+            if (duplicates.contains(e.getKey())) continue;
+            int j = e.getValue() + 1;
+            while (j < lines.size() && (code(lines.get(j)).isEmpty() || LABEL.matcher(code(lines.get(j))).matches())) j++;
+            if (j < lines.size() && code(lines.get(j)).equals("ret")) bareRet.add(e.getKey());
+        }
+        if (bareRet.isEmpty()) return new ArrayList<>(lines);
+        List<String> out = new ArrayList<>(lines);
+        for (int i = 0; i < out.size(); i++) {
+            String raw = out.get(i), c = code(raw);
+            Matcher u = UNCOND_BRANCH.matcher(c);
+            if (u.matches()) {
+                String target = u.group(2);
+                if (bareRet.contains(target) && AsmPatterns.registerBytes(target).isEmpty() && !inUnlabeledJpTable(out, i)) {
+                    int cm = raw.indexOf(';');
+                    String indent = raw.substring(0, raw.length() - raw.stripLeading().length());
+                    out.set(i, indent + "ret" + (cm < 0 ? "" : " " + raw.substring(cm)));
+                }
+                continue;
+            }
+            if (allowConditionalRet) {
+                Matcher cond = COND_BRANCH.matcher(c);
+                if (cond.matches() && bareRet.contains(cond.group(3))) {
+                    int cm = raw.indexOf(';');
+                    String indent = raw.substring(0, raw.length() - raw.stripLeading().length());
+                    out.set(i, indent + "ret " + cond.group(2) + (cm < 0 ? "" : " " + raw.substring(cm)));
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Invert {@code jr/jrl/jp cc, L1; op2 L2; L1:} to {@code op2 !cc, L2; L1:},
+     *  preserving {@code op2}'s width (never widening JR/JRL) and keeping {@code L1:}. */
+    static List<String> invertBranchOverJump(List<String> lines) {
+        List<String> out = new ArrayList<>(lines);
+        for (int i = 0; i < out.size(); i++) {
+            Matcher b1 = COND_BRANCH.matcher(code(out.get(i)));
+            if (!b1.matches()) continue;
+            int j = i + 1;
+            while (j < out.size() && code(out.get(j)).isEmpty()) j++;
+            if (j >= out.size()) continue;
+            Matcher b2 = UNCOND_BRANCH.matcher(code(out.get(j)));
+            if (!b2.matches()) continue;
+            String target2 = b2.group(2);
+            if (!AsmPatterns.registerBytes(target2).isEmpty()) continue;
+            String skipLabel = b1.group(3);
+            boolean matchedSkip = false;
+            for (int k = j + 1; k < out.size(); k++) {
+                String ck = code(out.get(k));
+                if (ck.isEmpty()) continue;
+                if (LABEL.matcher(ck).matches()) {
+                    if (ck.substring(0, ck.length() - 1).equals(skipLabel)) { matchedSkip = true; break; }
+                    continue;
+                }
+                break;
+            }
+            if (!matchedSkip) continue;
+            String inv = invertCond(b1.group(2));
+            if (inv == null) continue;
+            String raw1 = out.get(i), raw2 = out.get(j);
+            String indent = raw1.substring(0, raw1.length() - raw1.stripLeading().length());
+            int cm1 = raw1.indexOf(';'), cm2 = raw2.indexOf(';');
+            String comment = cm1 >= 0 ? " " + raw1.substring(cm1) : (cm2 >= 0 ? " " + raw2.substring(cm2) : "");
+            out.set(i, indent + b2.group(1) + " " + inv + ", " + target2 + comment);
+            String extraComment = (cm1 >= 0 && cm2 >= 0) ? commentOnly(raw2) : null;
+            if (extraComment == null) out.remove(j); else out.set(j, extraComment);
+        }
+        return out;
+    }
+
+    private static final Pattern FALLTHROUGH_BRANCH = Pattern.compile(
+            "(?:jr|jrl|jp) (?:(?:z|nz|c|nc|eq|ne|lt|le|gt|ge|ult|ule|ugt|uge|ov|nov|mi|pl|p|m|pe|po|t), )?(" + SYMBOL + ")");
 
     static List<String> removeDeadInstructions(List<String> lines) {
         List<String> out = new ArrayList<>();
@@ -80,7 +311,45 @@ final class AsmOptimizerControlFlow {
                 continue;
             }
             out.add(raw);
-            dead = core.equals("ret") || core.equals("reti") || core.matches("(?:jp|jr|jrl) " + SYMBOL);
+            dead = core.equals("ret") || core.equals("reti")
+                    || core.matches("(?:jp|jr|jrl) " + SYMBOL)
+                    || core.matches("jp \\(x(?:wa|bc|de|hl|ix|iy|iz)\\)");
+        }
+        return out;
+    }
+
+    /** Eliminate conditional or unconditional branches whose target label is
+     *  immediately next (separated only by comments, blanks, or adjacent labels). */
+    static List<String> removeFallthroughBranches(List<String> lines) {
+        List<String> out = new ArrayList<>(lines.size());
+        for (int i = 0; i < lines.size(); i++) {
+            String raw = lines.get(i);
+            String core = code(raw);
+            Matcher branch = FALLTHROUGH_BRANCH.matcher(core);
+            if (branch.matches()) {
+                String target = branch.group(1);
+                if (AsmPatterns.registerBytes(target).isEmpty()) {
+                    boolean fallsThrough = false;
+                    for (int j = i + 1; j < lines.size(); j++) {
+                        String next = code(lines.get(j));
+                        if (next.isEmpty()) continue;
+                        if (LABEL.matcher(next).matches()) {
+                            if (next.substring(0, next.length() - 1).equals(target)) {
+                                fallsThrough = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    if (fallsThrough) {
+                        String comment = commentOnly(raw);
+                        if (comment != null) out.add(comment);
+                        continue;
+                    }
+                }
+            }
+            out.add(raw);
         }
         return out;
     }

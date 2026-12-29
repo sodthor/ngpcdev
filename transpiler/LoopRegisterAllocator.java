@@ -122,6 +122,89 @@ final class LoopRegisterAllocator {
         lines.addAll(result);
     }
 
+    /**
+     * Keeps a 16-bit AND mask that a loop uses at least {@code MIN} times in an otherwise unused
+     * saved alternate-bank register: {@code and r16, rR} is one byte shorter than {@code and r16, imm16}.
+     * The register is loaded once on entry and saved like the fragment's other registers.
+     */
+    static void hoistLoopInvariantMasks(List<String> lines, int frameSize) {
+        final int MIN = 4;
+        int first = 0;
+        List<String> saved = new ArrayList<>();
+        while (first < lines.size() && lines.get(first).startsWith("\tpush ")) saved.add(lines.get(first++).substring(6));
+        if (Boolean.getBoolean("ngpc.debugHorner")) System.err.println("[mask] " + lines.subList(0, Math.min(lines.size(), first + 3)) + " frame=" + frameSize);
+        if (first >= lines.size() || !lines.get(first).equals("\tadd xsp, -" + frameSize + "\t; experimental loop frame")) return;
+        int end = lines.size() - saved.size() - 1;
+        if (end <= first || !lines.get(end).equals("\tadd xsp, " + frameSize)) return;
+        Pattern and = Pattern.compile("\\tand (wa|bc|de|hl|ix|iy|iz), ([0-9]+|0[0-9a-f]+h)");
+        Map<String, Integer> counts = new HashMap<>();
+        for (int i = first + 1; i < end; i++) {
+            String code = lines.get(i);
+            if (code.matches("\\t(?:call|calr|swi|ldf|ex|push|pop|incf|decf)\\b.*")) return;
+            if (code.contains("(xsp") && !code.matches("\\tld (?:\\w+, \\(xsp\\+\\d+\\)|\\(xsp\\+\\d+\\), \\w+)")) return;
+            Matcher m = and.matcher(code);
+            if (m.matches()) {
+                String v = m.group(2);
+                long value = v.endsWith("h") ? Long.parseLong(v.substring(0, v.length() - 1), 16) : Long.parseLong(v);
+                if (value > 0xff) counts.merge(v, 1, Integer::sum);
+            }
+        }
+        String imm = counts.entrySet().stream().filter(e -> e.getValue() >= MIN)
+            .max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse(null);
+        if (Boolean.getBoolean("ngpc.debugHorner")) System.err.println("[mask] counts=" + counts + " ands=" + lines.stream().filter(l -> l.contains("and ")).limit(3).toList());
+        if (imm == null) return;
+        String free = null;
+        for (String reg : BANK) {
+            String pair = reg.substring(1, 3), bank = reg.substring(3);
+            Pattern mentions = Pattern.compile("\\b(?:" + reg + "|[rq]" + pair + bank + "|[rq][" + pair + "]" + bank + ")\\b");
+            if (lines.stream().skip(first).limit(end - first).noneMatch(l -> mentions.matcher(l.split(";", 2)[0]).find())) { free = reg; break; }
+        }
+        if (free == null) return;
+        String r16 = "r" + free.substring(1);
+        for (int i = first + 1; i < end; i++) {
+            Matcher m = and.matcher(lines.get(i));
+            if (m.matches() && m.group(2).equals(imm)) lines.set(i, "\tand " + m.group(1) + ", " + r16);
+        }
+        lines.add(first + 1, "\tld " + free + ", " + imm);
+        if (!saved.contains(free)) {
+            Pattern slot = Pattern.compile("\\(xsp\\+(\\d+)\\)");
+            for (int i = first + 1; i < lines.size(); i++) {
+                Matcher refs = slot.matcher(lines.get(i));
+                StringBuilder patched = new StringBuilder();
+                while (refs.find()) {
+                    int offset = Integer.parseInt(refs.group(1));
+                    refs.appendReplacement(patched, "(xsp+" + (offset >= frameSize ? offset + 4 : offset) + ")");
+                }
+                refs.appendTail(patched);
+                lines.set(i, patched.toString());
+            }
+            lines.add(lines.size() - saved.size(), "\tpop " + free);
+            lines.add(first, "\tpush " + free);
+        }
+    }
+
+    private static boolean overwrittenBeforeRead(List<String> lines, int from, String register) {
+        Pattern names;
+        Matcher bank = Pattern.compile("x(wa|bc|de|hl)([123])").matcher(register);
+        if (bank.matches()) {
+            String b = bank.group(1), n = bank.group(2);
+            names = Pattern.compile("\\b(?:x" + b + n + "|r" + b + n + "|q" + b + n + "|r" + b.charAt(0) + n
+                + "|r" + b.charAt(1) + n + ")\\b");
+        } else names = aliases(register);
+        Pattern full = Pattern.compile("\\tld " + register + ", (.+)");
+        for (int k = from; k < lines.size(); k++) {
+            String line = lines.get(k);
+            String s = line.strip();
+            if (s.isEmpty() || s.startsWith(";")) continue;
+            if (s.endsWith(":") || s.startsWith("jr") || s.startsWith("jp") || s.startsWith("ret")
+                    || s.startsWith("call") || s.startsWith("djnz") || s.startsWith("push") || s.startsWith("pop")) return false;
+            Matcher fm = full.matcher(line);
+            if (fm.matches()) return !names.matcher(fm.group(1)).find();
+            if (names.matcher(s).find()) return false;
+        }
+        return false;
+    }
+
     private static Pattern aliases(String register) {
         String names = switch (register) {
             case "xwa" -> "xwa|wa|qwa|w|a";
@@ -513,7 +596,7 @@ final class LoopRegisterAllocator {
             }
             // Narrow 32-bit `sla k, xreg`, `or xreg, xother`, and dead `extz xreg` when upper 16 bits of xreg are dead.
             Pattern sla32 = Pattern.compile("\\tsla ([1-9]|1[0-5]), (x(?:bc|de|hl|ix|iy|iz))");
-            Pattern or32 = Pattern.compile("\\tor (x(?:bc|de|hl|ix|iy|iz)), (x(?:wa|bc|de|hl|ix|iy|iz))");
+            Pattern or32 = Pattern.compile("\\tor (x(?:bc|de|hl|ix|iy|iz)), (x(?:wa|bc|de|hl|ix|iy|iz)|x(?:wa|bc|de|hl)[123])");
             Pattern extz32 = Pattern.compile("\\textz (x(?:wa|bc|de|hl|ix|iy|iz))");
             boolean narrowed;
             do {
@@ -538,7 +621,8 @@ final class LoopRegisterAllocator {
                         String reg = om.group(1), other = om.group(2);
                         int[] m = masks.computeIfAbsent(reg, r -> registerLiveMask(lines, curSucc, r, deadAfter));
                         if ((m[i + 1] & 0xffff0000) == 0 && flagsDeadFrom(lines, i + 1)) {
-                            lines.set(i, "\tor " + reg.substring(1) + ", " + other.substring(1));
+                            String low = other.matches("x\\w\\w[123]") ? "r" + other.substring(1) : other.substring(1);
+                            lines.set(i, "\tor " + reg.substring(1) + ", " + low);
                             narrowed = true;
                             break;
                         }
@@ -555,6 +639,48 @@ final class LoopRegisterAllocator {
                     }
                 }
             } while (narrowed);
+            // `ld wa, (mem) ; extz xwa ; ld xR, xwa ; [sla k, H ;] or H, R` -> `[sla k, H ;] or H, (mem)`
+            // when xwa is dead after the copy and xR is overwritten before any read in the same block.
+            List<int[]> succ4 = successors(lines);
+            if (succ4 != null) {
+                boolean[] live4 = registerLive(lines, succ4, "xwa");
+                Pattern copy = Pattern.compile("\\tld (x(?:bc|de|hl|ix|iy|iz)|x(?:wa|bc|de|hl)[123]), xwa");
+                Pattern shift = Pattern.compile("\\t(?:sla|sll|srl|sra) \\d+, (bc|de|hl)");
+                Pattern orR = Pattern.compile("\\tor (bc|de|hl), (\\w+)");
+                for (int i = lines.size() - 5; i >= 0; i--) {
+                    Matcher lm = ldWaMem.matcher(lines.get(i));
+                    if (!lm.matches() || !lines.get(i + 1).equals("\textz xwa")) continue;
+                    Matcher cm = copy.matcher(lines.get(i + 2));
+                    if (!cm.matches() || live4[i + 3]) continue;
+                    String xr = cm.group(1);
+                    String r16 = xr.matches("x\\w\\w[123]") ? "r" + xr.substring(1) : xr.substring(1);
+                    int j = i + 3;
+                    Matcher sm = shift.matcher(lines.get(j));
+                    String shifted = sm.matches() ? sm.group(1) : null;
+                    if (shifted != null) j++;
+                    Matcher om = orR.matcher(lines.get(j));
+                    if (!om.matches() || !om.group(2).equals(r16) || (shifted != null && !shifted.equals(om.group(1)))) continue;
+                    if (aliases("x" + om.group(1)).matcher(lm.group(1)).find()) continue;
+                    if (!overwrittenBeforeRead(lines, j + 1, xr)) continue;
+                    List<String> rewritten = new ArrayList<>();
+                    if (shifted != null) rewritten.add(lines.get(i + 3));
+                    rewritten.add("\tor " + om.group(1) + ", " + lm.group(1));
+                    lines.subList(i, j + 1).clear();
+                    lines.addAll(i, rewritten);
+                }
+            }
+            List<int[]> succ3 = successors(lines);
+            if (succ3 != null) {
+                boolean[] live3 = registerLive(lines, succ3, "xwa");
+                Pattern orWa = Pattern.compile("\\tor (bc|de|hl|ix|iy|iz), wa");
+                for (int i = lines.size() - 2; i >= 0; i--) {
+                    Matcher lm = ldWaMem.matcher(lines.get(i));
+                    Matcher om = orWa.matcher(lines.get(i + 1));
+                    if (!lm.matches() || !om.matches() || live3[i + 2]) continue;
+                    lines.subList(i, i + 2).clear();
+                    lines.add(i, "\tor " + om.group(1) + ", " + lm.group(1));
+                }
+            }
         }
     }
 
@@ -623,6 +749,61 @@ final class LoopRegisterAllocator {
         }
     }
     record Block(String label, List<Instruction> instructions) {}
+
+    /**
+     * Rewrites {@code or (shl a, k1), (shl b, k2)} with k1 > k2 (both shifts used only by the or)
+     * as {@code shl (or (shl a, k1-k2), b), k2}. Exact for any width; the Horner form needs one
+     * live accumulator instead of two shifted temporaries.
+     */
+    static List<Block> hornerShiftOr(List<Block> blocks) {
+        Map<String, Integer> uses = new HashMap<>();
+        for (Block block : blocks)
+            for (Instruction instr : block.instructions) {
+                for (String operand : instr.operands) if (operand.startsWith("%")) uses.merge(operand, 1, Integer::sum);
+                for (Incoming incoming : instr.incoming) uses.merge(incoming.value, 1, Integer::sum);
+            }
+        List<Block> result = new ArrayList<>();
+        for (Block block : blocks) {
+            List<Instruction> list = new ArrayList<>(block.instructions);
+            Map<String, Integer> index = new HashMap<>();
+            for (int i = 0; i < list.size(); i++) if (list.get(i).name != null) index.put(list.get(i).name, i);
+            for (int i = 0; i < list.size(); i++) {
+                Instruction or = list.get(i);
+                if (or == null || !or.op.equals("or") || !Set.of("i8", "i16", "i32").contains(or.type)) continue;
+                Integer xi = index.get(or.operands.get(0)), yi = index.get(or.operands.get(1));
+                if (xi == null || yi == null || xi >= i || yi >= i) continue;
+                Instruction x = list.get(xi), y = list.get(yi);
+                if (x == null || y == null || !x.op.equals("shl") || !y.op.equals("shl")
+                        || !x.type.equals(or.type) || !y.type.equals(or.type)
+                        || uses.getOrDefault(x.name, 0) != 1 || uses.getOrDefault(y.name, 0) != 1) continue;
+                OptionalLong kx = Ir2Tlcs900.parseImmediate(x.operands.get(1)), ky = Ir2Tlcs900.parseImmediate(y.operands.get(1));
+                if (kx.isEmpty() || ky.isEmpty() || kx.getAsLong() == ky.getAsLong() || ky.getAsLong() <= 0 || kx.getAsLong() <= 0) continue;
+                if (kx.getAsLong() < ky.getAsLong()) { Instruction t = x; x = y; y = t; OptionalLong tk = kx; kx = ky; ky = tk; }
+                String t = or.type;
+                list.set(index.get(x.name), null);
+                list.set(index.get(y.name), null);
+                list.set(i, new Instruction(or.name, "shl", t, List.of(y.name, Long.toString(ky.getAsLong())), List.of(), List.of()));
+                // Combine right after the later operand is defined so it needs no register of its own.
+                int at = -1;
+                for (String operand : List.of(x.operands.get(0), y.operands.get(0))) {
+                    Integer def = index.get(operand);
+                    if (def != null) at = Math.max(at, def + 1);
+                }
+                if (at < 0) at = Math.min(index.get(x.name), index.get(y.name));
+                while (at < list.size() && list.get(at) != null && list.get(at).op.equals("phi")) at++;
+                list.add(at, new Instruction(y.name, "or", t, List.of(x.name, y.operands.get(0)), List.of(), List.of()));
+                list.add(at, new Instruction(x.name, "shl", t, List.of(x.operands.get(0), Long.toString(kx.getAsLong() - ky.getAsLong())), List.of(), List.of()));
+                index.clear();
+                for (int k = 0; k < list.size(); k++) if (list.get(k) != null && list.get(k).name != null) index.put(list.get(k).name, k);
+                i = index.get(or.name);
+            }
+            list.removeIf(Objects::isNull);
+            if (Boolean.getBoolean("ngpc.debugHorner"))
+                for (Instruction instr : list) System.err.println("[horner] " + block.label + " " + instr.name + " = " + instr.op + " " + instr.operands);
+            result.add(new Block(block.label, list));
+        }
+        return result;
+    }
     interface InputLoader { void load(String value, String type, int stackAdjustment); }
 
     private static Instruction parse(String raw) {
@@ -816,6 +997,32 @@ final class LoopRegisterAllocator {
         final Map<String, Set<String>> dominators = new LinkedHashMap<>();
         final Map<String, Set<String>> predecessors = new LinkedHashMap<>();
         final Set<String> scratchFused = new LinkedHashSet<>();
+        final List<Instruction[]> addressFusions = new ArrayList<>();
+        /** Word address {@code (Y & 0xffff0000) | ((Y & m) + (X >>> 15)) & 0xfffe} followed by its load,
+         *  emitted as a low-word insert: {@code ld xwa,Y; and wa,m; add wa,qX; add wa,qX; ld wa,(xwa)}. */
+        final List<Instruction[]> lowWordFusions = new ArrayList<>();
+
+        private boolean matchLowWordAddress(Instruction[] f) {
+            for (int k = 0; k < 7; k++) if (uses.getOrDefault(f[k].name, 0) != 1) return false;
+            if (!f[0].op.equals("and") || !f[0].type.equals("i32") || !f[1].op.equals("and") || !f[1].type.equals("i32")
+                    || !f[0].operands.get(0).equals(f[1].operands.get(0))
+                    || !f[2].op.equals("lshr") || !f[2].type.equals("i32") || !f[2].operands.get(1).equals("15")
+                    || !f[3].op.equals("add") || !f[3].type.equals("i32")
+                    || !(new HashSet<>(f[3].operands).equals(Set.of(f[1].name, f[2].name)))
+                    || !f[4].op.equals("and") || !f[4].operands.get(0).equals(f[3].name)
+                    || !f[5].op.equals("or") || !(new HashSet<>(f[5].operands).equals(Set.of(f[0].name, f[4].name)))
+                    || !f[6].op.equals("inttoptr") || !f[6].operands.equals(List.of(f[5].name))
+                    || !f[7].op.equals("load") || !Set.of("i8", "i16").contains(f[7].type)
+                    || !f[7].operands.equals(List.of(f[6].name))) return false;
+            OptionalLong hi = Ir2Tlcs900.parseImmediate(f[0].operands.get(1));
+            OptionalLong lo = Ir2Tlcs900.parseImmediate(f[1].operands.get(1));
+            OptionalLong even = Ir2Tlcs900.parseImmediate(f[4].operands.get(1));
+            // The low mask must be even and inside the low word so bit 0 of the sum is that of X >>> 15,
+            // which the 0xfffe mask clears; doubling the high word of X gives the same low word.
+            return hi.isPresent() && (hi.getAsLong() & 0xffffffffL) == 0xffff0000L
+                && lo.isPresent() && (lo.getAsLong() & ~0xfffeL) == 0
+                && even.isPresent() && (even.getAsLong() & 0xffffffffL) == 0xfffeL;
+        }
         final Set<String> indexOnlySmall = new LinkedHashSet<>();
         record CountdownCounter(String phi, String next, String cmp, String latch, int trips) {}
         CountdownCounter countdownCounter;
@@ -847,7 +1054,7 @@ final class LoopRegisterAllocator {
                         .toList().equals(List.of("ret void"));
             // Extend the base's SSA lifetime BEFORE interference/coalescing. Deferring
             // a GEP after allocation would allow its base register to be reused early.
-            this.blocks = blocks = deferAddresses(blocks);
+            this.blocks = blocks = hornerShiftOr(deferAddresses(blocks));
             Set<String> local = new LinkedHashSet<>();
             for (Block block : blocks) {
                 labels.add(block.label);
@@ -943,6 +1150,20 @@ final class LoopRegisterAllocator {
                     }
                 }
             allocate();
+            // The fused address emitter needs register homes; otherwise the values need stack slots.
+            for (Instruction[] f : addressFusions) {
+                String xHome = homes.get(f[1].operands.get(0)), tmpHome = homes.get(f[2].name);
+                if (homes.get(f[0].name) != null || xHome == null || !Set.of("xbc", "xde", "xhl").contains(xHome)
+                        || tmpHome == null || !Arrays.asList(PRIMARY).contains(tmpHome))
+                    for (int k : new int[]{0, 1, 3, 4}) scratchFused.remove(f[k].name);
+            }
+            for (Instruction[] f : lowWordFusions) {
+                String xHome = homes.get(f[2].operands.get(0));
+                boolean homed = false;
+                for (int k = 0; k < 7; k++) homed |= homes.get(f[k].name) != null;
+                if (homed || xHome == null || !Set.of("xbc", "xde", "xhl").contains(xHome))
+                    for (int k = 0; k < 7; k++) scratchFused.remove(f[k].name);
+            }
             affineRangePlan = detectAffineRangePlan();
             int maxCopies = blocks.stream().mapToInt(b -> (int) b.instructions.stream()
                 .filter(i -> i.op.equals("phi")).count()).max().orElse(0);
@@ -1270,6 +1491,16 @@ final class LoopRegisterAllocator {
                             continue;
                         }
                     }
+                    if (ii + 7 < ins.size()) {
+                        Instruction[] f = new Instruction[8];
+                        for (int k = 0; k < 8; k++) f[k] = ins.get(ii + k);
+                        if (matchLowWordAddress(f)) {
+                            for (int k = 0; k < 7; k++) scratchFused.add(f[k].name);
+                            lowWordFusions.add(f);
+                            ii += 7;
+                            continue;
+                        }
+                    }
                     if (ii + 5 < ins.size()) {
                         Instruction i0 = ins.get(ii), i1 = ins.get(ii + 1), i2 = ins.get(ii + 2),
                             i3 = ins.get(ii + 3), i4 = ins.get(ii + 4), i5 = ins.get(ii + 5);
@@ -1293,6 +1524,7 @@ final class LoopRegisterAllocator {
                                 scratchFused.add(i1.name);
                                 scratchFused.add(i3.name);
                                 scratchFused.add(i4.name);
+                                addressFusions.add(new Instruction[]{i0, i1, i2, i3, i4, i5});
                                 ii += 5;
                                 continue;
                             }
@@ -1880,6 +2112,7 @@ final class LoopRegisterAllocator {
             narrowByteAccumulatorOr(output.subList(start, output.size()),
                 exitReturnsVoid ? Set.of("xwa", "xhl") : Set.of());
             hoistLatchEdgeCopies(output.subList(start, output.size()));
+            hoistLoopInvariantMasks(output.subList(start, output.size()), frameSize);
             compactLoopContext(output.subList(start, output.size()), frameSize);
             activeCountdown = false;
             output.add(CONTEXT_END);
@@ -2094,6 +2327,28 @@ final class LoopRegisterAllocator {
                                     ii += 2;
                                     continue;
                                 }
+                            }
+                        }
+                        if (ii + 7 < block.instructions.size() && scratchFused.contains(instr.name)) {
+                            Instruction[] f = null;
+                            for (Instruction[] g : lowWordFusions) if (g[0] == instr) f = g;
+                            if (f != null && scratchFused.contains(f[6].name)) {
+                                String q = "q" + homes.get(f[2].operands.get(0)).substring(1);
+                                load(output, "xwa", f[0].operands.get(0));
+                                output.add("\tand wa, " + Ir2Tlcs900.fmtImm(Ir2Tlcs900.parseImmediate(f[1].operands.get(1)).getAsLong() & 0xffffL));
+                                output.add("\tadd wa, " + q);
+                                output.add("\tadd wa, " + q);
+                                if (f[7].type.equals("i16")) {
+                                    output.add("\tld wa, (xwa)");
+                                    output.add("\textz xwa");
+                                } else {
+                                    output.add("\tld a, (xwa)");
+                                    output.add("\textz wa");
+                                    output.add("\textz xwa");
+                                }
+                                store(output, f[7].name, "xwa");
+                                ii += 7;
+                                continue;
                             }
                         }
                         if (ii + 5 < block.instructions.size() && homes.get(block.instructions.get(ii).name) == null

@@ -80,6 +80,27 @@ public final class AsmOptimizerStackAdjustmentsTest {
         check(select(caller).contains("\tlda xsp, xsp+10"),"return flags killed by known caller");
         caller.add(1,AsmPatterns.PARTIAL_MODULE_MARKER);
         check(select(caller).contains("\tadd xsp, 10"),"partial module cannot prove all callers");
+        var callerBit=List.of(AsmPatterns.BANK_ZERO_ABI,AsmPatterns.STACK_POINTER_ABI,
+            "_callee:",AsmPatterns.VOID_SCRATCH_ABI,"\tadd xsp, -160","\tadd xsp, 160","\tret",
+            "_caller:",AsmPatterns.VOID_SCRATCH_ABI,"\tcall _callee","\tbit 4, a","\tjr Z, .Lalt","\tcp xde, 10","\tret",
+            ".Lalt:","\tand xwa, 040h","\tret");
+        check(select(callerBit).contains("\tlda xsp, xsp+160"),"return flags killed across bit + jr Z branches");
+        var callerLiveCarry=List.of(AsmPatterns.BANK_ZERO_ABI,AsmPatterns.STACK_POINTER_ABI,
+            "_callee:",AsmPatterns.VOID_SCRATCH_ABI,"\tadd xsp, -160","\tadd xsp, 160","\tret",
+            "_caller:",AsmPatterns.VOID_SCRATCH_ABI,"\tcall _callee","\tbit 4, a","\tjr C, .Lalt","\tcp xde, 10","\tret",
+            ".Lalt:","\tand xwa, 040h","\tret");
+        check(select(callerLiveCarry).contains("\tadd xsp, 160"),"bit does not kill C read by jr C");
+        var passThrough=List.of(AsmPatterns.BANK_ZERO_ABI,AsmPatterns.STACK_POINTER_ABI,
+            "_main:",AsmPatterns.VOID_SCRATCH_ABI,"\tadd xsp, 2","\tpushw 0","\tcall _neutral","\tinc 2, xsp","\tcall _kills","\tret",
+            "_neutral:",AsmPatterns.VOID_SCRATCH_ABI,"\tld wa, (xsp+4)","\tld (083e0h), wa","\tret",
+            "_kills:",AsmPatterns.VOID_SCRATCH_ABI,"\tsla 2, wa","\tret");
+        check(select(passThrough).contains("\tinc 2, xsp")&&!select(passThrough).contains("\tadd xsp, 2"),
+            "flag-preserving callee passes through to subsequent flag kill");
+        var readsFlagCallee=List.of(AsmPatterns.BANK_ZERO_ABI,AsmPatterns.STACK_POINTER_ABI,
+            "_main:",AsmPatterns.VOID_SCRATCH_ABI,"\tadd xsp, 2","\tcall _reads","\tcall _kills","\tret",
+            "_reads:",AsmPatterns.VOID_SCRATCH_ABI,"\tjr C, .Lr","\tret",".Lr:","\tret",
+            "_kills:",AsmPatterns.VOID_SCRATCH_ABI,"\tcp wa, 0","\tret");
+        check(select(readsFlagCallee).contains("\tadd xsp, 2"),"callee reading flags blocks pass-through");
         var pipeline=AsmOptimizer.runPasses(body("add xsp, -10","cp bc, 0","ret"),false,Set.of("selectCompactStackAdjustments"));
         check(pipeline.contains("\tlda xsp, xsp-10"),"pipeline dispatch");
         if(Arrays.asList(args).contains("--assemble"))assembled();

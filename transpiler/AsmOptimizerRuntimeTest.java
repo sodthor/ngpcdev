@@ -39,5 +39,46 @@ public final class AsmOptimizerRuntimeTest {
         result=normalizedOutput(output);
         if(!result.contains("ld (xiy+), xbc")||result.contains("inc 4, xiy"))
             throw new AssertionError("runtime delayed store: "+result);
+        Files.writeString(input,"Z00005F:\t\t; ld a,(hl)\n\tld\ta,(xhl)\n\tret\n");
+        AsmOptimizerRuntime.run(input.toString(),output.toString(),false,false);
+        String exact=Files.readString(output);
+        if(!exact.startsWith("Z00005F:\t\t; ld a,(hl)\n"))
+            throw new AssertionError("label comment tabs: "+exact);
+        // Unused private labels (and their associated comments) removed as first pass in modules,
+        // unlocking peepholes & tail calls, while keeping public, branch, address-taken, and dd-table targets.
+        String unusedMod = "\tmodule\tggcode\n\tpublic\tZ000000\n"
+                + "Z000000:\t\t; ld a,e\n\tld\ta,e\n"
+                + "Z000001:\t\t; ld w,a\n\tld\tw,a\n"
+                + "Z000002:\t\t; ld a,d\n\tld\ta,d\n"
+                + "Z000003:\t\t; call helper\n\tcall\thelper\n"
+                + "Q000003:\n"
+                + "Z000004:\t\t; jr z, target\n\tjr\tz,Z000010\n"
+                + "\tld\tb,1\n"
+                + "Z000010:\t\t; used target\n\tcall\thelper\n"
+                + "Z000013:\t\t; unused before ret\n\tret\n"
+                + "tab_ref:\n\tdd\tQ000003\n"
+                + "addr_ref:\n\tld\txhl,tab_ref\n\tret\n";
+        Files.writeString(input, unusedMod);
+        AsmOptimizerRuntime.run(input.toString(), output.toString(), false, false);
+        String modOut = Files.readString(output);
+        if (modOut.contains("Z000001:") || modOut.contains("; ld w,a")
+                || modOut.contains("Z000002:") || modOut.contains("; ld a,d")
+                || modOut.contains("Z000003:") || modOut.contains("; call helper")
+                || modOut.contains("Z000004:") || modOut.contains("Z000013:") || modOut.contains("; unused before ret"))
+            throw new AssertionError("unused private labels/comments must be removed:\n" + modOut);
+        if (!modOut.contains("Z000000:") || !modOut.contains("Q000003:")
+                || !modOut.contains("Z000010:") || !modOut.contains("tab_ref:"))
+            throw new AssertionError("public/used/dd/addr-taken labels must be kept:\n" + modOut);
+        if (!modOut.contains("\tld\tw,e") || !modOut.contains("\tjp\thelper"))
+            throw new AssertionError("removing unused labels must unlock copy-fold and tail-call:\n" + modOut);
+        // Sibling-includer fragment: labels referenced by an includer are kept; truly unused internal labels removed.
+        Path incDir = Files.createTempDirectory(dir, "runtime-inc-");
+        Path frag = incDir.resolve("frag.asm"), fragOut = incDir.resolve("frag.opt.asm");
+        Files.writeString(incDir.resolve("host.asm"), "\tmodule host\n\tcalr\tfrag_entry\n\t$INCLUDE \"frag.asm\"\n");
+        Files.writeString(frag, "frag_entry:\n\tld\ta,1\nfrag_unused:\t\t; dead note\n\tret\n");
+        AsmOptimizerRuntime.run(frag.toString(), fragOut.toString(), false, false);
+        String fragRes = Files.readString(fragOut);
+        if (!fragRes.contains("frag_entry:") || fragRes.contains("frag_unused:") || fragRes.contains("; dead note"))
+            throw new AssertionError("sibling-includer label pruning:\n" + fragRes);
     }
 }

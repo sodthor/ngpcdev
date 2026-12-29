@@ -74,10 +74,18 @@ final class AsmOptimizerCc900 {
         "foldMappedCopyDestination",
         "foldAdjustedWordPush",
         "foldBlockCopySetup",
+        "mergeAdjacentShifts",
+        "mergeAdjacentIncDec",
         "foldCountedLoops",
+        "unrollSmallLoops",
+        "hoistImmediateFills",
+        "removeDeadPostIncrements",
         "threadConditionalJumpTrampolines",
+        "foldSmallAddressArithmetic",
+        "relaxLocalTransfers",
         "narrowLocalRegisterSaves",
         "narrowLocalRegisterSaves[final]",
+        "optimizeRegisterSaves",
         "foldCorpusRegisterSwaps",
         "threadCc900FlagEdges",
         "reuseCc900IndexedAddresses",
@@ -93,8 +101,8 @@ final class AsmOptimizerCc900 {
         return Set.copyOf(passes);
     }
 
-    /** Passes that cannot be proven sound here. shortenLocalCalls bounds the call distance from the
-     *  lines it can see, but kept-verbatim functions are invisible to it. */
+    /** Keep the historical alias rejected for compatibility; use relaxLocalTransfers,
+     * which explicitly treats hidden verbatim functions as layout barriers. */
     static final Set<String> REJECTED_PASSES = Set.of("shortenLocalCalls");
 
     private static final String BLOCK_MARK = ";@cc900-block ";

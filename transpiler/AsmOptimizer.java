@@ -363,7 +363,6 @@ public class AsmOptimizer {
             new Pass("foldSingleBitMemory", AsmPatterns::foldSingleBitMemory, true),
             new Pass("foldAddSubToIncDec[final]", linesForPass -> foldAddSubToIncDec(linesForPass, true, true), true),
             new Pass("mergeDuplicateReturnTails", AsmPatterns::mergeDuplicateReturnTails, true),
-            new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls),
             // Final encoding selection: do not hide canonical ADD frame adjustments
             // from earlier frame, allocation and save-removal analyses.
             new Pass("selectCompactStackAdjustments", AsmPatterns::selectCompactStackAdjustments, true),
@@ -377,9 +376,28 @@ public class AsmOptimizer {
             new Pass("foldAdjustedWordPush", AsmOptimizer::foldAdjustedWordPush, true, true),
             new Pass("foldBlockCopySetup", AsmOptimizerBlockCopy::fold, true),
             new Pass("narrowLocalRegisterSaves[final]", AsmPatterns::narrowLocalRegisterSaves, true, true),
+            new Pass("optimizeRegisterSaves", AsmOptimizerRegisterSaves::foldBankZero, false),
+            new Pass("foldPeepholes", linesForPass -> AsmOptimizerPeepholes.fold(linesForPass, Map.of(), false), false),
+            new Pass("removeDeadCarryOps", linesForPass -> AsmOptimizerPeepholes.removeDeadCarryOps(linesForPass, Map.of()), true),
+            new Pass("mergeAdjacentShifts", linesForPass -> AsmOptimizerPeepholes.mergeAdjacentShifts(linesForPass, Map.of()), true),
+            new Pass("mergeAdjacentIncDec", linesForPass -> AsmOptimizerPeepholes.mergeAdjacentIncDec(linesForPass, Map.of()), true),
+            new Pass("narrowDeadUpperWordMasks", AsmOptimizerPeepholes::narrowDeadUpperWordMasks, true),
+            new Pass("foldCancelingPtrDeltaMem", linesForPass -> AsmOptimizerPeepholes.foldCancelingPtrDeltaMem(linesForPass, Map.of()), true),
             new Pass("threadConditionalJumpTrampolines", AsmOptimizerJumpThreading::fold, true),
+            new Pass("foldBranchesToRet", linesForPass -> AsmOptimizerControlFlow.foldBranchesToRet(linesForPass, true), false),
+            new Pass("invertBranchOverJump", AsmOptimizerControlFlow::invertBranchOverJump, false),
+            new Pass("removeFallthroughBranches", AsmOptimizerControlFlow::removeFallthroughBranches, false),
+            new Pass("foldLabeledTailCalls", linesForPass -> AsmOptimizerControlFlow.foldTailCalls(linesForPass, true), false),
+            new Pass("foldSmallAddressArithmetic", AsmOptimizerSmallAddressOps::fold, true),
             new Pass("foldAutoUpdateMemory", AsmPatterns::foldAutoUpdateMemory, true),
-            new Pass("foldCountedLoops", AsmOptimizerCountedLoops::fold, true)
+            new Pass("foldStridedAutoIncrementAndBlockCopy", AsmOptimizerAutoIncrement::fold, false),
+            new Pass("foldCountedLoops", AsmOptimizerCountedLoops::fold, true),
+            new Pass("unrollSmallLoops", linesForPass -> AsmOptimizerCountedLoops.unrollSmallLoops(linesForPass, Map.of()), true),
+            new Pass("hoistImmediateFills", linesForPass -> AsmOptimizerAutoIncrement.hoistImmediateFills(linesForPass, Map.of()), true),
+            new Pass("removeDeadPostIncrements", linesForPass -> AsmOptimizerAutoIncrement.removeDeadPostIncrements(linesForPass, Map.of()), true),
+            new Pass("splitCompactLoad32", AsmOptimizerPeepholes::splitCompactLoad32, true),
+            new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls, true),
+            new Pass("relaxLocalTransfers", AsmOptimizerRelativeTransfers::fold, true)
         );
 
         if (onlyPasses != null) {
@@ -3397,42 +3415,9 @@ public class AsmOptimizer {
         return used;
     }
 
-    /** Replace CALL _sym with 3-byte PC-relative CALR _sym when _sym is uniquely
-     * defined in the same file and a conservative byte upper bound guarantees ±32 KB range. */
+    /** Compatibility alias for the final conservative call-only relaxation. */
     static List<String> shortenLocalCalls(List<String> lines) {
-        var out = new ArrayList<>(lines);
-        Map<String, Integer> defs = new HashMap<>();
-        Set<String> duplicates = new HashSet<>();
-        for (int i = 0; i < out.size(); i++) {
-            String core = out.get(i).split(";", 2)[0].strip();
-            if (core.matches("_[\\w.$]+:")) {
-                String name = core.substring(0, core.length() - 1).toLowerCase(Locale.ROOT);
-                if (defs.put(name, i) != null) duplicates.add(name);
-            }
-        }
-        if (defs.isEmpty()) return out;
-        int[] maxBytes = new int[out.size()];
-        for (int i = 0; i < out.size(); i++) maxBytes[i] = conservativeInstructionBytes(out.get(i));
-        for (int i = 0; i < out.size(); i++) {
-            String core = out.get(i).split(";", 2)[0].strip();
-            Matcher m = Pattern.compile("(?i)^call\\s+(_[\\w.$]+)$").matcher(core);
-            if (!m.matches()) continue;
-            String rawTarget = m.group(1);
-            String key = rawTarget.toLowerCase(Locale.ROOT);
-            if (duplicates.contains(key) || !defs.containsKey(key)) continue;
-            int target = defs.get(key);
-            int lo = Math.min(i, target), hi = Math.max(i, target);
-            int bound = 0;
-            boolean ok = true;
-            for (int k = lo; k <= hi; k++) {
-                if (maxBytes[k] < 0) { ok = false; break; }
-                bound += maxBytes[k];
-                if (bound > 30000) { ok = false; break; }
-            }
-            if (!ok) continue;
-            out.set(i, AsmPatterns.emit(out.get(i), "calr " + rawTarget));
-        }
-        return out;
+        return AsmOptimizerRelativeTransfers.calls(lines);
     }
 
     /** Strictly conservative upper bound on encoded bytes for a single assembly line,

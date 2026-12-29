@@ -556,7 +556,7 @@ public final class Ir2Tlcs900XenonFixesTest {
             "sprite_ctrl_like must preserve xhl without pushing any register:\n" + fn);
         require(!fn.contains("add xsp,") && !fn.contains("dec ") && !fn.contains("inc 2, xsp"),
             "sprite_ctrl_like must eliminate its stack frame:\n" + fn);
-        require(fn.contains("ld w, a") && fn.contains("or a, w"),
+        require((fn.contains("ld w, a") || fn.contains("and w, a")) && fn.contains("or a, w"),
             "sprite_ctrl_like must keep masked byte in w:\n" + fn);
 
         // Execute in simulator and verify exact byte update at 0x8800 + idx*4 + 1.
