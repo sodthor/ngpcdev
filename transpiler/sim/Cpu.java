@@ -988,13 +988,13 @@ public class Cpu {
         }
 
         // INC #n,(mem) / DEC #n,(mem): op2 0x60-0x67 / 0x68-0x6F, n = (op2&7) or 8.
-        // Flags follow the reg-form rule: byte sets S,Z,H,V,N with C preserved; word/long
-        // set no flags. (Same classification as reg-form INC/DEC — see memory note.)
+        // Per Toshiba TLCS-900/H list (4), BOTH byte and word memory INC/DEC set S,Z,H,V,N
+        // with C preserved (`* * * V 0 -` / `* * * V 1 -`), unlike 16/32-bit register INC/DEC.
         if(op2>=0x60&&op2<=0x6F){
             boolean dec=(op2&0x08)!=0; int n=(op2&7)==0?8:(op2&7);
             int v=readMem(addr,msz); int res=(dec?(v-n):(v+n))&mask(msz);
             writeMem(addr,res,msz);
-            if(msz==1){ boolean c=reg.flagC(); if(dec) subFlags(v,n,res,msz); else addFlags(v,n,res,msz); reg.setFlagC(c); } return;
+            if(msz<=2){ boolean c=reg.flagC(); if(dec) subFlags(v,n,res,msz); else addFlags(v,n,res,msz); reg.setFlagC(c); } return;
         }
 
         // Rotate/shift (mem) by 1: op2 0x78-0x7F = RLC/RRC/RL/RR/SLA/SRA/SLL/SRL, count 1.
