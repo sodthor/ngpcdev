@@ -137,26 +137,31 @@ MODE7_NOINLINE void fillScanlineOOB(u16 *ty)
 }
 
 #ifdef CLANG
+/* Only valid while (aX >> 16) < 0x200 (the caller's fast-path guard): the row
+ * offset is then added within the low address word, which equals the OR form. */
+#define M7_FAST(aX, aY) (*(const u16 *)(((aY) & 0xFFFF0000u) \
+	| (u16)(((u16)(aY) & 0xFC00u) + ((u16)((aX) >> 16) << 1))))
 MODE7_NOINLINE void renderScanlineFast(u8 *tb, u32 aX, u32 aY, u32 dX, u32 dY)
 {
 	u16 x;
 	for (x = 0; x < 16; ++x, tb += 16)
 	{
 		u32 acc;
-		acc = *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
-		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
-		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
-		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		acc = M7_FAST(aX, aY); aX += dX; aY += dY;
+		acc = (acc << 2) | M7_FAST(aX, aY); aX += dX; aY += dY;
+		acc = (acc << 2) | M7_FAST(aX, aY); aX += dX; aY += dY;
+		acc = (acc << 2) | M7_FAST(aX, aY); aX += dX; aY += dY;
 		tb[1] = (u8)acc;
 		tb[2049] = (u8)(acc >> 8);
-		acc = *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
-		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
-		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
-		acc = (acc << 2) | *(const u16 *)((aY & ~0x3FFu) | (u16)((aX >> 16) << 1)); aX += dX; aY += dY;
+		acc = M7_FAST(aX, aY); aX += dX; aY += dY;
+		acc = (acc << 2) | M7_FAST(aX, aY); aX += dX; aY += dY;
+		acc = (acc << 2) | M7_FAST(aX, aY); aX += dX; aY += dY;
+		acc = (acc << 2) | M7_FAST(aX, aY); aX += dX; aY += dY;
 		tb[0] = (u8)acc;
 		tb[2048] = (u8)(acc >> 8);
 	}
 }
+
 #endif
 
 void update()
@@ -270,7 +275,8 @@ void __interrupt myHBL()
     __asm("    andb (TRUN),08eh");
  	__asm("    reti");
 #else
-   	SCR2_X = 240; // Track dx
+    //if (RAS_Y == 85) // 64 + WIN_Y
+    	SCR2_X = 240; // Track dx
 #ifdef NGPCRAFT
     TRUN &= 0x8e;
 #else
@@ -297,6 +303,7 @@ void setHBLTimer()
     __asm("ldb  rb3,3");
     __asm("ldb  rc3,2");
     __asm("swi  1");
+//    __asm("orb  (TRUN),1");
 #else
     __asm("TRUN          equ 0x0020");
     __asm("T01MOD        equ 0x0024");
@@ -309,6 +316,7 @@ void setHBLTimer()
     __asm("ldb  rb3,0x03");
     __asm("ldb  rc3,0x02");
     __asm("swi  1");
+//    __asm("orb  (TRUN),0x1");
 #endif
 }
 
