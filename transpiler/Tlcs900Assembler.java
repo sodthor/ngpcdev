@@ -425,6 +425,7 @@ public final class Tlcs900Assembler {
         Reg base, index;
         Expr disp;          // IMM expression or memory displacement / absolute address
         boolean pre, post;
+        boolean bareMem;    // `reg+disp` written without parentheses (LDA source form)
         String name;        // upper-cased bare identifier text for IMM (condition / control register lookup)
     }
 
@@ -445,6 +446,7 @@ public final class Tlcs900Assembler {
             char sep = t.charAt(w);
             if (b != null && b.size == 2 && (sep == '+' || sep == '-')) {
                 parseMemInner(t, o);
+                o.bareMem = true;
                 return o;
             }
         }
@@ -1221,6 +1223,10 @@ public final class Tlcs900Assembler {
     }
 
     void encodeMn(Stmt s, String m, Op[] o, int forced) {
+        // `reg+disp` without parentheses is an address expression, only meaningful for LDA;
+        // anywhere else it used to be taken silently as a memory operand.
+        if (!m.equals("lda"))
+            for (Op op : o) if (op.bareMem) throw new AsmError(m + ": memory operand needs parentheses");
         Integer fx = FIXED.get(m);
         if (fx != null) { b(fx); return; }
         Integer alu = ALU.get(m);

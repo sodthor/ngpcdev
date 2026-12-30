@@ -8,6 +8,14 @@ public final class AsmOptimizerAutoIncrementTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // 0. Stack-relative clusters are not symbols: hoisting them used to emit `ld xiz, xsp+86`,
+        //    which is not an address load (Xenon wcrawls_draw).
+        var stackCluster = new ArrayList<String>();
+        for (int k = 0; k < 8; k++) { stackCluster.add("\tlda xhl, xsp+" + (44 + k)); stackCluster.add("\tld (xsp+" + (86 + 4 * k) + "), xhl"); }
+        stackCluster.add("\tret");
+        var stackOut = AsmOptimizerAutoIncrement.fold(stackCluster);
+        check(stackOut.stream().noneMatch(l -> l.matches("\\tld x\\w+, xsp[+-].*")), "stack cluster hoisted: " + stackOut);
+
         // 1. Interleaved 32-bit strided copy + two trailing `add`s -> both `add`s eliminated!
         var dual = List.of(
                 "\tld xix, (xiy)", "\tld (xde), xix",

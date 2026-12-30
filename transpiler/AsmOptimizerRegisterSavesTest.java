@@ -10,6 +10,13 @@ public final class AsmOptimizerRegisterSavesTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // 0. Two entry points share one body and its pops (shinobi2 sp_verdr / sp_verdr_bg): the second
+        //    entry falls through into the first one's body, so neither save block may be narrowed.
+        var shared = List.of("a_entry:", "\tpush xbc", "\tpush xde", "\tld e, 0", "\tjr body",
+            "b_entry:", "\tpush xbc", "\tpush xde", "\tld e, 1",
+            "body:", "\tld d, 2", "\tld (0x6000), de", "\tpop xde", "\tpop xbc", "\tret");
+        var sharedOut = AsmOptimizerRegisterSaves.foldRuntime(shared);
+        check(sharedOut.equals(shared), "shared pops across a fall-through entry: " + sharedOut);
         // 1. When sibling bytes (c, w) are modified & live (cannot widen), group 2 8-bit saves
         //    around a 32-bit save to keep stack even-aligned.
         var grouped = List.of("fn:", "\tpush b", "\tpush xix", "\tpush a",

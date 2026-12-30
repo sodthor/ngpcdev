@@ -453,7 +453,7 @@ final class AsmOptimizerSmallAddressOps {
             return c.equals("ret")||c.equals("reti")||c.startsWith("retd ")||c.equals("end")
                 ||JUMP_PAT.matcher(c).matches();
         }
-        private boolean inProtectedFence(int line) {
+        boolean inProtectedFence(int line) {
             return protectedLines!=null&&protectedLines.get(line);
         }
         Set<Integer> localCallerSites(int retLine) {

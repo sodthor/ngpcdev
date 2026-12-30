@@ -518,11 +518,13 @@ final class AsmOptimizerPeepholes {
         return out;
     }
 
-    static List<String> narrowDeadUpperWordMasks(List<String> lines) {
+    static List<String> narrowDeadUpperWordMasks(List<String> lines) { return narrowDeadUpperWordMasks(lines,Map.of()); }
+    static List<String> narrowDeadUpperWordMasks(List<String> lines,Map<String,String> verbatim) {
         List<String> out=new ArrayList<>(lines);
         AsmOptimizerSmallAddressOps.FlagContext ctx=null;
         for(int i=0;i<out.size();i++) {
             String raw=out.get(i);
+            if(verbatim.containsKey(raw))continue;
             Matcher m=LOGIC_16_32.matcher(code(raw));
             if(!m.matches()||!m.group(1).equals("and")||!m.group(2).startsWith("x"))continue;
             var imm=AsmOptimizer.parseAsmImmediate(m.group(3));
@@ -530,7 +532,7 @@ final class AsmOptimizerPeepholes {
             String word=m.group(2).substring(1);
             Set<String> upper=new HashSet<>(AsmPatterns.registerBytes(m.group(2)));
             upper.removeAll(AsmPatterns.registerBytes(word));
-            if(ctx==null)ctx=new AsmOptimizerSmallAddressOps.FlagContext(out,Map.of());
+            if(ctx==null)ctx=new AsmOptimizerSmallAddressOps.FlagContext(out,verbatim);
             if(!ctx.flagsDead(i,AsmOptimizerSmallAddressOps.F_ALL)
                     ||!AsmOptimizerAutoIncrement.regDead(ctx,i+1,upper))continue;
             long mask=imm.getAsLong();
@@ -1507,6 +1509,94 @@ final class AsmOptimizerPeepholes {
             ctx.invalidateSummaries();
         }
         AsmOptimizerSmallAddressOps.compact(out);
+        return out;
+    }
+
+    private static final Pattern ZERO_LOW_IMM=Pattern.compile(
+            "(add|sub|or|xor|and) (x(?:wa|bc|de|hl|ix|iy|iz)|wa|bc|de|hl), ([^,\\s()]+)");
+
+    /** An immediate whose low half is neutral only changes the upper half of the register:
+     *  {@code add xwa,0x300000} → {@code add qwa,0x30}, {@code add wa,0x1200} → {@code add w,0x12}
+     *  (likewise sub, or, xor; and with an all-ones low half). The narrow form leaves C, S and N
+     *  identical (no carry or borrow ever enters the upper half; V too for add/sub), but Z, H and
+     *  for logic ops P/V only reflect the upper half, so those flags must be dead.
+     *  {@code symbolicHigh} may supply a symbolic operand for (expression, shift); null keeps a number. */
+    static List<String> narrowZeroLowImmediates(List<String> lines,Map<String,String> verbatim,
+                                                java.util.function.BiFunction<String,Integer,String> symbolicHigh) {
+        List<String> out=new ArrayList<>(lines);
+        AsmOptimizerSmallAddressOps.FlagContext ctx=null;
+        for(int i=0;i<out.size();i++) {
+            String raw=out.get(i);
+            if(verbatim.containsKey(raw))continue;
+            Matcher m=ZERO_LOW_IMM.matcher(code(raw));
+            if(!m.matches())continue;
+            String op=m.group(1), reg=m.group(2), expr=m.group(3);
+            if(!AsmPatterns.registerBytes(expr).isEmpty())continue;
+            var resolved=AsmOptimizerSmallAddressOps.resolveConstant(expr);
+            if(resolved.isEmpty())continue;
+            boolean wide=reg.startsWith("x");
+            int shift=wide?16:8;
+            long full=wide?0xFFFFFFFFL:0xFFFFL, lowMask=(1L<<shift)-1;
+            long v=resolved.getAsLong()&full;
+            long neutral=op.equals("and")?lowMask:0, high=v>>>shift;
+            if((v&lowMask)!=neutral||high==(op.equals("and")?lowMask:0))continue;
+            String narrow=wide?"q"+reg.substring(1):reg.substring(0,1);
+            int mask=AsmOptimizerSmallAddressOps.F_Z|AsmOptimizerSmallAddressOps.F_H
+                    |(op.matches("add|sub")?0:AsmOptimizerSmallAddressOps.F_V);
+            if(ctx==null)ctx=new AsmOptimizerSmallAddressOps.FlagContext(out,verbatim);
+            if(ctx.inProtectedFence(i)||!ctx.flagsDead(i,mask))continue;
+            String operand=AsmOptimizer.parseAsmImmediate(expr).isPresent()||symbolicHigh==null
+                    ?null:symbolicHigh.apply(expr,shift);
+            if(operand==null)operand="0x"+Long.toHexString(high);
+            out.set(i,indent(raw)+op+" "+narrow+", "+operand+trailingComment(raw));
+            ctx.invalidateSummaries();
+        }
+        return out;
+    }
+
+    private static final String DEAD_REG="(?:x?(?:wa|bc|de|hl|ix|iy|iz)|[wabcdehl])";
+    private static final String DEAD_SRC="(?:x?(?:wa|bc|de|hl|ix|iy|iz)|[wabcdehl]|-?(?:0x[0-9a-f]+|\\d+))";
+    private static final Pattern DEAD_LD=Pattern.compile("ld ("+DEAD_REG+"), "+DEAD_SRC);
+    private static final Pattern DEAD_ALU2=Pattern.compile("(?:add|adc|sub|sbc|and|or|xor) ("+DEAD_REG+"), "+DEAD_SRC);
+    private static final Pattern DEAD_SHIFT=Pattern.compile("(?:sll|sla|srl|sra|rl|rr|rlc|rrc) (?:(?:\\d+|a), )?("+DEAD_REG+")");
+    private static final Pattern DEAD_INCDEC=Pattern.compile("(?:inc|dec) (?:\\d+, )?("+DEAD_REG+")");
+    private static final Pattern DEAD_UNARY=Pattern.compile("(?:neg|cpl|extz|exts) ("+DEAD_REG+")");
+
+    /** Delete register-only writes (loads, ALU ops, shifts) whose destination bytes are overwritten
+     *  or never read on every path, provided any flags they write are dead too. Typical source: the
+     *  last pointer/shift update left over after unrolling a loop. Memory operands are never touched,
+     *  so a removed instruction has no effect besides its register and flag results. */
+    static List<String> removeDeadRegisterWrites(List<String> lines,Map<String,String> verbatim) {
+        List<String> out=new ArrayList<>(lines);
+        for(int round=0;round<4;round++) {
+            boolean changed=false;
+            AsmOptimizerSmallAddressOps.FlagContext ctx=null;
+            for(int i=0;i<out.size();i++) {
+                String raw=out.get(i);
+                if(raw==AsmOptimizerSmallAddressOps.DELETED||verbatim.containsKey(raw))continue;
+                String c=code(raw);
+                if(c.isEmpty())continue;
+                Matcher m;String dest;boolean writesFlags=true;
+                if((m=DEAD_LD.matcher(c)).matches()){dest=m.group(1);writesFlags=false;}
+                else if((m=DEAD_ALU2.matcher(c)).matches())dest=m.group(1);
+                else if((m=DEAD_SHIFT.matcher(c)).matches())dest=m.group(1);
+                else if((m=DEAD_INCDEC.matcher(c)).matches()){dest=m.group(1);writesFlags=dest.length()==1;}
+                else if((m=DEAD_UNARY.matcher(c)).matches()){dest=m.group(1);writesFlags=!c.startsWith("ext");}
+                else continue;
+                Set<String> bytes=AsmPatterns.registerBytes(dest);
+                if(bytes.isEmpty())continue;
+                if(ctx==null)ctx=new AsmOptimizerSmallAddressOps.FlagContext(out,verbatim);
+                if(ctx.inProtectedFence(i))continue;
+                if(writesFlags&&!ctx.flagsDead(i,AsmOptimizerSmallAddressOps.F_ALL))continue;
+                if(!AsmOptimizerAutoIncrement.regDead(ctx,i+1,bytes))continue;
+                String co=commentOnly(raw);
+                out.set(i,co==null?AsmOptimizerSmallAddressOps.DELETED:co);
+                ctx.invalidateSummaries();
+                changed=true;
+            }
+            AsmOptimizerSmallAddressOps.compact(out);
+            if(!changed)break;
+        }
         return out;
     }
 }

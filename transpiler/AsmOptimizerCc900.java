@@ -89,7 +89,24 @@ final class AsmOptimizerCc900 {
         "foldCorpusRegisterSwaps",
         "threadCc900FlagEdges",
         "reuseCc900IndexedAddresses",
-        "strengthReduceCc900IndexedLoops"));
+        "strengthReduceCc900IndexedLoops",
+        // 2026-12-30 one-stage survey of every non-default pass (instruction deltas over all
+        // retained cc900 modules), adopted after Toshiba-assembled builds and verified benches.
+        "foldPeepholes",
+        "coalesceBytePairLoads",
+        "eliminateDeadRegisterCopies[post-q]",
+        "coalesceCopiesWithReachingLoads",
+        "eliminateDeadZeroExtensions[post-tier2]",
+        "foldCompareRegisterCopies[final]",
+        "foldCancelingPtrDeltaMem",
+        "foldRegisterHomeArithmetic",
+        "foldMemoryIncDecZeroTest",
+        "removeFallthroughBranches",
+        "invertBranchOverJump",
+        "foldImmediateMemoryStores[final]",
+        "removeDeadRegisterWrites",
+        "narrowZeroLowImmediates",
+        "hoistLoopTableAddresses"));
 
     /** Passes whose analyses are conservative over unmodelled ops (ldirw/set/res/neg/...) and Q-lane
      *  registers (including QIXH..QIZL). They may run on every translatable cc900 function. */

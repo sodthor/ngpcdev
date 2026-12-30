@@ -132,7 +132,6 @@ final class LoopRegisterAllocator {
         int first = 0;
         List<String> saved = new ArrayList<>();
         while (first < lines.size() && lines.get(first).startsWith("\tpush ")) saved.add(lines.get(first++).substring(6));
-        if (Boolean.getBoolean("ngpc.debugHorner")) System.err.println("[mask] " + lines.subList(0, Math.min(lines.size(), first + 3)) + " frame=" + frameSize);
         if (first >= lines.size() || !lines.get(first).equals("\tadd xsp, -" + frameSize + "\t; experimental loop frame")) return;
         int end = lines.size() - saved.size() - 1;
         if (end <= first || !lines.get(end).equals("\tadd xsp, " + frameSize)) return;
@@ -151,7 +150,6 @@ final class LoopRegisterAllocator {
         }
         String imm = counts.entrySet().stream().filter(e -> e.getValue() >= MIN)
             .max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse(null);
-        if (Boolean.getBoolean("ngpc.debugHorner")) System.err.println("[mask] counts=" + counts + " ands=" + lines.stream().filter(l -> l.contains("and ")).limit(3).toList());
         if (imm == null) return;
         String free = null;
         for (String reg : BANK) {
@@ -798,8 +796,6 @@ final class LoopRegisterAllocator {
                 i = index.get(or.name);
             }
             list.removeIf(Objects::isNull);
-            if (Boolean.getBoolean("ngpc.debugHorner"))
-                for (Instruction instr : list) System.err.println("[horner] " + block.label + " " + instr.name + " = " + instr.op + " " + instr.operands);
             result.add(new Block(block.label, list));
         }
         return result;

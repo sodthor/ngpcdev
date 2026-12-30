@@ -372,6 +372,7 @@ public class AsmOptimizer {
             // register-value, copy forwarding and dead-extension cleanup.
             new Pass("narrowHighByteLogicalImmediate", AsmOptimizer::narrowHighByteLogicalImmediate, true, true),
             new Pass("selectUpperWordImmediates", AsmOptimizerUpperWord::select, true, true),
+            new Pass("narrowZeroLowImmediates", linesForPass -> AsmOptimizerPeepholes.narrowZeroLowImmediates(linesForPass, Map.of(), null), true),
             new Pass("foldMappedCopyDestination", AsmOptimizer::foldMappedCopyDestination, true, true),
             new Pass("foldAdjustedWordPush", AsmOptimizer::foldAdjustedWordPush, true, true),
             new Pass("foldBlockCopySetup", AsmOptimizerBlockCopy::fold, true),
@@ -395,6 +396,8 @@ public class AsmOptimizer {
             new Pass("unrollSmallLoops", linesForPass -> AsmOptimizerCountedLoops.unrollSmallLoops(linesForPass, Map.of()), true),
             new Pass("hoistImmediateFills", linesForPass -> AsmOptimizerAutoIncrement.hoistImmediateFills(linesForPass, Map.of()), true),
             new Pass("removeDeadPostIncrements", linesForPass -> AsmOptimizerAutoIncrement.removeDeadPostIncrements(linesForPass, Map.of()), true),
+            new Pass("removeDeadRegisterWrites", linesForPass -> AsmOptimizerPeepholes.removeDeadRegisterWrites(linesForPass, Map.of()), true),
+            new Pass("hoistLoopTableAddresses", AsmOptimizerLoopInvariants::fold, true),
             new Pass("splitCompactLoad32", AsmOptimizerPeepholes::splitCompactLoad32, true),
             new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls, true),
             new Pass("relaxLocalTransfers", AsmOptimizerRelativeTransfers::fold, true)
@@ -430,7 +433,7 @@ public class AsmOptimizer {
                         cur.addAll(chunk);
                         for (Pass bp : batch) {
                             if (isFenced && !bp.global()) continue;
-                            cur = bp.fn().apply(cur);
+                            cur = keepEncodable(bp.name(), cur, bp.fn().apply(cur));
                         }
                         return cur.subList(markerCount, cur.size());
                     }).toList();
@@ -451,11 +454,13 @@ public class AsmOptimizer {
             }
             int before = lines.size();
             long t0 = timePasses ? System.nanoTime() : 0L;
+            List<String> prior = lines;
             lines = p.name().startsWith("removeUnreferencedLabels")
                 ? removeLabelsOutsideProtected(lines, p.fn())
                 : p.global()
                     ? p.fn().apply(lines)
                     : optimizeUnprotected(lines, p.fn());
+            lines = keepEncodable(p.name(), prior, lines);
             if (timePasses) {
                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                 if (ms >= 20) System.err.printf("[time] %5d ms  %-44s (%d -> %d)%n", ms, p.name(), before, lines.size());
@@ -467,6 +472,23 @@ public class AsmOptimizer {
             idx++;
         }
         return lines;
+    }
+
+    /** A pass result that introduces an instruction no TLCS-900 encoding exists for (see
+     *  {@link AsmPatterns#unencodableRegisterForm}) is discarded: the input is kept unchanged. */
+    static List<String> keepEncodable(String pass, List<String> before, List<String> after) {
+        if (after == before) return after;
+        Map<String, Integer> old = new HashMap<>();
+        for (String l : before) old.merge(l, 1, Integer::sum);
+        for (String l : after) {
+            Integer n = old.get(l);
+            if (n != null && n > 0) { old.put(l, n - 1); continue; }
+            if (AsmPatterns.unencodableRegisterForm(l)) {
+                System.err.println("[AsmOptimizer] " + pass + ": discarded, it produced unencodable `" + l.strip() + "`");
+                return before;
+            }
+        }
+        return after;
     }
 
     record FunctionSplit(List<String> preamble, List<List<String>> functions, List<String> epilogue, List<String> headerMarkers) {

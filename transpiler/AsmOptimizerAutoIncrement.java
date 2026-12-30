@@ -186,6 +186,94 @@ final class AsmOptimizerAutoIncrement {
                 callerCtx,visitingRets,new HashSet<>(),followRetAndCall)==0;
     }
 
+    private static final Set<String> VERBATIM_STACK_SAFE=Set.of("ei","di","scf","rcf","ccf","zcf","nop",
+            "stcf","ldcf","andcf","orcf","xorcf","tset","chg","mirr","daa","ldf","incf","decf",
+            "bs1f","bs1b","paa","rld","rrd","cpi","cpir","cpd","cpdr","ldc","ldx");
+    /** Conservatively true unless every path through local {@code callee} touches the stack only via
+     *  balanced push/pop and calls of callees that satisfy the same condition. */
+    private static boolean calleeMayReadStack(List<String> lines,Map<String,String> verbatim,
+                                              Map<String,Integer> labels,Set<String> duplicates,String callee) {
+        return calleeMayReadStack(lines,verbatim,labels,duplicates,callee,new HashSet<>());
+    }
+    private static boolean calleeMayReadStack(List<String> lines,Map<String,String> verbatim,
+                                              Map<String,Integer> labels,Set<String> duplicates,
+                                              String callee,Set<String> visiting) {
+        Integer start=labels.get(callee);
+        if(start==null||duplicates.contains(callee)||visiting.size()>6)return true;
+        if(!visiting.add(callee))return false; // recursion: judged by the outer visit
+        try {
+            ArrayDeque<int[]> work=new ArrayDeque<>();
+            Set<Long> seen=new HashSet<>();
+            work.add(new int[]{start,0});
+            while(!work.isEmpty()) {
+                int[] st=work.removeFirst();int i=st[0], depth=st[1];
+                if(i>=lines.size()||depth>128||seen.size()>2000)return true;
+                if(!seen.add((((long)i)<<8)|depth))continue;
+                String raw=lines.get(i);
+                if(raw.startsWith(";@cc900-block"))return true;
+                String c=code(verbatim.getOrDefault(raw,raw));
+                if(c.isEmpty()||LABEL.matcher(c).matches()){work.add(new int[]{i+1,depth});continue;}
+                if(verbatim.containsKey(raw)) {
+                    // Flag/bank/misc instructions the runtime front end keeps verbatim.
+                    String op=c.split("\\s+",2)[0];
+                    if(!VERBATIM_STACK_SAFE.contains(op)||c.matches(".*\\b(?:xsp|sp)\\b.*"))return true;
+                    work.add(new int[]{i+1,depth});continue;
+                }
+                if(c.equals("ret")||RET_CC_PAT.matcher(c).matches()) {
+                    if(depth!=0)return true;
+                    if(c.length()>3)work.add(new int[]{i+1,depth});
+                    continue;
+                }
+                if(c.equals("reti")||c.startsWith("retd "))return true;
+                if(c.startsWith("push ")||c.startsWith("pushw ")||RD_POP.matcher(c).matches()||c.startsWith("popw ")) {
+                    if(c.matches(".*\\b(?:xsp|sp)\\b.*"))return true;
+                    String operand=c.substring(c.indexOf(' ')+1).strip();
+                    int width=c.startsWith("pushw ")||c.startsWith("popw ")?2
+                            :operand.matches("x(?:wa|bc|de|hl|ix|iy|iz)")?4
+                            :operand.matches("wa|bc|de|hl|ix|iy|iz|sr")?2:0;
+                    if(width==0)return true;
+                    int next=c.startsWith("push")?depth+width:depth-width;
+                    if(next<0)return true;
+                    work.add(new int[]{i+1,next});continue;
+                }
+                Matcher adj=Pattern.compile("(?:lda xsp, xsp([+-])(\\d+)|(inc|dec) (\\d+), xsp)").matcher(c);
+                if(adj.matches()) {
+                    int n=Integer.parseInt(adj.group(2)!=null?adj.group(2):adj.group(4));
+                    boolean drop=adj.group(1)!=null?adj.group(1).equals("+"):adj.group(3).equals("inc");
+                    int next=drop?depth-n:depth+n;
+                    if(next<0)return true;
+                    work.add(new int[]{i+1,next});continue;
+                }
+                Matcher own=Pattern.compile("\\(xsp(?:\\+(\\d+))?\\)").matcher(c);
+                if(own.find()) {
+                    // Accesses inside the callee's own pushes are fine; anything deeper may be the caller's.
+                    int n=own.group(1)==null?0:Integer.parseInt(own.group(1));
+                    String rest=c.substring(0,own.start())+c.substring(own.end());
+                    if(n+4>depth||rest.matches(".*\\b(?:xsp|sp)\\b.*"))return true;
+                    work.add(new int[]{i+1,depth});continue;
+                }
+                if(c.matches(".*\\b(?:xsp|sp)\\b.*"))return true;
+                Matcher call=RD_CALL.matcher(c);
+                if(call.matches()) {
+                    if(calleeMayReadStack(lines,verbatim,labels,duplicates,call.group(1),visiting))return true;
+                    work.add(new int[]{i+1,depth});continue;
+                }
+                Matcher uj=RD_UJ.matcher(c), cj=RD_CJ.matcher(c), dj=RD_DJ.matcher(c);
+                String target=uj.matches()?uj.group(1):cj.matches()?cj.group(1):dj.matches()?dj.group(2):null;
+                if(target!=null) {
+                    Integer dest=labels.get(target);
+                    if(dest==null||duplicates.contains(target))return true;
+                    work.add(new int[]{dest,depth});
+                    if(!uj.matches())work.add(new int[]{i+1,depth});
+                    continue;
+                }
+                if(CONTROL.matcher(c).matches()||c.equals("halt"))return true;
+                work.add(new int[]{i+1,depth});
+            }
+            return false;
+        } finally { visiting.remove(callee); }
+    }
+
     /** If {@code push reg} at {@code pushIdx} is purely a callee-save whose pushed slot is never
      *  inspected via {@code sp}/{@code xsp} and is always restored back into the exact same {@code reg}
      *  before any exit, return the set of matching {@code pop reg} line indices; otherwise {@code null}. */
@@ -214,7 +302,12 @@ final class AsmOptimizerAutoIncrement {
                 matchingPops.add(i);
                 continue;
             }
-            if(RD_CALL.matcher(c).matches()){work.add(new int[]{i+1,depth});continue;}
+            if(RD_CALL.matcher(c).matches()) {
+                // The callee may read the saved slot through xsp (stack-passed argument).
+                Matcher cm=RD_CALL.matcher(c);cm.matches();
+                if(calleeMayReadStack(lines,verbatim,labels,duplicates,cm.group(1)))return null;
+                work.add(new int[]{i+1,depth});continue;
+            }
             Matcher uj=RD_UJ.matcher(c);
             if(uj.matches()) {
                 if(!AsmPatterns.registerBytes(uj.group(1)).isEmpty())return null;
@@ -525,7 +618,7 @@ final class AsmOptimizerAutoIncrement {
                         if(m.matches()) {
                             String sym=m.group(1);
                             if(!directPage.contains(sym)&&AsmPatterns.registerBytes(sym).isEmpty()
-                                    &&!sym.matches("sr|f|rfp|af|pc|0x.*|\\d.*")) {
+                                    &&!sym.matches("(?i)x?sp|sr|f|rfp|af|pc|0x.*|\\d.*")) {
                                 long off=0;boolean okOff=true;
                                 if(m.group(3)!=null) {
                                     var parsed=AsmOptimizer.parseAsmImmediate(m.group(3));

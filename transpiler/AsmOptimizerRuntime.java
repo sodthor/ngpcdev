@@ -205,6 +205,55 @@ final class AsmOptimizerRuntime {
         return out;
     }
 
+    private static final Pattern PLAIN_SYMBOL = Pattern.compile("[a-z_][\\w]*");
+
+    /** Narrow zero-low immediates; an EQU operand gets a derived {@code <SYM>_HIGH equ <SYM>>>16}
+     *  (or {@code _HIGHBYTE}, {@code >>8}) defined after the symbol or the include providing it. */
+    private static List<String> narrowZeroLowImmediates(List<String> lines, Map<String,String> verbatim,
+            Map<String,String> verbatimRaw, Map<String,String> names,
+            Set<String> includedRefs, Set<String> includerRefs) {
+        Map<String,String[]> created = new LinkedHashMap<>();
+        List<String> out = AsmOptimizerPeepholes.narrowZeroLowImmediates(lines, verbatim, (expr, shift) -> {
+            if (!PLAIN_SYMBOL.matcher(expr).matches() || expr.startsWith("__asm900_case_")) return null;
+            String original = names.getOrDefault(expr, expr);
+            String suffix = shift == 16 ? "_HIGH" : "_HIGHBYTE";
+            String lower = expr + suffix.toLowerCase(Locale.ROOT);
+            if (created.containsKey(lower)) return lower;
+            if (names.containsKey(lower) || (includedRefs != null && includedRefs.contains(lower))
+                    || (includerRefs != null && includerRefs.contains(lower))) return null;
+            names.put(lower, original + suffix);
+            created.put(lower, new String[]{expr, original, suffix, Integer.toString(shift)});
+            return lower;
+        });
+        int serial = 0;
+        for (var e : created.entrySet()) {
+            String expr = e.getValue()[0], original = e.getValue()[1];
+            String text = original + e.getValue()[2] + "\t\tequ\t" + original + ">>" + e.getValue()[3];
+            Pattern def = Pattern.compile("^\\s*" + Pattern.quote(expr) + "\\s+equ\\b.*", Pattern.CASE_INSENSITIVE);
+            Pattern use = Pattern.compile("(?<![\\w.$])" + Pattern.quote(e.getKey()) + "(?![\\w.$])");
+            int at = -1, firstUse = -1;
+            for (int i = 0; i < out.size(); i++) {
+                String raw = out.get(i);
+                String view = verbatimRaw.get(raw);
+                if (view != null && def.matcher(view).matches()) { at = i + 1; break; }
+                if (firstUse < 0 && view == null && use.matcher(raw.split(";", 2)[0]).find()) firstUse = i;
+            }
+            if (at < 0) {
+                if (firstUse < 0) throw new IllegalStateException("no use of " + e.getKey());
+                at = firstUse;
+                for (int i = firstUse - 1; i >= 0; i--) {
+                    String view = verbatimRaw.get(out.get(i));
+                    if (view != null && INC_DIRECTIVE.matcher(view).find()) { at = i + 1; break; }
+                }
+            }
+            String marker = "runtime_verbatim_equ_" + serial++;
+            verbatimRaw.put(marker, text);
+            verbatim.put(marker, text);
+            out.add(at, marker);
+        }
+        return out;
+    }
+
     static void run(String input, String output, boolean verbose, boolean dryRun) throws java.io.IOException {
         byte[] raw = Files.readAllBytes(Path.of(input));
         String text = new String(raw, StandardCharsets.ISO_8859_1);
@@ -290,52 +339,63 @@ final class AsmOptimizerRuntime {
         Path inputPath = Path.of(input);
         Set<String> includedRefs = AsmOptimizerSmallAddressOps.includedReferences(inputPath);
         Set<String> includerRefs = includerReferences(inputPath);
+        Set<String> liveRefs = includedRefs;
+        if (includedRefs != null && includerRefs != null) {
+            // Labels used by a file that $INCLUDEs this one may be called from there.
+            liveRefs = new HashSet<>(includedRefs);
+            liveRefs.addAll(includerRefs);
+        }
         AsmOptimizerSmallAddressOps.EXTERNAL.set(AsmOptimizerSmallAddressOps.externalSummaries(inputPath));
-        AsmOptimizerSmallAddressOps.INCLUDED_REFS.set(includedRefs);
+        AsmOptimizerSmallAddressOps.INCLUDED_REFS.set(liveRefs);
         AsmOptimizerSmallAddressOps.EQU_VALUES.set(AsmOptimizerSmallAddressOps.equValues(inputPath, caseAliases));
         try {
-        lines = removeUnusedPrivateLabels(lines, verbatim, names, caseAliases, includedRefs, includerRefs);
-        lines = AsmOptimizerBlockCopy.fold(lines);
-        lines = AsmOptimizerControlFlow.foldBranchesToRet(lines, true);
-        lines = AsmOptimizerControlFlow.foldTailCalls(lines, true);
-        lines = AsmOptimizerControlFlow.removeDeadInstructions(lines);
-        lines = AsmOptimizer.foldCorpusIndexedLoads(lines);
-        lines = AsmOptimizer.foldCorpusRegisterSwaps(lines);
-        lines = AsmOptimizer.foldMappedCopyDestination(lines);
-        lines = AsmOptimizer.foldAdjustedWordPush(lines);
-        lines = AsmOptimizerUpperWord.foldRangeMasks(lines);
-        lines = AsmOptimizer.narrowHighByteLogicalImmediate(lines);
-        lines = AsmOptimizerUpperWord.select(lines);
-        lines = AsmPatterns.narrowRuntimeRegisterSaves(lines);
-        lines = AsmOptimizerRegisterSaves.fold(lines, verbatim, false);
-        lines = AsmOptimizerPeepholes.fold(lines, verbatim);
+        lines = AsmOptimizer.keepEncodable("removeUnusedPrivateLabels", lines, removeUnusedPrivateLabels(lines, verbatim, names, caseAliases, includedRefs, includerRefs));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerBlockCopy.fold", lines, AsmOptimizerBlockCopy.fold(lines));
+        lines = AsmOptimizer.keepEncodable("foldBranchesToRet", lines, AsmOptimizerControlFlow.foldBranchesToRet(lines, true));
+        lines = AsmOptimizer.keepEncodable("foldTailCalls", lines, AsmOptimizerControlFlow.foldTailCalls(lines, true));
+        lines = AsmOptimizer.keepEncodable("removeDeadInstructions", lines, AsmOptimizerControlFlow.removeDeadInstructions(lines));
+        lines = AsmOptimizer.keepEncodable("foldCorpusIndexedLoads", lines, AsmOptimizer.foldCorpusIndexedLoads(lines));
+        lines = AsmOptimizer.keepEncodable("foldCorpusRegisterSwaps", lines, AsmOptimizer.foldCorpusRegisterSwaps(lines));
+        lines = AsmOptimizer.keepEncodable("foldMappedCopyDestination", lines, AsmOptimizer.foldMappedCopyDestination(lines));
+        lines = AsmOptimizer.keepEncodable("foldAdjustedWordPush", lines, AsmOptimizer.foldAdjustedWordPush(lines));
+        lines = AsmOptimizer.keepEncodable("foldRangeMasks", lines, AsmOptimizerUpperWord.foldRangeMasks(lines));
+        lines = AsmOptimizer.keepEncodable("narrowHighByteLogicalImmediate", lines, AsmOptimizer.narrowHighByteLogicalImmediate(lines));
+        lines = AsmOptimizer.keepEncodable("select", lines, AsmOptimizerUpperWord.select(lines));
+        lines = AsmOptimizer.keepEncodable("narrowZeroLowImmediates", lines, narrowZeroLowImmediates(lines, verbatim, verbatimRaw, names, includedRefs, includerRefs));
+        lines = AsmOptimizer.keepEncodable("narrowRuntimeRegisterSaves", lines, AsmPatterns.narrowRuntimeRegisterSaves(lines));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerRegisterSaves.fold", lines, AsmOptimizerRegisterSaves.fold(lines, verbatim, false));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerPeepholes.fold", lines, AsmOptimizerPeepholes.fold(lines, verbatim));
         List<String> beforeThreading=lines;
-        lines = AsmOptimizerJumpThreading.fold(lines, verbatim);
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerJumpThreading.fold", lines, AsmOptimizerJumpThreading.fold(lines, verbatim));
         if(verbose) {
             int threaded=0;for(int i=0;i<lines.size();i++)if(!lines.get(i).equals(beforeThreading.get(i)))threaded++;
             System.err.printf("[AsmOptimizer] threadConditionalJumpTrampolines: %d branches; classes=%s%n",
                     threaded,AsmOptimizer.class.getProtectionDomain().getCodeSource().getLocation());
         }
-        lines = AsmOptimizerControlFlow.foldBranchesToRet(lines, true);
-        lines = AsmOptimizerControlFlow.invertBranchOverJump(lines);
-        lines = AsmOptimizerControlFlow.removeFallthroughBranches(lines);
-        lines = AsmOptimizerControlFlow.foldTailCalls(lines, true);
-        lines = removeUnusedPrivateLabels(lines, verbatim, names, caseAliases, includedRefs, includerRefs);
-        lines = AsmOptimizerJumpThreading.fold(lines, verbatim);
-        lines = AsmOptimizerControlFlow.removeDeadInstructions(lines);
-        lines = removeUnusedPrivateLabels(lines, verbatim, names, caseAliases, includedRefs, includerRefs);
-        lines = AsmOptimizerPeepholes.removeDeadCarryOps(lines, verbatim);
-        lines = AsmOptimizerSmallAddressOps.fold(lines, verbatim);
-        lines = AsmOptimizerPeepholes.mergeAdjacentIncDec(lines, verbatim);
-        lines = AsmPatterns.foldAutoUpdateMemory(lines);
-        lines = AsmOptimizerAutoIncrement.fold(lines, verbatim);
-        lines = AsmOptimizerCountedLoops.fold(lines, verbatim);
-        lines = AsmOptimizerCountedLoops.unrollSmallLoops(lines, verbatim);
-        lines = AsmOptimizerAutoIncrement.hoistImmediateFills(lines, verbatim);
-        lines = AsmOptimizerAutoIncrement.removeDeadPostIncrements(lines, verbatim);
-        lines = AsmOptimizerPeepholes.splitLoad32Imm16(lines, verbatim);
-        lines = AsmOptimizerWordAddressHelpers.fold(lines, verbatim);
-        lines = AsmOptimizerRelativeTransfers.fold(lines, verbatim);
+        lines = AsmOptimizer.keepEncodable("foldBranchesToRet", lines, AsmOptimizerControlFlow.foldBranchesToRet(lines, true));
+        lines = AsmOptimizer.keepEncodable("invertBranchOverJump", lines, AsmOptimizerControlFlow.invertBranchOverJump(lines));
+        lines = AsmOptimizer.keepEncodable("removeFallthroughBranches", lines, AsmOptimizerControlFlow.removeFallthroughBranches(lines));
+        lines = AsmOptimizer.keepEncodable("foldTailCalls", lines, AsmOptimizerControlFlow.foldTailCalls(lines, true));
+        lines = AsmOptimizer.keepEncodable("removeUnusedPrivateLabels", lines, removeUnusedPrivateLabels(lines, verbatim, names, caseAliases, includedRefs, includerRefs));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerJumpThreading.fold", lines, AsmOptimizerJumpThreading.fold(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("removeDeadInstructions", lines, AsmOptimizerControlFlow.removeDeadInstructions(lines));
+        lines = AsmOptimizer.keepEncodable("removeUnusedPrivateLabels", lines, removeUnusedPrivateLabels(lines, verbatim, names, caseAliases, includedRefs, includerRefs));
+        lines = AsmOptimizer.keepEncodable("removeDeadCarryOps", lines, AsmOptimizerPeepholes.removeDeadCarryOps(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("mergeAdjacentShifts", lines, AsmOptimizerPeepholes.mergeAdjacentShifts(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerSmallAddressOps.fold", lines, AsmOptimizerSmallAddressOps.fold(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("mergeAdjacentIncDec", lines, AsmOptimizerPeepholes.mergeAdjacentIncDec(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("narrowDeadUpperWordMasks", lines, AsmOptimizerPeepholes.narrowDeadUpperWordMasks(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("foldCancelingPtrDeltaMem", lines, AsmOptimizerPeepholes.foldCancelingPtrDeltaMem(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("foldAutoUpdateMemory", lines, AsmPatterns.foldAutoUpdateMemory(lines));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerAutoIncrement.fold", lines, AsmOptimizerAutoIncrement.fold(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerCountedLoops.fold", lines, AsmOptimizerCountedLoops.fold(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("unrollSmallLoops", lines, AsmOptimizerCountedLoops.unrollSmallLoops(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("hoistImmediateFills", lines, AsmOptimizerAutoIncrement.hoistImmediateFills(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("removeDeadPostIncrements", lines, AsmOptimizerAutoIncrement.removeDeadPostIncrements(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("removeDeadRegisterWrites", lines, AsmOptimizerPeepholes.removeDeadRegisterWrites(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("splitLoad32Imm16", lines, AsmOptimizerPeepholes.splitLoad32Imm16(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerWordAddressHelpers.fold", lines, AsmOptimizerWordAddressHelpers.fold(lines, verbatim));
+        lines = AsmOptimizer.keepEncodable("AsmOptimizerRelativeTransfers.fold", lines, AsmOptimizerRelativeTransfers.fold(lines, verbatim));
         } finally { RESTRICTED.remove(); AsmOptimizerSmallAddressOps.EXTERNAL.remove(); AsmOptimizerSmallAddressOps.INCLUDED_REFS.remove(); AsmOptimizerSmallAddressOps.EQU_VALUES.remove(); }
         List<String> restored = new ArrayList<>();
         for (String line : lines) {

@@ -290,7 +290,28 @@ final class AsmOptimizerRegisterSaves {
                     break;
                 }
             }
+            // No code outside the region may fall through into it: e.g. a second entry point
+            // `push xbc; push xde; ld e,1` directly above a label the region jumps to has its own,
+            // differently sized saves, which share our pops.
+            Set<Integer> pushLines = new HashSet<>();
+            for (int p : pushIdx) pushLines.add(p);
+            for (int lineIdx : allRegionLines) {
+                if (pushLines.contains(lineIdx)) continue;   // entering through the saves is the normal path
+                for (int m = lineIdx - 1; m >= 0; m--) {
+                    if (allRegionLines.contains(m)) break;
+                    String cm = codeAt(m);
+                    if (cm.isEmpty() || LABEL_DEF.matcher(cm).matches()) continue;
+                    if (!endsFallthrough(cm)) return null;
+                    break;
+                }
+            }
             return new Region(pushIdx, pushed, popRuns, bodyLines, hasCallOrWideStack);
+        }
+
+        /** True when execution cannot continue from {@code c} to the next line. */
+        private static boolean endsFallthrough(String c) {
+            return c.equals("ret") || c.equals("reti") || c.startsWith("retd") || c.equals("end")
+                || c.matches("(?:jr|jrl|jp) (?:t, )?[^,]+") || c.matches("(?:db|dw|dd|dl|ds)\\b.*");
         }
 
         private static boolean enqueue(ArrayDeque<Integer> work, Map<Integer, Integer> depthAt, int next, int d) {

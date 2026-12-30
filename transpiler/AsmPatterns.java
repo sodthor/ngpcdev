@@ -839,6 +839,31 @@ final class AsmPatterns {
         return core.isEmpty() ? EMPTY_INST : parseCore(core);
     }
 
+    private static final Pattern STANDARD_REG = Pattern.compile("x?(?:wa|bc|de|hl|ix|iy|iz|sp)|[wabcdehl]");
+    private static final Pattern ANY_GP_REG = Pattern.compile(
+        "[xq]?(?:wa|bc|de|hl|ix|iy|iz)|q?[wabcdehl]|q?i[xyz][hl]|[xrq](?:wa|bc|de|hl)[0-3]|[rq][wabcdehl][0-3]");
+    private static final Set<String> TWO_OPERAND_REG_OPS = Set.of("ld", "add", "adc", "sub", "sbc", "and", "or", "xor", "cp");
+
+    /** True for a register/memory form with no TLCS-900 encoding: the opcode's own register field
+     *  only names current-bank standard registers, and an extended register (ixh..izl, q-lanes,
+     *  banked) can only come in through the register prefix. So with a register or memory source
+     *  the destination must be standard (except {@code ld R, r} with a standard source), and a
+     *  memory destination cannot take an extended source. Checked against Toshiba ASM900. */
+    static boolean unencodableRegisterForm(String raw) {
+        Instruction ins = parse(raw);
+        if (ins == null || !TWO_OPERAND_REG_OPS.contains(ins.op()) || ins.left() == null || ins.right() == null) return false;
+        String l = ins.left(), r = ins.right();
+        boolean lExt = ANY_GP_REG.matcher(l).matches() && !STANDARD_REG.matcher(l).matches();
+        boolean rExt = ANY_GP_REG.matcher(r).matches() && !STANDARD_REG.matcher(r).matches();
+        boolean rReg = ANY_GP_REG.matcher(r).matches() || STANDARD_REG.matcher(r).matches();
+        if (lExt) {
+            if (r.startsWith("(")) return true;
+            if (rReg) return !(ins.op().equals("ld") && STANDARD_REG.matcher(r).matches());
+            return false;
+        }
+        return l.startsWith("(") && rExt;
+    }
+
     static int width(String reg) {
         return switch (reg) {
             case "xwa", "xbc", "xde", "xhl", "xix", "xiy", "xiz" -> 32;
@@ -7666,7 +7691,8 @@ final class AsmPatterns {
                     || !compare.equals(new Instruction("cp", left, temporary))
                     || !branch.op().matches("jr|jrl|jp") || !branch.left().matches("z|nz")
                     || branch.right().isEmpty()
-                    || !lanesDeadAfterInFunction(out, positions.get(2), changed)) continue;
+                    || !lanesDeadAfterInFunction(out, positions.get(2), changed)
+                    || unencodableRegisterForm("\tld " + temporary + ", " + source)) continue;
             int first = i;
             while (first >= 0 && !out.get(first).split(";", 2)[0].strip().matches("_[\\w.$]+:")) first--;
             if (first < 0) continue;
@@ -7690,7 +7716,8 @@ final class AsmPatterns {
                     || !Collections.disjoint(lanes, registerBytes(load.right()))
                     || !compare.op().equals("cp") || !compare.left().equals(load.left())
                     || !Collections.disjoint(lanes, operandBytes(compare.right()))
-                    || !lanesDeadAfterInFunction(out, j, lanes)) continue;
+                    || !lanesDeadAfterInFunction(out, j, lanes)
+                    || unencodableRegisterForm("\tcp " + load.right() + ", " + compare.right())) continue;
             out.set(j, emit(out.get(j), "cp " + load.right() + ", " + compare.right()));
             out.set(i, emit(out.get(i), "; removed comparison register copy"));
         }
