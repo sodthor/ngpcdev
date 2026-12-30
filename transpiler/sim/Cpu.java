@@ -407,6 +407,9 @@ public class Cpu {
             if(aop != 7) writeReg(r, res, sz); return;
         }
 
+        // EX R, r (B8..BF): swap the register in the opcode with the prefix register.
+        if(op2>=0xB8&&op2<=0xBF){ int o=op2&7; int t=readReg(o,sz); writeReg(o, readReg(r,sz), sz); writeReg(r, t, sz); return; }
+
         // Encoding: op2 = base + dst_reg_idx
         // base: ADD=0x80, ADC=0x90, SUB=0xA0, SBC=0xB0, AND=0xC0, XOR=0xD0, OR=0xE0, CP=0xF0
         // src = this register (from prefix), dst = reg[op2 & 7]
@@ -934,8 +937,25 @@ public class Cpu {
             }
             return;
         }
-
-        // PUSH (mem): op2=0x04 — push the value at (mem), width from prefix size.
+        // CPI/CPIR/CPD/CPDR A|WA,(R+/R-): op2 0x14-0x17, R from the prefix register field.
+        // Flags as CP except C kept, V = BC != 0; the repeating forms stop on a match (Z) or BC = 0.
+        if(op2>=0x14 && op2<=0x17){
+            int ptr = pfx & 7;
+            int stride = op2 >= 0x16 ? -msz : msz;
+            boolean repeat = (op2 & 1) != 0;
+            boolean c = reg.flagC();
+            do {
+                int acc = msz == 1 ? reg.getA() : reg.getWA();
+                int v = readMem(reg.getDword32(ptr), msz);
+                doArith(7, acc, v, msz);
+                reg.setDword32(ptr, reg.getDword32(ptr) + stride);
+                reg.setBC(reg.getBC() - 1);
+            } while (repeat && reg.getBC() != 0 && !reg.flagZ());
+            reg.setFlagC(c);
+            reg.setFlagV(reg.getBC() != 0);
+            reg.setFlagN(true);
+            return;
+        }
         if(op2==0x04){ pushSized(readMem(addr,msz), msz); return; }
         // RLD/RRD [A],(mem): op2=0x06/0x07 — nibble rotate through A (byte memory).
         if(op2==0x06){ int m=readMem(addr,1)&0xFF, a=reg.getA()&0xFF;
@@ -1180,17 +1200,19 @@ public class Cpu {
             case 0x0D -> { reg.setBank((reg.bank()-1)&3); }            // DECF: RFP-1
             case 0x0E -> { reg.setPC(popPC()); }                      // RET
             case 0x0F -> { int d=se16(fetch16()); int ret=popPC(); reg.setXSP(reg.getXSP()+d); reg.setPC(ret); } // RETD d16
-            // 0x10-0x1F: misc CPU control (confirmed + PDF-derived)
-            case 0x10 -> { }                                               // NOP alt / reserved
-            case 0x11 -> { }                                               // NOP alt / reserved
-            case 0x12 -> { reg.setFlagC(false); }                     // RCF
-            case 0x13 -> { reg.setFlagC(true); }                     // SCF
-            case 0x14 -> { reg.setFlagC(!reg.flagC()); }              // CCF
-            case 0x15 -> { reg.setFlagC(reg.flagZ()); }              // ZCF
-            case 0x16 -> { push16(reg.getA() | (reg.getF() << 8)); } // PUSH A (or PUSH AF)
+            // 0x10-0x1F: misc CPU control. Byte values as emitted by Toshiba ASM900 and asl
+            // (and listed in the TLCS-900/H opcode map): 10 RCF, 11 SCF, 12 CCF, 13 ZCF,
+            // 14 PUSH A, 15 POP A, 16 EX F,F', 17 LDF, 18 PUSH F, 19 POP F.
+            case 0x10 -> { reg.setFlagC(false); reg.setFlagH(false); reg.setFlagN(false); } // RCF
+            case 0x11 -> { reg.setFlagC(true); reg.setFlagH(false); reg.setFlagN(false); }  // SCF
+            case 0x12 -> { reg.setFlagH(reg.flagC()); reg.setFlagC(!reg.flagC()); reg.setFlagN(false); } // CCF
+            case 0x13 -> { reg.setFlagC(!reg.flagZ()); reg.setFlagN(false); }               // ZCF: C = not Z
+            case 0x14 -> { pushSized(reg.getA(), 1); }                 // PUSH A (word slot, like byte register pushes)
+            case 0x15 -> { reg.setA(popSized(1) & 0xFF); }             // POP A
+            case 0x16 -> { }                                           // EX F,F' (no shadow flags — NOP)
             case 0x17 -> { reg.setBank(fetch8()&3); }                  // LDF n
-            case 0x18 -> { }                                               // EX F,F' (no shadow regs — NOP)
-            case 0x19 -> { reg.setF(pop8()); }                         // POP F (or alternate)
+            case 0x18 -> { pushSized(reg.getF(), 1); }                 // PUSH F
+            case 0x19 -> { reg.setF(popSized(1) & 0xFF); }             // POP F
             case 0x1A -> { reg.setPC(fetch16()&0xFFFF); }              // JP #16
             case 0x1B -> { reg.setPC(fetch24()); }                     // JP #24
             case 0x1C -> { int a=fetch16()&0xFFFF; pushPC(); reg.setPC(a); } // CALL #16
