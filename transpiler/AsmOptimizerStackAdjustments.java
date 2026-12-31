@@ -19,6 +19,16 @@ final class AsmOptimizerStackAdjustments {
     private static boolean canonicalResult(Range r,long delta) {
         return shift(r,delta,0xffffffffL).canonical();
     }
+    static Set<Integer> canonicalLdaPositions(List<String> lines) {
+        Range[] before = ranges(lines);
+        Set<Integer> positions = new HashSet<>();
+        for (int i = 0; i < lines.size(); i++) {
+            var n = at(lines, i);
+            Long delta = AsmPatterns.compactStackDelta(n);
+            if (n.op().equals("lda") && delta != null && canonicalResult(before[i], delta)) positions.add(i);
+        }
+        return positions;
+    }
     static List<String> select(List<String> lines) {
         var out=AsmPatterns.workingCopy(lines);
         if(!lines.contains(AsmPatterns.BANK_ZERO_ABI)

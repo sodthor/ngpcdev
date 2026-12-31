@@ -5258,6 +5258,14 @@ public class Ir2Tlcs900 {
                 return out;
             }
 
+            if (Boolean.parseBoolean(System.getProperty("ngpc.registerParameters", "true")) && !isEntryPoint && !isInterrupt
+                    && !func.params().contains("...")
+                    && !params.isEmpty()
+                    && params.stream().allMatch(p -> Set.of("i1", "i8", "i16", "i32", "ptr").contains(p.type()))) {
+                out.add(AsmOptimizerRegisterParameters.STACK_ARGS
+                    + String.join(",", params.stream().map(p -> Integer.toString(irTypeBytes(p.type()))).toList()));
+            }
+
             if (isrHasBody) {
                 for (String reg : interruptSaves) out.add("\tpush " + reg);
             }

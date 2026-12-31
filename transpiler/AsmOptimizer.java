@@ -111,6 +111,8 @@ public class AsmOptimizer {
             String trimmed = line.stripLeading();
             if (trimmed.startsWith("; register-bank-abi:") || trimmed.startsWith("; stack-pointer-abi:")
                     || trimmed.startsWith("; function-abi:")
+                    || trimmed.startsWith(AsmOptimizerRegisterParameters.STACK_ARGS)
+                    || trimmed.startsWith(AsmOptimizerRegisterParameters.REGISTER_ARGS)
                     || trimmed.equals("; experimental-loop-register-allocation")
                     || trimmed.startsWith(PROTECTED_BEGIN) || trimmed.startsWith(PROTECTED_END)
                     || trimmed.startsWith("; struct-padding")) {
@@ -151,6 +153,12 @@ public class AsmOptimizer {
 
     /** @param onlyPasses when non-null, only passes with these exact names run (in pipeline order). */
     static List<String> runPasses(List<String> lines, boolean verbose, Set<String> onlyPasses) {
+        // Legacy passes do not model incoming scratch lanes. A converted module
+        // is final output, including on a second standalone optimizer invocation.
+        if (lines.stream().anyMatch(l -> l.startsWith(AsmOptimizerRegisterParameters.REGISTER_ARGS))) {
+            if (verbose) System.err.println("[AsmOptimizer] register-parameter output already finalized");
+            return new ArrayList<>(lines);
+        }
         if (lines.contains("; experimental-loop-register-allocation") && protectedFunctions(lines).isEmpty()) {
             System.err.println("[AsmOptimizer] old experimental output without function fences: leaving unchanged");
             return new ArrayList<>(lines);
@@ -308,8 +316,10 @@ public class AsmOptimizer {
             new Pass("forwardAvailableStackStores[late]", AsmPatterns::forwardAvailableStackStores, true),
             new Pass("foldDeadLoadRegisterCopy[pre-q]", AsmPatterns::foldDeadLoadRegisterCopy, true),
             new Pass("eliminateDeadPrivateStackStores[late]", AsmPatterns::eliminateDeadPrivateStackStores, true),
+            new Pass("removeUnusedRegisterSaves[pre-q]", AsmPatterns::removeUnusedRegisterSaves, true),
             // Banked byte homes that no scratch register could take move to Q byte lanes of an already saved register.
             new Pass("allocateFreeQLanes", AsmOptimizerQAllocation::runLanes, true),
+            new Pass("promoteBankStackSlots", AsmOptimizerQAllocation::promoteBankStackSlots, true),
             new Pass("promoteCc900StackSlots", AsmOptimizerCc900StackAlloc::run, true, true),
             new Pass("eliminateIncDecZeroComparisons", AsmPatterns::eliminateIncDecZeroComparisons, true),
             new Pass("expandCc900IndexedLda", AsmPatterns::expandCc900IndexedLda, true),
@@ -399,6 +409,9 @@ public class AsmOptimizer {
             new Pass("removeDeadRegisterWrites", linesForPass -> AsmOptimizerPeepholes.removeDeadRegisterWrites(linesForPass, Map.of()), true),
             new Pass("hoistLoopTableAddresses", AsmOptimizerLoopInvariants::fold, true),
             new Pass("splitCompactLoad32", AsmOptimizerPeepholes::splitCompactLoad32, true),
+            new Pass("inlineSmallFunctions", AsmOptimizerSmallFunctions::run, true),
+            new Pass("passRegisterParameters", AsmOptimizerRegisterParameters::run, true),
+            new Pass("inlineSmallFunctions[cc900]", AsmOptimizerSmallFunctions::runCc900, true),
             new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls, true),
             new Pass("relaxLocalTransfers", AsmOptimizerRelativeTransfers::fold, true)
         );
@@ -478,9 +491,22 @@ public class AsmOptimizer {
      *  {@link AsmPatterns#unencodableRegisterForm}) is discarded: the input is kept unchanged. */
     static List<String> keepEncodable(String pass, List<String> before, List<String> after) {
         if (after == before) return after;
-        Map<String, Integer> old = new HashMap<>();
-        for (String l : before) old.merge(l, 1, Integer::sum);
-        for (String l : after) {
+        int bSize = before.size(), aSize = after.size();
+        int lo = 0, minSize = Math.min(bSize, aSize);
+        while (lo < minSize && Objects.equals(before.get(lo), after.get(lo))) lo++;
+        int bHi = bSize - 1, aHi = aSize - 1;
+        while (bHi >= lo && aHi >= lo && Objects.equals(before.get(bHi), after.get(aHi))) { bHi--; aHi--; }
+        if (lo > aHi) return after;
+        boolean sameSpan = (bHi - lo) == (aHi - lo);
+        Map<String, Integer> old = new HashMap<>((bHi - lo + 1) * 2);
+        for (int i = lo; i <= bHi; i++) {
+            String bl = before.get(i);
+            if (sameSpan && Objects.equals(bl, after.get(i))) continue;
+            old.merge(bl, 1, Integer::sum);
+        }
+        for (int i = lo; i <= aHi; i++) {
+            String l = after.get(i);
+            if (sameSpan && Objects.equals(before.get(i), l)) continue;
             Integer n = old.get(l);
             if (n != null && n > 0) { old.put(l, n - 1); continue; }
             if (AsmPatterns.unencodableRegisterForm(l)) {

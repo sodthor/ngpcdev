@@ -84,6 +84,7 @@ public final class AsmOptimizerGenericTest {
         AsmOptimizerLoopContextTest.main(new String[0]);
         AsmOptimizerFinalSaveTest.main(new String[0]);
         AsmOptimizerQAllocationTest.main(new String[0]);
+        AsmOptimizerBankStackAllocTest.main(new String[0]);
         AsmOptimizerOrdinaryAllocationTest.main(new String[0]);
         AsmOptimizerBytePackingTest.main(new String[0]);
         AsmOptimizerPointerRegionsTest.main(new String[0]);

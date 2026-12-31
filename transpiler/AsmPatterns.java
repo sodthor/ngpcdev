@@ -3115,11 +3115,41 @@ final class AsmPatterns {
                 continue;
             }
             if (op.equals("call") || op.equals("calr")) {
+                Cc900CallContext cc900 = CC900_CALL_CONTEXT.get();
+                if (cc900 != null) {
+                    Set<String> arguments = cc900.registerArgs().get(n.left());
+                    if (arguments != null && !Collections.disjoint(arguments, state.pending())) return false;
+                }
                 if (calleeLeavesBytesUntouched(lines, n.left(), state.pending(), new HashSet<>())
                         || calleePreservesBytes(lines, n.left(), state.pending(), new HashSet<>())) {
                     work.add(new State(lineNo + 1, state.pending())); continue;
                 }
                 if (calleeKillsBytesBeforeRead(lines, n.left(), state.pending(), callProof)) continue;
+                // Functions outside the translated set follow the cc900 ABI: they take stack
+                // arguments and clobber every scratch lane.
+                if (cc900 != null && op.equals("call") && isGlobalName(n.left()) && n.right().isEmpty()
+                        && !cc900.defined().contains(n.left()) && Cc900Lanes.SCRATCH.containsAll(state.pending())) continue;
+                // Translated cc900 functions read no scratch inputs besides converted register arguments
+                // (checked above); whatever they leave in the lanes is followed after the call.
+                if (cc900 != null && op.equals("call") && isGlobalName(n.left()) && n.right().isEmpty()
+                        && Cc900Lanes.SCRATCH.containsAll(state.pending())) {
+                    work.add(new State(lineNo + 1, state.pending())); continue;
+                }
+            }
+            if (op.equals("callc") && CC900_CALL_CONTEXT.get() != null && isGlobalName(n.right())
+                    && Cc900Lanes.SCRATCH.containsAll(state.pending())) {
+                Set<String> arguments = CC900_CALL_CONTEXT.get().registerArgs().get(n.right());
+                if (arguments != null && !Collections.disjoint(arguments, state.pending())) return false;
+                work.add(new State(lineNo + 1, state.pending())); continue;
+            }
+            if (CC900_CALL_CONTEXT.get() != null && cc900RegisterOnlyEffect(n, core)) {
+                if (!Collections.disjoint(operandBytes(core), state.pending())) return false;
+                work.add(new State(lineNo + 1, state.pending())); continue;
+            }
+            if (op.equals("retc") && returnProof != null && CC900_CALL_CONTEXT.get() != null) {
+                if (!returnedBytesDeadAtCallers(lines, lineNo, state.pending(), returnProof)) return false;
+                work.add(new State(lineNo + 1, state.pending()));
+                continue;
             }
             if (op.equals("ret") && n.left().isEmpty()) {
                 if (returnLanesDeadByDeclaredAbi(lines, lineNo, state.pending())) continue;
@@ -3354,11 +3384,71 @@ final class AsmPatterns {
         return removeUnusedRegisterSaves(lines, null, true);
     }
 
+    /** Single-pass whole-module index for {@link #directCallSitesOnly}. */
+    static final class DirectCallIndex {
+        private final Map<String, Integer> defPos = new HashMap<>();
+        private final Map<String, List<Integer>> callSites = new HashMap<>();
+        private final Set<String> nonDirect = new HashSet<>();
+
+        private DirectCallIndex() {}
+
+        static DirectCallIndex build(List<String> lines) {
+            DirectCallIndex idx = new DirectCallIndex();
+            Set<String> seen = new HashSet<>();
+            for (int i = 0; i < lines.size(); i++) {
+                String raw = lines.get(i);
+                if (raw.indexOf('_') < 0) continue;
+                String core = coreLower(raw);
+                int len = core.length();
+                if (len == 0) continue;
+                seen.clear();
+                Instruction parsed = null;
+                for (int p = 0; p < len; ) {
+                    if (!isIdentChar(core.charAt(p))) { p++; continue; }
+                    int s = p++;
+                    while (p < len && isIdentChar(core.charAt(p))) p++;
+                    boolean hasUnder = false;
+                    for (int k = s; k < p; k++) if (core.charAt(k) == '_') { hasUnder = true; break; }
+                    if (!hasUnder) continue;
+                    String tok = core.substring(s, p);
+                    if (!seen.add(tok)) continue;
+                    if (s == 0 && p == len - 1 && core.charAt(len - 1) == ':') {
+                        if (idx.defPos.putIfAbsent(tok, i) != null) idx.nonDirect.add(tok);
+                        continue;
+                    }
+                    if (parsed == null) parsed = parseCore(core);
+                    if ((parsed.op().equals("call") || parsed.op().equals("calr"))
+                            && parsed.left().equals(tok) && parsed.right().isEmpty()) {
+                        idx.callSites.computeIfAbsent(tok, k -> new ArrayList<>()).add(i);
+                    } else {
+                        idx.nonDirect.add(tok);
+                    }
+                }
+            }
+            return idx;
+        }
+
+        List<Integer> directCallSitesOnly(String name, int fnStart, int fnEnd, Set<String> ext) {
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (ext == null || ext.contains(lower) || nonDirect.contains(lower)) return null;
+            Integer def = defPos.get(lower);
+            if (def != null && def != fnStart) return null;
+            List<Integer> sites = callSites.get(lower);
+            if (sites == null || sites.isEmpty()) return null;
+            for (int s : sites) if (s > fnStart && s < fnEnd) return null;
+            return sites;
+        }
+    }
+
     /** Direct call sites of global `name`, or null if any other reference exists
      *  (address taken, tail jump, data, include file) or a call is inside the function itself. */
-    private static List<Integer> directCallSitesOnly(List<String> lines, String name, int fnStart, int fnEnd) {
+    static List<Integer> directCallSitesOnly(List<String> lines, String name, int fnStart, int fnEnd) {
+        return directCallSitesOnly(lines, name, fnStart, fnEnd, EXTERNAL_SYMBOLS.get());
+    }
+
+    /** As above with an explicit set of symbols referenced outside {@code lines} (null = unknown). */
+    static List<Integer> directCallSitesOnly(List<String> lines, String name, int fnStart, int fnEnd, Set<String> ext) {
         String lower = name.toLowerCase(Locale.ROOT);
-        Set<String> ext = EXTERNAL_SYMBOLS.get();
         if (ext == null || ext.contains(lower)) return null;
         List<Integer> sites = new ArrayList<>();
         String label = lower + ":";
@@ -3433,17 +3523,19 @@ final class AsmPatterns {
         if (!lines.contains(BANK_ZERO_ABI)) return out;
         Map<String, Integer> totalTokenLines = null;
         Map<String, Map<Integer, Boolean>> localScopes = null;
+        DirectCallIndex callIndex = null;
         Set<String> tokenScratch = new HashSet<>();
         for (int end = out.size(), start = end - 1; start >= 0; start--) {
             if (!isGlobalLabelRaw(out.get(start))) continue;
             if (functions != null && !functions.contains(parsedAt(out, start).op())) { end = start; continue; }
             List<Integer> callSites = null;
             if (callerDead) {
+                if (callIndex == null) callIndex = DirectCallIndex.build(out);
                 boolean fenced = false;
                 for (int j = Math.max(0, start - 3); j < end && !fenced; j++)
                     fenced = out.get(j).startsWith(AsmOptimizer.PROTECTED_BEGIN) || out.get(j).startsWith(AsmOptimizer.PROTECTED_END);
                 String fname = coreLower(out.get(start));
-                callSites = fenced ? null : directCallSitesOnly(out, fname.substring(0, fname.length() - 1), start, end);
+                callSites = fenced ? null : callIndex.directCallSitesOnly(fname.substring(0, fname.length() - 1), start, end, EXTERNAL_SYMBOLS.get());
                 if (callSites == null) { end = start; continue; }
             }
             List<Integer> positions = new ArrayList<>();
@@ -3598,6 +3690,7 @@ final class AsmPatterns {
                         }
                         removeInstruction(out, i);
                     }
+                    if (!removed.isEmpty()) callIndex = null;
                     if (!callerDeadRegs.isEmpty()) {
                         for (int i = start + 1; i < Math.min(out.size(), start + 3); i++) {
                             String raw = out.get(i);
@@ -4123,7 +4216,7 @@ final class AsmPatterns {
             int end = start + 1;
             while (end < out.size() && !out.get(end).split(";", 2)[0].strip().matches("_[\\w.$]+:")) end++;
             // Allocator-owned frames retain their separate ownership-aware pass.
-            if (protectedFunction(out, start, end) || !frameAddressUnescaped(out, start)) continue;
+            if (protectedFunction(out, start, end)) continue;
             List<Integer> positions = new ArrayList<>();
             List<Instruction> code = new ArrayList<>();
             for (int j = start + 1; j < end; j++) if (!parsedAt(out, j).op().isEmpty()) {
@@ -4133,7 +4226,7 @@ final class AsmPatterns {
             while (allocation < code.size() && code.get(allocation).op().equals("push")) {
                 int bytes = registerBytes(code.get(allocation).left()).size();
                 if (bytes == 0) break;
-                saved += bytes; allocation++;
+                saved += bytes == 1 ? 2 : bytes; allocation++;
             }
             if (allocation >= code.size()) continue;
             int frame = parseFrameAlloc(code.get(allocation));
@@ -4151,7 +4244,10 @@ final class AsmPatterns {
             int extra = frameReleaseExtra(code.get(release), frame);
             if (extra < 0) continue;
             Map<Integer, Integer> depth = saveRemovalStackDepths(code, allocation + 1, release, extra);
-            boolean safe = depth != null;
+            if (depth == null) continue;
+            int escaped = escapedFrameBytes(out, start, code, positions, allocation, release, frame, depth);
+            if (escaped < 0 || escaped >= frame) continue;
+            boolean safe = true;
             List<int[]> ranges = new ArrayList<>();
             Map<Integer, int[]> accesses = new HashMap<>();
             for (int k = allocation + 1; k < release && safe; k++) {
@@ -4167,8 +4263,15 @@ final class AsmPatterns {
                 }
                 Instruction eff = memoryImmediateEffect(n);
                 if (frameOpaqueButStackFree(n, core)) continue;
-                if ((!dataflowInstruction(eff, core) && !n.op().matches("jr|jrl|jp"))
-                        || n.op().matches("ret|reti") || (n.op().equals("lda") && core.contains("xsp"))) { safe = false; break; }
+                if (n.op().equals("lda") && core.contains("xsp")) {
+                    // Already verified by escapedFrameBytes to address strictly inside [0, escaped),
+                    // which remains pinned at its original offsets.
+                    if (escaped == 0) { safe = false; break; }
+                    continue;
+                }
+                if ((!dataflowInstruction(eff, core) && !AsmOptimizerQAllocation.isExtraSafeDataflow(n, core)
+                        && !n.op().matches("jr|jrl|jp"))
+                        || n.op().matches("ret|reti")) { safe = false; break; }
                 String withoutMem = core.replaceAll("\\(xsp\\+\\d+\\)", "");
                 if (withoutMem.contains("xsp") && saveStackAdjustment(n) == 0) { safe = false; break; }
                 for (String operand : List.of(n.left(), n.right())) if (stackMemory(operand)) {
@@ -4178,6 +4281,9 @@ final class AsmPatterns {
                     if (bytes == 0 || offset > 32767 - bytes) { safe = false; break; }
                     if (normalized < 0) {
                         if (normalized + bytes > 0) { safe = false; break; }
+                    } else if (normalized < escaped) {
+                        if (normalized + bytes > escaped) { safe = false; break; }
+                        // Inside pinned [0, escaped): offset does not move.
                     } else if (normalized < frame) {
                         if (normalized + bytes > frame) { safe = false; break; }
                         ranges.add(new int[]{normalized, normalized + bytes});
@@ -4202,7 +4308,7 @@ final class AsmPatterns {
                     groups.get(groups.size() - 1)[1] = Math.max(range[1], groups.get(groups.size() - 1)[1]);
                 else groups.add(range.clone());
             }
-            int used = 0;
+            int used = escaped;
             for (int[] group : groups) {
                 int at = used + Math.floorMod(group[0] - used, 4);
                 used = at + group[1] - group[0];
@@ -4210,7 +4316,7 @@ final class AsmPatterns {
             int newFrame = (used + 1) & ~1;
             if (newFrame >= frame) continue;
             Map<Integer, Integer> relocated = new HashMap<>();
-            used = 0;
+            used = escaped;
             for (int[] group : groups) {
                 int at = used + Math.floorMod(group[0] - used, 4);
                 for (int old = group[0]; old < group[1]; old++) relocated.put(old, at + old - group[0]);
@@ -4233,10 +4339,13 @@ final class AsmPatterns {
                 else removeInstruction(out, positions.get(release));
                 removeInstruction(out, positions.get(allocation));
             } else {
+                String frameTag = escaped > 0
+                    ? "\t; frame: " + newFrame + " bytes, escaped: " + escaped
+                    : "\t; frame: " + newFrame + " bytes";
                 if (!allocIsAdd && newFrame <= 8)
-                    out.set(positions.get(allocation), "\tdec " + newFrame + ", xsp\t; frame: " + newFrame + " bytes");
+                    out.set(positions.get(allocation), "\tdec " + newFrame + ", xsp" + frameTag);
                 else
-                    out.set(positions.get(allocation), "\tadd xsp, -" + newFrame + "\t; frame: " + newFrame + " bytes");
+                    out.set(positions.get(allocation), "\tadd xsp, -" + newFrame + frameTag);
                 if (!relIsAdd && newFrame + extra <= 8)
                     out.set(positions.get(release), emit(out.get(positions.get(release)), "inc " + (newFrame + extra) + ", xsp"));
                 else
@@ -5027,16 +5136,43 @@ final class AsmPatterns {
         return registerCopyDead(lines, last + 1, end, bytes, labels, returnProof);
     }
 
+    /** cc900 code forms outside the shared dataflow recognizer whose register effects are just
+     *  their operand registers: NEG/CPL of a register and immediate INC/DEC of plain memory. */
+    private static boolean cc900RegisterOnlyEffect(Instruction n, String core) {
+        if (core.contains("+)") || core.contains("(-")) return false;
+        if (n.op().matches("neg|cpl")) return n.right().isEmpty() && !registerBytes(n.left()).isEmpty();
+        return n.op().matches("(?:inc|dec)[bw]?") && n.right().startsWith("(")
+            && AsmOptimizer.parseAsmImmediate(n.left()).isPresent();
+    }
+
     static final String PARTIAL_MODULE_MARKER = "; cc900-partial-module";
     private static boolean isPartialModule(List<String> lines) {
         return lines.contains(PARTIAL_MODULE_MARKER);
+    }
+
+    /** Caller-visible cc900 facts for the register-parameter pass only: symbols referenced
+     *  outside the translated functions, translated global labels, and the argument lanes
+     *  of functions already converted. Absent for every other pass. */
+    record Cc900CallContext(Set<String> exported, Set<String> defined, Map<String, Set<String>> registerArgs) {}
+    static final ThreadLocal<Cc900CallContext> CC900_CALL_CONTEXT = new ThreadLocal<>();
+    private static final class Cc900Lanes {
+        static final Set<String> SCRATCH = operandBytes("xwa xbc xde xhl");
+        static final Set<String> RETURN = registerBytes("xhl");
+    }
+
+    /** cc900 register-parameter proof: {@code bytes} are dead after the call at {@code site},
+     *  following returns into visible callers and the cc900 ABI at external ones. */
+    static boolean lanesDeadAfterCallCc900(List<String> lines, int site, Set<String> bytes) {
+        if (CC900_CALL_CONTEXT.get() == null) return false;
+        return lanesDeadAfterInFunction(lines, site, bytes, new HashSet<>());
     }
 
     /** No assumed void/word-return ABI: prove the affected return lanes dead
      * at every direct caller. Address-taking, missing callers and recursive
      * return proofs are conservative barriers. */
     private static boolean returnedBytesDeadAtCallers(List<String> lines, int ret, Set<String> bytes, Set<String> proving) {
-        if (isPartialModule(lines)) return false;
+        Cc900CallContext cc900 = CC900_CALL_CONTEXT.get();
+        if (isPartialModule(lines) && cc900 == null) return false;
         if (lines instanceof TrackedLines tl) {
             ModuleCache cache = tl.cache();
             int fi = cache.funcIndexOf(ret);
@@ -5044,6 +5180,9 @@ final class AsmPatterns {
             int start = cache.funcStarts[fi];
             String startCore = cache.core(start);
             String nameLower = startCore.substring(0, startCore.length() - 1);
+            boolean external = cc900 != null && cc900.exported().contains(nameLower);
+            // Unseen cc900 callers rely only on the ABI: XWA/XBC/XDE are clobbered, XHL may be the result.
+            if (external && !(Cc900Lanes.SCRATCH.containsAll(bytes) && Collections.disjoint(bytes, Cc900Lanes.RETURN))) return false;
             if (!proving.add(nameLower)) return false;
             boolean called = false;
             for (int i : cache.refsToGlobal(nameLower)) {
@@ -5054,13 +5193,15 @@ final class AsmPatterns {
                 called = true;
             }
             proving.remove(nameLower);
-            return called;
+            return called || external;
         }
         int start = ret;
         while (start >= 0 && !isGlobalLabelRaw(lines.get(start))) start--;
         if (start < 0) return false;
         String startCore = coreLower(lines.get(start));
         String nameLower = startCore.substring(0, startCore.length() - 1);
+        boolean external = cc900 != null && cc900.exported().contains(nameLower);
+        if (external && !(Cc900Lanes.SCRATCH.containsAll(bytes) && Collections.disjoint(bytes, Cc900Lanes.RETURN))) return false;
         if (!proving.add(nameLower)) return false;
         Pattern reference = Pattern.compile("(?<![\\w.$])" + Pattern.quote(nameLower) + "(?![\\w.$])", Pattern.CASE_INSENSITIVE);
         boolean called = false;
@@ -5074,7 +5215,7 @@ final class AsmPatterns {
             called = true;
         }
         proving.remove(nameLower);
-        return called;
+        return called || external;
     }
 
     private static Set<String> deadReturnBytesForAbiLine(String raw) {
@@ -9045,7 +9186,7 @@ final class AsmPatterns {
      * Preservation of registers is irrelevant to this stack non-observation proof.
      * Memoized per (callee, arguments) for the current module content; a result obtained
      * under a recursion guard is only cached when it is definitive (top-level or true). */
-    private static boolean callsUseOnlyStackArguments(List<String> lines, String target,
+    static boolean callsUseOnlyStackArguments(List<String> lines, String target,
             int arguments, Set<String> visiting) {
         boolean top = visiting.isEmpty();
         var sums = AsmOptimizerCalleeSummaries.of(lines);
@@ -9140,7 +9281,7 @@ final class AsmPatterns {
     }
 
     /** Stack-depth map for a callee that may have multiple balanced `ret` exits. */
-    private static Map<Integer, Integer> calleeStackDepths(List<Instruction> code) {
+    static Map<Integer, Integer> calleeStackDepths(List<Instruction> code) {
         Map<String, Integer> labels = new HashMap<>();
         for (int i = 0; i < code.size(); i++) if (code.get(i).op().endsWith(":"))
             if (labels.put(code.get(i).op().replaceFirst(":$", ""), i) != null) return null;
@@ -9163,7 +9304,7 @@ final class AsmPatterns {
             if (n.op().equals("push") || n.op().equals("pop")) {
                 int w = registerBytes(n.left()).size();
                 if (w == 0) return null;
-                depth += n.op().equals("push") ? w : -w;
+                depth += n.op().equals("push") ? Math.max(w, 2) : -Math.max(w, 2);
             } else if (n.op().equals("pushw")) depth += 2;
             else if (n.left().equals("xsp") || n.right().equals("xsp")) {
                 int adj = saveStackAdjustment(n);

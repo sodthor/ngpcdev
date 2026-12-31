@@ -106,7 +106,10 @@ final class AsmOptimizerCc900 {
         "foldImmediateMemoryStores[final]",
         "removeDeadRegisterWrites",
         "narrowZeroLowImmediates",
-        "hoistLoopTableAddresses"));
+        "hoistLoopTableAddresses",
+        // Static functions only; runs in the final stage, which sees every translatable caller.
+        "passRegisterParameters",
+        "inlineSmallFunctions[cc900]"));
 
     /** Passes whose analyses are conservative over unmodelled ops (ldirw/set/res/neg/...) and Q-lane
      *  registers (including QIXH..QIZL). They may run on every translatable cc900 function. */
@@ -210,10 +213,15 @@ final class AsmOptimizerCc900 {
         for (String p : passes)
             if (REJECTED_PASSES.contains(p))
                 throw new IllegalArgumentException("pass not supported for cc900 input: " + p);
+        // Converted functions take arguments in registers that legacy passes do not model.
+        if (asm.stream().anyMatch(l -> l.startsWith(AsmOptimizerRegisterParameters.REGISTER_ARGS)))
+            return new Result(new ArrayList<>(asm), 0, Map.of(), 0);
         if (passes.isEmpty()) return transformOnce(asm, passes, false, verbose);
         if (FOREIGN_SAFE_PASSES.containsAll(passes)) return transformOnce(asm, passes, true, verbose);
         Set<String> firstPasses = new LinkedHashSet<>(passes);
         firstPasses.remove("promoteCc900StackSlots");
+        firstPasses.remove("passRegisterParameters");
+        firstPasses.remove("inlineSmallFunctions[cc900]");
         Result first = transformOnce(asm, firstPasses, false, verbose);
         Set<String> foreign = new LinkedHashSet<>(passes);
         foreign.retainAll(FOREIGN_SAFE_PASSES);
@@ -259,7 +267,12 @@ final class AsmOptimizerCc900 {
             marked.add(AsmPatterns.PARTIAL_MODULE_MARKER);
             marked.addAll(optimizerInput);
             AsmPatterns.EXTERNAL_SYMBOLS.set(null);
-            optimized = AsmOptimizer.runPasses(marked, verbose, passes);
+            AsmOptimizerRegisterParameters.CC900_EXPORTED.set(exportedAliases(blocks, names));
+            try {
+                optimized = AsmOptimizer.runPasses(marked, verbose, passes);
+            } finally {
+                AsmOptimizerRegisterParameters.CC900_EXPORTED.remove();
+            }
             optimized.remove(AsmPatterns.BANK_ZERO_ABI);
             optimized.remove(AsmPatterns.PARTIAL_MODULE_MARKER);
         }
@@ -269,6 +282,8 @@ final class AsmOptimizerCc900 {
         for (String line : optimized) {
             if (line.startsWith(BLOCK_MARK)) {
                 out.addAll(blocks.get(Integer.parseInt(line.substring(BLOCK_MARK.length()).trim())));
+            } else if (line.startsWith(AsmOptimizerRegisterParameters.REGISTER_ARGS)) {
+                out.add(line);
             } else if (!line.isBlank()) {
                 String text = denormalize(line, names);
                 if (text != null) out.add(text);
@@ -282,6 +297,20 @@ final class AsmOptimizerCc900 {
         blocks.add(new ArrayList<>(pending));
         pending.clear();
         return BLOCK_MARK + (blocks.size() - 1);
+    }
+
+    /** Aliases of translated symbols that verbatim text mentions: public declarations,
+     *  untranslated functions and data tables. Such symbols may have unseen references. */
+    private static Set<String> exportedAliases(List<List<String>> blocks, Names names) {
+        Set<String> exported = new HashSet<>();
+        for (List<String> block : blocks) for (String raw : block) {
+            Matcher t = TOKEN.matcher(raw);
+            while (t.find()) {
+                String alias = names.toAlias.get(t.group());
+                if (alias != null) exported.add(alias.toLowerCase(Locale.ROOT));
+            }
+        }
+        return exported;
     }
 
     private static List<Line> classify(List<String> asm) {

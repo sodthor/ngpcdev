@@ -273,7 +273,13 @@ final class AsmOptimizerCalleeSummaries {
             return clobberPatterns(code.get(0).left());
         }
         int last = code.size() - 1;
-        if (!code.get(last).equals(new AsmPatterns.Instruction("ret", "", ""))) return null;
+        String tailTarget = null;
+        var lastInsn = code.get(last);
+        if (lastInsn.op().equals("jp") && lastInsn.right().isEmpty() && AsmPatterns.isGlobalName(lastInsn.left())) {
+            tailTarget = lastInsn.left();
+        } else if (!lastInsn.equals(RET)) {
+            return null;
+        }
         // Early plain RETs are exact exits only when nothing is restored on the
         // way out; every PUSH/POP then counts as a touch, as does every other write.
         boolean earlyReturn = false;
@@ -338,6 +344,10 @@ final class AsmOptimizerCalleeSummaries {
                 continue;
             }
             if (JUMP_OPS.matcher(op).matches()) {
+                if (op.equals("jp") && n.right().isEmpty() && n.left().equals("0ffffh")) {
+                    // Non-returning LLVM unreachable trap cannot clobber caller-live lanes on return.
+                    continue;
+                }
                 if (!f.labels.contains(n.right().isEmpty() ? n.left() : n.right())) return finish(acc, ALL, savedLanes);
                 continue;
             }
@@ -353,7 +363,12 @@ final class AsmOptimizerCalleeSummaries {
                     && !AsmOptimizerQAllocation.isExtraSafeDataflow(n, core)) return finish(acc, ALL, savedLanes);
             touchedAll.addAll(AsmPatterns.operandBytes(core));
         }
-        return finish(acc, new Summary(touchedAll, false), savedLanes);
+        Summary res = finish(acc, new Summary(touchedAll, false), savedLanes);
+        if (tailTarget != null) {
+            Summary tail = clobberPatterns(tailTarget);
+            return tail == null ? null : res.union(tail);
+        }
+        return res;
     }
 
     private static Summary finish(Summary acc, Summary extra, Set<String> saved) {

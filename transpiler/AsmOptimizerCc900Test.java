@@ -302,6 +302,73 @@ public final class AsmOptimizerCc900Test {
         String ifOut = join(run(asm(incwFlags), Set.of("promoteCc900StackSlots")));
         check(ifOut.contains("\tincw\t1,(XSP+0)") || ifOut.contains("\tincw\t1,(XSP)"), "live-flag incw not promoted: " + ifOut);
 
+        // Register parameters: a static callee seen only through direct calls takes its byte argument in a lane.
+        String regCaller =
+            "_f:\n" +
+            "\tld\tA,0x5\n" +
+            "\textz\tWA\n" +
+            "\tpush\tWA\n" +
+            "\tcal\t_g\n" +
+            "\tinc\t0x2,XSP\n" +
+            "\tld\tA,0x7\n" +
+            "\textz\tWA\n" +
+            "\tpush\tWA\n" +
+            "\tcal\t_g\n" +
+            "\tinc\t0x2,XSP\n" +
+            "\tret\n";
+        String regCallee =
+            "_g:\n" +
+            "\tld\tA,(XSP+0x4)\n" +
+            "\tld\t(_v),A\n" +
+            "\tret\n";
+        Set<String> regPass = Set.of("passRegisterParameters");
+        String rpOut = join(run(asm(regCaller + regCallee), regPass));
+        check(rpOut.contains(AsmOptimizerRegisterParameters.REGISTER_ARGS), "static callee converted: " + rpOut);
+        check(!rpOut.contains("XSP+") && !rpOut.contains("push"), "stack argument traffic removed: " + rpOut);
+        check(rpOut.equals(join(run(Arrays.asList(rpOut.split("\n")), regPass))), "register parameters idempotent");
+        String exported = join(run(asm(regCaller + "\tpublic _g\n" + regCallee), regPass));
+        check(!exported.contains(AsmOptimizerRegisterParameters.REGISTER_ARGS) && exported.contains("(XSP+4)"),
+            "public callee keeps the stack ABI: " + exported);
+        String nested = join(run(asm(regCaller + regCallee.replace("\tld\tA,(XSP+0x4)\n", "\tcal\t_h\n\tld\tA,(XSP+0x4)\n")), regPass));
+        check(!nested.contains(AsmOptimizerRegisterParameters.REGISTER_ARGS), "argument read after a call stays on the stack: " + nested);
+        String referenced = join(run(asm(regCaller + regCallee + "f_data section data large align=1,1\n\tdl\t_g\n"), regPass));
+        check(!referenced.contains(AsmOptimizerRegisterParameters.REGISTER_ARGS), "address-taken callee keeps the stack ABI: " + referenced);
+        String live = join(run(asm(regCaller.replace("\tinc\t0x2,XSP\n\tret\n", "\tinc\t0x2,XSP\n\tld\t(_w),XWA\n\tld\t(_x),XBC\n"
+            + "\tld\t(_y),XDE\n\tld\t(_z),XHL\n\tret\n") + regCallee), regPass));
+        check(!live.contains(AsmOptimizerRegisterParameters.REGISTER_ARGS), "no lane is dead after the last call: " + live);
+
+        // Small static functions: a branching single-site callee is copied in place, its stack
+        // argument read below the vanished return address and every ret routed to one exit label.
+        String inlCaller =
+            "_f:\n" +
+            "\tld\tWA,(_a)\n" +
+            "\tpush\tWA\n" +
+            "\tcal\t_k\n" +
+            "\tinc\t0x2,XSP\n" +
+            "\tld\t(_r),L\n" +
+            "\tret\n";
+        String inlCallee =
+            "_k:\n" +
+            "\tld\tL,0x0\n" +
+            "\tld\tWA,(XSP+0x4)\n" +
+            "\tcp\tWA,0x3\n" +
+            "\tret\tz\n" +
+            "\tj\tult,L1\n" +
+            "\tld\tL,0x2\n" +
+            "\tret\n" +
+            "L1:\n" +
+            "\tld\tL,0x1\n" +
+            "\tret\n";
+        Set<String> inlPass = Set.of("inlineSmallFunctions[cc900]");
+        String inlOut = join(run(asm(inlCaller + inlCallee), inlPass));
+        check(!inlOut.contains("_k:") && !inlOut.contains("cal") && inlOut.contains("\tld\tWA,(XSP"), "static callee inlined: " + inlOut);
+        check(inlOut.matches("(?s).*\tj\tz,(LB_\\w+)\n.*\n\\1:\n\tinc\t2,XSP\n.*"), "ret z jumps to the copy's exit: " + inlOut);
+        check(!inlOut.contains("\tret\n\tinc") && inlOut.indexOf("\tret") == inlOut.lastIndexOf("\tret"), "only the caller returns: " + inlOut);
+        String inlPublic = join(run(asm(inlCaller + "\tpublic _k\n" + inlCallee), inlPass));
+        check(inlPublic.contains("_k:") && inlPublic.contains("cal"), "public callee not inlined: " + inlPublic);
+        String inlRet = join(run(asm(inlCaller + inlCallee.replace("(XSP+0x4)", "(XSP+0x2)")), inlPass));
+        check(inlRet.contains("_k:"), "callee reading its return address not inlined: " + inlRet);
+
         System.out.println("AsmOptimizerCc900Test: PASS");
     }
 

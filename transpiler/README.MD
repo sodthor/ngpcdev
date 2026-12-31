@@ -168,7 +168,7 @@ The default is **O3 with `SET_SPRITE_INLINE` and ordinary Clang inlining**.
 The measured generic winners are the defaults of the Java backend, so the
 makefiles pass nothing to the Java stages.
 
-All 25 backend switches are Java system properties with the defaults below,
+Backend switches are Java system properties with the defaults below,
 shared by every project and by direct `Ir2Tlcs900` / `AsmOptimizer` runs. To
 deviate, pass `-Dngpc.<name>=<value>` through `BACKEND_JAVA_FLAGS`; Make forwards
 it to both stages and records it in `.llvm-flags`. (Properties go before the
@@ -177,6 +177,8 @@ Java main class when invoking Java directly.)
 | Java property (`-D`) | Default | Purpose |
 | --- | --- | --- |
 | `ngpc.useBank3` | `false` | Optional bank-3 allocation; preservation checks apply. |
+| `ngpc.registerParameters` | `true` | Destination-guided parameter layouts in XWA/XHL and proven dead-at-call BC/DE lanes, with verified local branches and optional preserved argument homes; opt out with `-Dngpc.registerParameters=false`; see [BACKEND_OPTIONS.md](docs/BACKEND_OPTIONS.md#experimental-register-parameters). |
+| `ngpc.inlineSmallFunctions` | `true` | Late size-bounded inlining of straight-line functions with up to three direct call sites, balanced stacks and verified stack rebasing; see [BACKEND_OPTIONS.md](docs/BACKEND_OPTIONS.md#small-function-inlining). |
 | `ngpc.trustBiosWrappers` | `true` | Trusted project BIOS-wrapper contracts. |
 | `ngpc.comparisonConjunctions` | `true` | Supported single-use comparison conjunction lowering. |
 | `ngpc.narrowIntegerExpressions` | `true` | Interval-proven closed integer-expression narrowing. |
