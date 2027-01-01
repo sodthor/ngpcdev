@@ -341,7 +341,9 @@ public class AsmOptimizer {
             new Pass("coalesceCopiesWithReachingLoads", AsmPatterns::coalesceCopiesWithReachingLoads, true),
             new Pass("promoteFrameSlotsToSavedRegisters", AsmPatterns::promoteFrameSlotsToSavedRegisters, true),
             new Pass("removeUnusedRegisterSaves[late]", AsmPatterns::removeUnusedRegisterSaves, true),
+            new Pass("colorPrivateFrameSlots", AsmPatterns::colorPrivateFrameSlots, true),
             new Pass("compactPrivateLeafFrames[final]", AsmPatterns::compactPrivateLeafFrames, true),
+            new Pass("removeCallerDeadRegisterSaves[pre-sw]", AsmPatterns::removeCallerDeadRegisterSaves, true),
             new Pass("shrinkWrapEarlyExits", AsmOptimizer::shrinkWrapEarlyExits, true),
             new Pass("shrinkWrapDisjointPaths", AsmOptimizer::shrinkWrapDisjointPaths, true),
             new Pass("foldJumpToBareRet", AsmPatterns::foldJumpToBareRet, true, true),
@@ -376,6 +378,8 @@ public class AsmOptimizer {
             // Final encoding selection: do not hide canonical ADD frame adjustments
             // from earlier frame, allocation and save-removal analyses.
             new Pass("selectCompactStackAdjustments", AsmPatterns::selectCompactStackAdjustments, true),
+            new Pass("colorPrivateFrameSlots[post-adj]", AsmPatterns::colorPrivateFrameSlots, true),
+            new Pass("compactPrivateLeafFrames[post-adj]", AsmPatterns::compactPrivateLeafFrames, true),
             // Last: implicit pointer writes remain barriers to legacy passes.
             new Pass("foldRangeProvenRamMasks", AsmOptimizerUpperWord::foldRangeMasks, true, true),
             // Encoding-only narrowing must not hide word masks from EXTZ,
@@ -387,6 +391,7 @@ public class AsmOptimizer {
             new Pass("foldAdjustedWordPush", AsmOptimizer::foldAdjustedWordPush, true, true),
             new Pass("foldBlockCopySetup", AsmOptimizerBlockCopy::fold, true),
             new Pass("narrowLocalRegisterSaves[final]", AsmPatterns::narrowLocalRegisterSaves, true, true),
+            new Pass("narrowShrinkWrappedSaves", AsmPatterns::narrowShrinkWrappedSaves, true),
             new Pass("optimizeRegisterSaves", AsmOptimizerRegisterSaves::foldBankZero, false),
             new Pass("foldPeepholes", linesForPass -> AsmOptimizerPeepholes.fold(linesForPass, Map.of(), false), false),
             new Pass("removeDeadCarryOps", linesForPass -> AsmOptimizerPeepholes.removeDeadCarryOps(linesForPass, Map.of()), true),
@@ -411,6 +416,7 @@ public class AsmOptimizer {
             new Pass("splitCompactLoad32", AsmOptimizerPeepholes::splitCompactLoad32, true),
             new Pass("inlineSmallFunctions", AsmOptimizerSmallFunctions::run, true),
             new Pass("passRegisterParameters", AsmOptimizerRegisterParameters::run, true),
+            new Pass("foldEpilogueTailCalls", AsmOptimizerControlFlow::foldEpilogueTailCalls, true),
             new Pass("inlineSmallFunctions[cc900]", AsmOptimizerSmallFunctions::runCc900, true),
             new Pass("shortenLocalCalls", AsmOptimizer::shortenLocalCalls, true),
             new Pass("relaxLocalTransfers", AsmOptimizerRelativeTransfers::fold, true)

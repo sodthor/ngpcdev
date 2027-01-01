@@ -295,6 +295,129 @@ public final class AsmOptimizerBankStackAllocTest {
         verifyAssembled(dir, "partial_esc", f3, o3, false);
         verifyAssembled(dir, "tail_trap", f4, o4, false);
 
-        System.out.println("AsmOptimizerBankStackAllocTest: PASS (" + checks + " checks, 512 assembled executions)");
+        // 7. Stack-depth passes: colorPrivateFrameSlots, narrowShrinkWrappedSaves,
+        //    foldEpilogueTailCalls, ISR reti liveness, hoistLoopTableAddresses clobber guard.
+        testStackDepthPasses(dir);
+
+        System.out.println("AsmOptimizerBankStackAllocTest: PASS (" + checks + " checks, assembled executions verified)");
+    }
+
+    private static void testStackDepthPasses(Path dir) throws Exception {
+        // 7a. colorPrivateFrameSlots merges non-overlapping sequential slots and preserves interfering ones.
+        var colorDisjoint = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_probe:", "\tcall _work", "\tcp wa, 0", "\tret",
+            "_work:",
+            "\tlda xsp, xsp-8\t; frame: 8 bytes",
+            "\tld (xsp+0), xwa", "\tld xhl, (xsp+0)", "\tadd xhl, 1",
+            "\tld (xsp+4), xhl", "\tld xwa, (xsp+4)",
+            "\tlda xsp, xsp+8", "\tret"
+        );
+        var colorOut = AsmPatterns.colorPrivateFrameSlots(colorDisjoint);
+        require(colorOut.stream().anyMatch(l -> l.contains("lda xsp, xsp-4")),
+            "colorPrivateFrameSlots merges disjoint 4B slots 8 -> 4:\n" + String.join("\n", colorOut));
+        verifyAssembled(dir, "color_disjoint", colorDisjoint, colorOut, false);
+
+        var colorInterf = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_probe:", "\tcall _work", "\tcp wa, 0", "\tret",
+            "_work:",
+            "\tlda xsp, xsp-8\t; frame: 8 bytes",
+            "\tld (xsp+0), xwa", "\tld (xsp+4), xhl",
+            "\tld xwa, (xsp+0)", "\tadd xwa, (xsp+4)",
+            "\tlda xsp, xsp+8", "\tret"
+        );
+        require(AsmPatterns.colorPrivateFrameSlots(colorInterf).equals(colorInterf),
+            "colorPrivateFrameSlots keeps interfering 4B slots distinct");
+
+        // 7b. narrowShrinkWrappedSaves narrows unused upper 16 bits and rebases (xsp+N) above the save.
+        var swIn = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_probe:", "\tpushw 01234h", "\tcall _sw", "\tinc 2, xsp", "\tret",
+            "_sw:",
+            "\tcp wa, 0", "\tjr Z, .Lexit",
+            "\tpush xbc2",
+            "\tld hl, (xsp+8)", "\tld rbc2, hl", "\tadd wa, rbc2",
+            "\tpop xbc2",
+            ".Lexit:", "\tret"
+        );
+        var swOut = AsmPatterns.narrowShrinkWrappedSaves(swIn);
+        require(swOut.contains("\tpush rbc2") && swOut.contains("\tpop rbc2") && swOut.contains("\tld hl, (xsp+6)"),
+            "narrowShrinkWrappedSaves narrows xbc2 -> rbc2 and rebases arg:\n" + String.join("\n", swOut));
+        verifyAssembled(dir, "narrow_sw", swIn, swOut, false);
+
+        // 7c. foldEpilogueTailCalls: 0-arg epilogue tail call + 1-byte forwarding wrapper.
+        var tcIn = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_probe:", "\tcall _wrap", "\tret",
+            "_wrap:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush xbc", "\tlda xsp, xsp-4\t; frame: 4 bytes",
+            "\tld bc, wa", "\tld (xsp+0), bc", "\tld wa, (xsp+0)",
+            "\tcall _leaf",
+            "\tlda xsp, xsp+4", "\tpop xbc", "\tret",
+            "_leaf:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tadd wa, 7", "\tret"
+        );
+        var tcOut = AsmOptimizerControlFlow.foldEpilogueTailCalls(tcIn);
+        require(tcOut.contains("\tjp _leaf") && !tcOut.contains("\tcall _leaf"),
+            "foldEpilogueTailCalls folds 0-arg epilogue call:\n" + String.join("\n", tcOut));
+        verifyAssembled(dir, "epilogue_tc", tcIn, tcOut, false);
+
+        var fwdIn = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_probe:", "\tpushw 5", "\tcall _fwd", "\tinc 2, xsp", "\tld (04000h), a", "\tld xwa, 0", "\tret",
+            "_fwd:", AsmPatterns.VOID_SCRATCH_ABI, "; parameter-stack-abi: sizes=1",
+            "\tld wa, 0", "\tld a, (xsp+4)", "\tpush wa", "\tcall _tgt", "\tinc 2, xsp", "\tret",
+            "_tgt:", AsmPatterns.VOID_SCRATCH_ABI, "; parameter-stack-abi: sizes=1",
+            "\tld a, (xsp+4)", "\tadd a, 3", "\tret"
+        );
+        var fwdOut = AsmOptimizerControlFlow.foldEpilogueTailCalls(fwdIn);
+        require(fwdOut.contains("\tjp _tgt") && !fwdOut.contains("\tcall _tgt"),
+            "foldEpilogueTailCalls collapses 1-byte forwarding wrapper:\n" + String.join("\n", fwdOut));
+        verifyAssembled(dir, "fwd_tc", fwdIn, fwdOut, false);
+
+        // 7d. ISR reti liveness guard: caller-dead save removal MUST NOT drop saves
+        //     from an ISR callee for registers the ISR itself does not save/restore.
+        var prevExt = AsmPatterns.EXTERNAL_SYMBOLS.get();
+        try {
+            AsmPatterns.EXTERNAL_SYMBOLS.set(new HashSet<>());
+            var isrIn = List.of(
+                AsmPatterns.BANK_ZERO_ABI,
+                "_isr:",
+                "\tpush xwa", "\tpush xbc",
+                "\tcall _isr_helper",
+                "\tpop xbc", "\tpop xwa", "\treti",
+                "_isr_helper:", AsmPatterns.VOID_SCRATCH_ABI,
+                "\tpush xbc", "\tpush xiz",
+                "\tld xbc, 1", "\tld xiz, 2",
+                "\tpop xiz", "\tpop xbc", "\tret"
+            );
+            var isrOut = AsmPatterns.removeCallerDeadRegisterSaves(isrIn);
+            require(!isrOut.contains("\tpush xbc\n\tpush xiz") && isrOut.stream().filter(l -> l.equals("\tpush xbc")).count() == 1,
+                "ISR callee drops duplicate xbc save already saved by ISR");
+            require(isrOut.contains("\tpush xiz") && isrOut.contains("\tpop xiz"),
+                "ISR callee MUST preserve xiz (live-out at reti!):\n" + String.join("\n", isrOut));
+        } finally {
+            AsmPatterns.EXTERNAL_SYMBOLS.set(prevExt);
+        }
+
+        // 7e. hoistLoopTableAddresses MUST NOT hoist into a bank reg clobbered by a callee.
+        var hoistIn = List.of(
+            AsmPatterns.BANK_ZERO_ABI,
+            "_clobber:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tld xhl1, 0", "\tret",
+            "_loopfn:", AsmPatterns.VOID_SCRATCH_ABI,
+            "\tpush xbc",
+            "\tld bc, 20",
+            ".Lloop:",
+            "\tlda xhl, _tbl",
+            "\tld a, (xhl+0)",
+            "\tcall _clobber",
+            "\tdjnz bc, .Lloop",
+            "\tpop xbc", "\tret"
+        );
+        var hoistOut = AsmOptimizerLoopInvariants.fold(hoistIn);
+        require(!hoistOut.contains("\tpush xhl1"),
+            "hoistLoopTableAddresses must skip xhl1 clobbered by _clobber:\n" + String.join("\n", hoistOut));
     }
 }

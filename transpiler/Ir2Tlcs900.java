@@ -1506,6 +1506,18 @@ public class Ir2Tlcs900 {
         final Map<String, Integer> addressAliasOffset = new LinkedHashMap<>();
         final Map<String, Integer> addressAliasCounts = new LinkedHashMap<>();
         final Map<String, String> activeAddressAliases = new LinkedHashMap<>(); // name -> "(xR+d)"
+        // Constant-offset GEPs derived from an escaping stack alloca: name -> (root alloca, byte offset).
+        // Rematerialized directly as `(xsp+off)` for load/store and `lda reg, xsp+off` for pointer values
+        // without allocating a 4-byte spill slot in the frame.
+        final Map<String, String> allocaConstGepBase = new LinkedHashMap<>();
+        final Map<String, Integer> allocaConstGepOffset = new LinkedHashMap<>();
+
+        int allocaConstGepStackOffset(String vname) {
+            String base = allocaConstGepBase.get(vname);
+            if (base == null) return -1;
+            int[] s = slots.get(base);
+            return s == null ? -1 : s[0] + allocaConstGepOffset.get(vname);
+        }
         Set<String> needsSpillSet          = new LinkedHashSet<>();
         Set<String> callArgValues          = new LinkedHashSet<>();
         Map<String, Integer> valueSizeBytes = new LinkedHashMap<>();
@@ -3395,6 +3407,7 @@ public class Ir2Tlcs900 {
                         }
                     }
                 }
+                detectAllocaConstGeps(bbs);
                 detectAddressAliases(bbs, loopBlockIndexes, loopDepth, phiUsed);
                 // A GEP pointer home costs a callee save/restore; keep the former
                 // stack treatment (and the late leaf-pointer passes) for cold pointers.
@@ -3548,7 +3561,8 @@ public class Ir2Tlcs900 {
                 for (String vn : e.getValue()) {
                     if (allPhis.contains(vn) || params.contains(vn) || !definedInFunc.contains(vn)) continue;
                     if (originalAllocaNames.contains(vn) || regOnly.contains(vn) || xhlOnly.contains(vn)
-                            || deferredExt.containsKey(vn) || addressAliasBase.containsKey(vn)) continue;
+                            || deferredExt.containsKey(vn) || addressAliasBase.containsKey(vn)
+                            || allocaConstGepBase.containsKey(vn)) continue;
                     tracked.add(vn);
                 }
             }
@@ -3675,7 +3689,8 @@ public class Ir2Tlcs900 {
                 int pBits = promotedBits(rPhi);
                 if (pBits != 8 && pBits != 16 && pBits != 32) continue;
                 if (originalAllocaNames.contains(rPhi) || regOnly.contains(rPhi) || xhlOnly.contains(rPhi)
-                        || deferredExt.containsKey(rPhi) || addressAliasBase.containsKey(rPhi)) continue;
+                        || deferredExt.containsKey(rPhi) || addressAliasBase.containsKey(rPhi)
+                        || allocaConstGepBase.containsKey(rPhi)) continue;
                 List<String> grpA = groups.get(rPhi);
                 if (grpA == null) continue;
                 for (String vn : e.getValue()) {
@@ -3683,7 +3698,8 @@ public class Ir2Tlcs900 {
                     String rVn = canonicalRegName(vn);
                     if (rVn.equals(rPhi) || promotedBits(rVn) != pBits) continue;
                     if (originalAllocaNames.contains(rVn) || regOnly.contains(rVn) || xhlOnly.contains(rVn)
-                            || deferredExt.containsKey(rVn) || addressAliasBase.containsKey(rVn)) continue;
+                            || deferredExt.containsKey(rVn) || addressAliasBase.containsKey(rVn)
+                            || allocaConstGepBase.containsKey(rVn)) continue;
                     List<String> grpB = groups.get(rVn);
                     if (grpB == null) continue;
                     boolean conflict = false;
@@ -3722,6 +3738,55 @@ public class Ir2Tlcs900 {
         static final int MIN_GEP_POINTER_PROMOTION_WEIGHT = 4;
         final Set<String> coldGepPointers = new HashSet<>();
 
+        /** Find `%p = getelementptr <scalar>, ptr %alloca, i32 C` (including chained
+         *  constant GEPs) whose base is an escaping stack alloca. Rematerializing them
+         *  directly as `(xsp+off)` / `lda reg, xsp+off` avoids 4-byte pointer spill slots
+         *  and indirect loads/stores through XHL. */
+        void detectAllocaConstGeps(List<BasicBlock> bbs) {
+            if (experimentalRegisterAllocation || isRawAsm || originalAllocaNames.isEmpty()) return;
+            Pattern gepScalar = Pattern.compile(
+                "^%([\\w.]+)\\s*=\\s*getelementptr\\s+(?:(?:inbounds|nuw|nusw)\\s+)*(i8|i16|i32),\\s*ptr\\s+%([\\w.]+),\\s*i(?:32|64)\\s+(-?\\d+)\\s*(?:,\\s*!.*)?$");
+            Pattern gepArr = Pattern.compile(
+                "^%([\\w.]+)\\s*=\\s*getelementptr\\s+(?:(?:inbounds|nuw|nusw)\\s+)*\\[\\d+\\s+x\\s+(i8|i16|i32)\\],\\s*ptr\\s+%([\\w.]+),\\s*i(?:32|64)\\s+0,\\s*i(?:32|64)\\s+(-?\\d+)\\s*(?:,\\s*!.*)?$");
+            boolean progress = true;
+            while (progress) {
+                progress = false;
+                for (BasicBlock bb : bbs) for (String raw : bb.instrs()) {
+                    String s = raw.strip();
+                    Matcher m = gepScalar.matcher(s);
+                    if (!m.matches()) m = gepArr.matcher(s);
+                    if (!m.matches()) continue;
+                    String dst = m.group(1);
+                    if (allocaConstGepBase.containsKey(dst)) continue;
+                    String ty = m.group(2);
+                    String base = m.group(3);
+                    long idx;
+                    try { idx = Long.parseLong(m.group(4)); } catch (NumberFormatException ex) { continue; }
+                    String root;
+                    long prevOff;
+                    if (originalAllocaNames.contains(base)) {
+                        root = base;
+                        prevOff = 0;
+                    } else if (allocaConstGepBase.containsKey(base)) {
+                        root = allocaConstGepBase.get(base);
+                        prevOff = allocaConstGepOffset.get(base);
+                    } else {
+                        continue;
+                    }
+                    int elemSize = ty.equals("i8") ? 1 : (ty.equals("i16") ? 2 : 4);
+                    long totalOff = prevOff + idx * elemSize;
+                    int allocSize = valueSizeBytes.getOrDefault(root, 0);
+                    if (totalOff < 0 || totalOff >= allocSize || totalOff > 32000) continue;
+                    allocaConstGepBase.put(dst, root);
+                    allocaConstGepOffset.put(dst, (int) totalOff);
+                    xhlOnly.remove(dst);
+                    regOnly.remove(dst);
+                    accessCounts.remove(dst);
+                    progress = true;
+                }
+            }
+        }
+
         /** Find `%p = getelementptr i8, ptr %base, i32 C` whose every use is the address
          * operand of a load/store. Their access weight is credited to the base, so a hot
          * struct pointer can win an exclusive register and fold the field offsets. */
@@ -3740,6 +3805,7 @@ public class Ir2Tlcs900 {
                 int c = Integer.parseInt(m.group(3));
                 String b = m.group(2);
                 if (c > 127 || phiUsed.contains(m.group(1)) || originalAllocaNames.contains(b)
+                        || allocaConstGepBase.containsKey(m.group(1)) || allocaConstGepBase.containsKey(b)
                         || params.contains(b) || regOnly.contains(b) || xhlOnly.contains(b)) continue;
                 base.put(m.group(1), b);
                 offset.put(m.group(1), c);
@@ -4692,6 +4758,7 @@ public class Ir2Tlcs900 {
                         if (regOnly.contains(n) || xhlOnly.contains(n) || deferredExt.containsKey(n)
                                 || deferredCallLoads.containsKey(n)) continue;
                         if (activeAddressAliases.containsKey(n)) continue;
+                        if (allocaConstGepBase.containsKey(n)) continue;
                         if (allocaSlots.contains(n)) continue; // already handled
                         String cn = canonicalRegName(n);
                         boolean promoted = cn.equals(bcSlotName) || cn.equals(deSlotName)
@@ -5507,6 +5574,11 @@ public class Ir2Tlcs900 {
                     emitDirectDeferredLoad("(xsp+" + (slots.get(p)[0] + stackAdj) + ")", bits);
                     return;
                 }
+                int allocaGepOff = allocaConstGepStackOffset(p);
+                if (allocaGepOff >= 0) {
+                    emitDirectDeferredLoad("(xsp+" + (allocaGepOff + stackAdj) + ")", bits);
+                    return;
+                }
                 loadToWA(src, "ptr", argOffsets, stackAdj);
                 emit("ld xhl, xwa");
                 xhlSlotName = null;
@@ -5576,6 +5648,12 @@ public class Ir2Tlcs900 {
                 }
                 if (irType.equals("ptr") && allocaSlots.contains(vname) && slots.containsKey(vname)) {
                     emit("lda xwa, xsp+" + (slots.get(vname)[0] + stackAdj));
+                    waSlotName = null;
+                    return;
+                }
+                int allocaGepOff = allocaConstGepStackOffset(vname);
+                if (allocaGepOff >= 0) {
+                    emit("lda xwa, xsp+" + (allocaGepOff + stackAdj));
                     waSlotName = null;
                     return;
                 }
@@ -5875,6 +5953,13 @@ public class Ir2Tlcs900 {
                     }
                 }
 
+                int allocaGepOff = allocaConstGepStackOffset(vname);
+                if (allocaGepOff >= 0) {
+                    emit("lda xhl, xsp+" + allocaGepOff);
+                    xhlSlotName = vname;
+                    return;
+                }
+
                 if (slots.containsKey(vname)) {
                     int off = slots.get(vname)[0];
                     int sz  = slots.get(vname)[1];
@@ -6100,7 +6185,7 @@ public class Ir2Tlcs900 {
                 .matcher(s);
             if (mGep.matches()) {
                 String gepDst = mGep.group(1).replaceAll(",$", "");
-                if (activeAddressAliases.containsKey(gepDst)) return;
+                if (activeAddressAliases.containsKey(gepDst) || allocaConstGepBase.containsKey(gepDst)) return;
                 emitGEP(gepDst, mGep.group(2), argOffsets);
                 return;
             }
@@ -6646,6 +6731,14 @@ public class Ir2Tlcs900 {
                     else                 emit("ld " + aliasMem + ", xwa");
                     return;
                 }
+                int allocaGepOff = allocaConstGepStackOffset(vname);
+                if (allocaGepOff >= 0) {
+                    loadToWA(valStr, irType, argOffsets);
+                    if (bits <= 8)       emit("ld (xsp+" + allocaGepOff + "), a");
+                    else if (bits <= 16) emit("ld (xsp+" + allocaGepOff + "), wa");
+                    else                 emit("ld (xsp+" + allocaGepOff + "), xwa");
+                    return;
+                }
                 // GEP result left in XHL without a stack spill — store through it directly.
                 if (xhlOnly.contains(vname)) {
                     if (vname.equals(xhlIndexPending)) {
@@ -6898,6 +6991,10 @@ public class Ir2Tlcs900 {
             boolean normalizeByte = bits != 8 || !(isBranchOnlyByteValue(dst) || isByteOnlyStoreValue(dst));
             String aliasMem = srcStr.startsWith("%")
                 ? activeAddressAliases.get(srcStr.substring(1).replaceAll(",$", "")) : null;
+            if (aliasMem == null && srcStr.startsWith("%")) {
+                int allocaGepOff = allocaConstGepStackOffset(srcStr.substring(1).replaceAll(",$", ""));
+                if (allocaGepOff >= 0) aliasMem = "(xsp+" + allocaGepOff + ")";
+            }
             if (aliasMem != null) {
                 if (xhlOnly.contains(dst) && irType.equals("ptr")) {
                     emit("ld xhl, " + aliasMem);
@@ -8261,7 +8358,8 @@ public class Ir2Tlcs900 {
         String directStackOperand(String val, int bits, Map<String, int[]> argOffsets) {
             if (val == null || !val.startsWith("%")) return null;
             String n = val.substring(1).replaceAll(",$", "");
-            if (regOnly.contains(n) || xhlOnly.contains(n) || deferredExt.containsKey(n) || allocaSlots.contains(n)) return null;
+            if (regOnly.contains(n) || xhlOnly.contains(n) || deferredExt.containsKey(n) || allocaSlots.contains(n)
+                    || allocaConstGepBase.containsKey(n)) return null;
             String cn = canonicalRegName(n);
             if (cn.equals(bcSlotName) || cn.equals(deSlotName) || cn.equals(ixSlotName)
                     || cn.equals(iySlotName) || cn.equals(izSlotName) || bankIndexOf(cn) >= 0) return null;
@@ -8277,7 +8375,7 @@ public class Ir2Tlcs900 {
             String n = val.substring(1).replaceAll(",$", "");
             if (n.equals(waSlotName) || regOnly.contains(n) || xhlOnly.contains(n)
                     || deferredExt.containsKey(n) || allocaSlots.contains(n)
-                    || activeAddressAliases.containsKey(n)) return null;
+                    || activeAddressAliases.containsKey(n) || allocaConstGepBase.containsKey(n)) return null;
             String cn = canonicalRegName(n);
             int bi = bankIndexOf(cn);
             if (bi >= 0) return BANK_REG_B[bi];

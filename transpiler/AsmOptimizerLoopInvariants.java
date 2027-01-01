@@ -228,12 +228,31 @@ final class AsmOptimizerLoopInvariants {
         // about 5 cycles per executed use.
         final double MIN_WEIGHT = 12.0;
         if (weight.isEmpty()) return bail("no counted loop use");
+        Set<String> callees = new LinkedHashSet<>();
+        boolean unknownCall = false;
+        for (int k = bodyStart; k < end; k++) {
+            var inst = AsmPatterns.parsedAt(out, k);
+            if (inst.op().equals("call") || inst.op().equals("calr")) {
+                if (inst.right().isEmpty() && AsmPatterns.isGlobalName(inst.left())) callees.add(inst.left());
+                else unknownCall = true;
+            }
+        }
+        if (unknownCall) return bail("non-direct call");
         List<String> free = new ArrayList<>();
         for (String reg : BANK) {
             Pattern p = mentions(reg);
             boolean used = false;
             for (int k = start + 1; k < end && !used; k++) used = p.matcher(out.get(k).split(";", 2)[0]).find();
-            if (!used) free.add(reg);
+            if (used) continue;
+            if (!callees.isEmpty()) {
+                Set<String> lanes = AsmPatterns.registerBytes(reg);
+                boolean preserved = true;
+                for (String callee : callees) {
+                    if (!AsmPatterns.calleePreservesBytes(out, callee, lanes, new HashSet<>())) { preserved = false; break; }
+                }
+                if (!preserved) continue;
+            }
+            free.add(reg);
         }
         if (free.isEmpty()) return bail("no free bank reg");
         List<String> syms = new ArrayList<>();

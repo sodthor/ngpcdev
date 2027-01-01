@@ -167,6 +167,190 @@ final class AsmOptimizerControlFlow {
         return out;
     }
 
+    /** Fold 0-stack-arg tail calls immediately preceding a flag-free mirrored epilogue
+     *  (`[frame release]; pop r1..rK; ret` -> `[frame release]; pop r1..rK; jp _callee`),
+     *  plus 1-byte forwarding tail-call wrappers (`_w -> jp _target`). Reduces peak stack
+     *  depth by freeing the caller's frame and saves before entering the callee. */
+    static List<String> foldEpilogueTailCalls(List<String> lines) {
+        List<String> out = new ArrayList<>(lines);
+        if (Boolean.getBoolean("ngpc.strictTailCalls")
+                || !lines.contains(AsmPatterns.BANK_ZERO_ABI)
+                || lines.contains(AsmPatterns.PARTIAL_MODULE_MARKER)) return out;
+        Map<String, Integer> globalStarts = null;
+        Set<String> duplicates = null;
+        Map<String, Boolean> consumesRetCache = new HashMap<>();
+        Set<String> scratchBytes = AsmPatterns.operandBytes("xwa xhl");
+        for (int end = out.size(), start = end - 1; start >= 0; start--) {
+            if (!AsmPatterns.isGlobalLabelRaw(out.get(start))) continue;
+            if (globalStarts == null) {
+                globalStarts = new HashMap<>();
+                duplicates = new HashSet<>();
+                for (int k = 0; k < out.size(); k++) {
+                    String ck = code(out.get(k));
+                    if (LABEL.matcher(ck).matches()) {
+                        String nm = ck.substring(0, ck.length() - 1);
+                        if (globalStarts.put(nm, k) != null) duplicates.add(nm);
+                    }
+                }
+            }
+            String fnName = AsmPatterns.coreLower(out.get(start));
+            fnName = fnName.substring(0, fnName.length() - 1);
+            boolean fenced = false;
+            for (int j = Math.max(0, start - 3); j < end && !fenced; j++)
+                fenced = out.get(j).startsWith(AsmOptimizer.PROTECTED_BEGIN)
+                    || (j > start && out.get(j).startsWith(AsmOptimizer.PROTECTED_END));
+            if (fenced) { end = start; continue; }
+            List<Integer> positions = new ArrayList<>();
+            List<AsmPatterns.Instruction> codeList = new ArrayList<>();
+            String stackAbi = null;
+            for (int j = start + 1; j < end; j++) {
+                String raw = out.get(j);
+                if (raw.startsWith(AsmOptimizerRegisterParameters.STACK_ARGS)) stackAbi = raw.strip();
+                if (AsmPatterns.coreLower(raw).equals("end")) break;
+                AsmPatterns.Instruction inst = AsmPatterns.parsedAt(out, j);
+                if (!inst.op().isEmpty()) { positions.add(j); codeList.add(inst); }
+            }
+            if (codeList.isEmpty()) { end = start; continue; }
+
+            // Case B: 1-byte forwarding wrapper:
+            //   ld wa, 0 (or xor w, w); ld a, (xsp+4); push wa; call _target; inc 2, xsp (or add xsp, 2); ret
+            if (stackAbi != null && stackAbi.equals(AsmOptimizerRegisterParameters.STACK_ARGS + "1")
+                    && codeList.size() == 6
+                    && ((codeList.get(0).op().equals("ld") && codeList.get(0).left().equals("wa") && codeList.get(0).right().equals("0"))
+                        || (codeList.get(0).op().equals("xor") && codeList.get(0).left().equals("w") && codeList.get(0).right().equals("w")))
+                    && codeList.get(1).equals(new AsmPatterns.Instruction("ld", "a", "(xsp+4)"))
+                    && codeList.get(2).equals(new AsmPatterns.Instruction("push", "wa", ""))
+                    && (codeList.get(3).op().equals("call") || codeList.get(3).op().equals("calr"))
+                    && codeList.get(3).right().isEmpty()
+                    && AsmPatterns.saveStackAdjustment(codeList.get(4)) == 2
+                    && codeList.get(5).equals(new AsmPatterns.Instruction("ret", "", ""))) {
+                String tgtLower = codeList.get(3).left();
+                String tgtOrig = out.get(positions.get(3)).split(";", 2)[0].strip().split("\\s+")[1];
+                Integer tStart = globalStarts.get(tgtOrig);
+                final Map<String, Integer> gs = globalStarts;
+                final Set<String> dups = duplicates;
+                final List<String> curOut = out;
+                if (tStart != null && !dups.contains(tgtOrig) && !tgtLower.equals(fnName)
+                        && (!consumesRetCache.computeIfAbsent(tgtOrig, t -> calleeConsumesReturnAddress(curOut, gs, dups, t))
+                            || AsmPatterns.callsUseOnlyStackArguments(curOut, tgtLower, 2, new HashSet<>()))) {
+                    boolean tgtSizes1 = false;
+                    for (int t = tStart + 1; t < Math.min(out.size(), tStart + 5); t++) {
+                        String tl = out.get(t).strip();
+                        if (tl.equals(AsmOptimizerRegisterParameters.STACK_ARGS + "1")) { tgtSizes1 = true; break; }
+                        if (!tl.isEmpty() && !tl.startsWith(";")) break;
+                    }
+                    if (tgtSizes1) {
+                        out.set(positions.get(0), "\tjp " + tgtOrig);
+                        for (int r = 5; r >= 1; r--) out.remove((int) positions.get(r));
+                        globalStarts = null;
+                        end = start;
+                        continue;
+                    }
+                }
+            }
+
+            // Case A: 0-stack-arg call directly before a flag-free mirrored epilogue.
+            int count = 0;
+            while (count < codeList.size() && codeList.get(count).op().equals("push")
+                    && !AsmPatterns.registerBytes(codeList.get(count).left()).isEmpty()) count++;
+            int last = codeList.size() - 1;
+            if (last < count || !codeList.get(last).equals(new AsmPatterns.Instruction("ret", "", ""))) { end = start; continue; }
+            boolean mirrored = true;
+            Set<String> poppedBytes = new HashSet<>();
+            for (int k = 0; k < count; k++) {
+                String reg = codeList.get(k).left();
+                if (!codeList.get(last - 1 - k).equals(new AsmPatterns.Instruction("pop", reg, ""))) { mirrored = false; break; }
+                poppedBytes.addAll(AsmPatterns.registerBytes(reg));
+            }
+            if (!mirrored || !Collections.disjoint(poppedBytes, scratchBytes)) { end = start; continue; }
+            int body = count, bodyEnd = last - count, frame = 0;
+            int frameDelta = body < bodyEnd ? AsmPatterns.saveStackAdjustment(codeList.get(body)) : 0;
+            if (frameDelta < 0 && bodyEnd - 1 > body
+                    && AsmPatterns.saveStackAdjustment(codeList.get(bodyEnd - 1)) == -frameDelta
+                    && !codeList.get(bodyEnd - 1).op().equals("add")) {
+                frame = -frameDelta;
+                body++;
+                bodyEnd--;
+            }
+            if (count == 0 && frame == 0) { end = start; continue; }
+            if (frame > 0 && !AsmPatterns.frameAddressUnescaped(out, start)) { end = start; continue; }
+            Map<Integer, Integer> depths = AsmPatterns.saveRemovalStackDepths(codeList, body, bodyEnd);
+            if (depths == null) { end = start; continue; }
+
+            Set<String> epilogueLabels = new HashSet<>();
+            int epilLabelStart = bodyEnd;
+            while (epilLabelStart > body && codeList.get(epilLabelStart - 1).op().endsWith(":")) {
+                epilLabelStart--;
+                String op = codeList.get(epilLabelStart).op();
+                epilogueLabels.add(op.substring(0, op.length() - 1));
+            }
+            List<String> epilogueLines = new ArrayList<>();
+            for (int e = bodyEnd; e < last; e++) {
+                epilogueLines.add("\t" + out.get(positions.get(e)).split(";", 2)[0].strip());
+            }
+
+            var sums = AsmOptimizerCalleeSummaries.of(out);
+            final Map<String, Integer> gs = globalStarts;
+            final Set<String> dups = duplicates;
+            final List<String> curOut = out;
+            boolean modified = false;
+            for (int k = bodyEnd - 1; k >= body; k--) {
+                var n = codeList.get(k);
+                if (!(n.op().equals("call") || n.op().equals("calr")) || !n.right().isEmpty()) continue;
+                Integer d = depths.get(k);
+                if (d == null || d != 0) continue;
+                boolean straightFallthrough = (k == epilLabelStart - 1) && (epilLabelStart == bodyEnd);
+                boolean labeledFallthrough = (k == epilLabelStart - 1) && (epilLabelStart < bodyEnd);
+                int jumpToRemove = -1;
+                if (!straightFallthrough && !labeledFallthrough) {
+                    int nx = k + 1;
+                    if (nx < bodyEnd && codeList.get(nx).op().matches("jr|jrl|jp")
+                            && codeList.get(nx).right().isEmpty()
+                            && epilogueLabels.contains(codeList.get(nx).left())) {
+                        jumpToRemove = nx;
+                    } else {
+                        continue;
+                    }
+                }
+                if (!straightFallthrough && epilogueLines.size() > 4) continue;
+                String tgtLower = n.left();
+                if (!AsmPatterns.isGlobalName(tgtLower) || tgtLower.equals(fnName)) continue;
+                String tgtOrig = out.get(positions.get(k)).split(";", 2)[0].strip().split("\\s+")[1];
+                if (!gs.containsKey(tgtOrig) || dups.contains(tgtOrig)) continue;
+                if (consumesRetCache.computeIfAbsent(tgtOrig, t -> calleeConsumesReturnAddress(curOut, gs, dups, t))
+                        && !AsmPatterns.callsUseOnlyStackArguments(curOut, tgtLower, 0, new HashSet<>())) continue;
+                if (!poppedBytes.isEmpty() && (!sums.preservesPatterns(tgtLower, poppedBytes)
+                        || !sums.doesNotReadEntry(tgtLower, poppedBytes))) continue;
+
+                if (straightFallthrough && !modified) {
+                    out.remove((int) positions.get(last));
+                    for (int e = last - 1; e >= bodyEnd; e--) out.remove((int) positions.get(e));
+                    List<String> repl = new ArrayList<>(epilogueLines);
+                    repl.add("\tjp " + tgtOrig);
+                    out.set(positions.get(k), String.join("\n", repl));
+                    modified = true;
+                } else {
+                    if (jumpToRemove >= 0) out.remove((int) positions.get(jumpToRemove));
+                    List<String> repl = new ArrayList<>(epilogueLines);
+                    repl.add("\tjp " + tgtOrig);
+                    out.set(positions.get(k), String.join("\n", repl));
+                    modified = true;
+                }
+            }
+            if (modified) {
+                var flat = new ArrayList<String>(out.size() + 8);
+                for (String l : out) {
+                    if (l.indexOf('\n') >= 0) flat.addAll(Arrays.asList(l.split("\n", -1)));
+                    else flat.add(l);
+                }
+                out = flat;
+                globalStarts = null;
+            }
+            end = start;
+        }
+        return out;
+    }
+
     private static final String INVERTIBLE_COND = "z|nz|c|nc|eq|ne|lt|le|gt|ge|ult|ule|ugt|uge|ov|nov|mi|pl|p|m|pe|po";
     private static final Pattern COND_BRANCH = Pattern.compile("(jr|jrl|jp) (" + INVERTIBLE_COND + "), (" + SYMBOL + ")");
     private static final Pattern UNCOND_BRANCH = Pattern.compile("(jr|jrl|jp) (" + SYMBOL + ")");
